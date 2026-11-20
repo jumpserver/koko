@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -157,20 +158,55 @@ var (
 
 func getAvailableProxyClient(cfgs ...SSHClientOptions) (*SSHClient, error) {
 	for i := range cfgs {
-		if proxyClient, err := NewSSHClientWithCfg(&cfgs[i]); err == nil {
+		cfg := &cfgs[i]
+		if proxyClient, err := newSSHClientWithCfg(cfg, cfg.gatewayAuthCallback()); err == nil {
 			return proxyClient, nil
 		}
 	}
 	return nil, ErrNoAvailable
 }
 
+func (cfg *SSHClientOptions) gatewayAuthCallback() gossh.ClientAuthCallback {
+	if (cfg.PrivateKey != "" || cfg.PrivateAuth != nil) && cfg.Password == "" && cfg.keyboardAuth == nil {
+		return gatewayKeyCompletion
+	}
+	return nil
+}
+
+// Some gateways require a keyboard-interactive exchange with no questions
+// after accepting the client's public key.
+func gatewayKeyCompletion(ctx *gossh.ClientAuthContext) (gossh.AuthMethod, error) {
+	if len(ctx.PartialSuccessMethods) == 0 {
+		return nil, nil // Use the configured key for the initial authentication.
+	}
+	if len(ctx.PartialSuccessMethods) != 1 || ctx.PartialSuccessMethods[0] != "publickey" ||
+		!slices.Contains(ctx.AllowedMethods, "keyboard-interactive") ||
+		slices.Contains(ctx.TriedMethods, "keyboard-interactive") {
+		return nil, errors.New("unsupported SSH gateway authentication sequence")
+	}
+
+	answered := false
+	return gossh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+		if answered || len(questions) != 0 {
+			return nil, errors.New("SSH gateway requires interactive authentication")
+		}
+		answered = true
+		return []string{}, nil
+	}), nil
+}
+
 func NewSSHClientWithCfg(cfg *SSHClientOptions) (*SSHClient, error) {
+	return newSSHClientWithCfg(cfg, nil)
+}
+
+func newSSHClientWithCfg(cfg *SSHClientOptions, nextAuth gossh.ClientAuthCallback) (*SSHClient, error) {
 	if cfg.connectContext != nil {
-		return newSSHClientContext(cfg.connectContext, cfg)
+		return newSSHClientContext(cfg.connectContext, cfg, nextAuth)
 	}
 	gosshCfg := gossh.ClientConfig{
 		User:            cfg.Username,
 		Auth:            cfg.AuthMethods(),
+		AuthCallback:    nextAuth,
 		Timeout:         time.Duration(cfg.Timeout) * time.Second,
 		HostKeyCallback: common.NewTrustHostKeyCallback(),
 		Config:          createSSHConfig(),

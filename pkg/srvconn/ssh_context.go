@@ -16,7 +16,7 @@ func SSHClientContext(ctx context.Context) SSHClientOption {
 	return func(cfg *SSHClientOptions) { cfg.connectContext = ctx }
 }
 
-func newSSHClientContext(ctx context.Context, cfg *SSHClientOptions) (*SSHClient, error) {
+func newSSHClientContext(ctx context.Context, cfg *SSHClientOptions, nextAuth gossh.ClientAuthCallback) (*SSHClient, error) {
 	if cfg.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(cfg.Timeout)*time.Second)
@@ -36,7 +36,7 @@ func newSSHClientContext(ctx context.Context, cfg *SSHClientOptions) (*SSHClient
 			return nil, fmt.Errorf("invalid SSH private key: %w", err)
 		}
 	}
-	config := &gossh.ClientConfig{User: cfg.Username, Auth: cfg.AuthMethods(),
+	config := &gossh.ClientConfig{User: cfg.Username, Auth: cfg.AuthMethods(), AuthCallback: nextAuth,
 		HostKeyCallback: common.NewTrustHostKeyCallback(), Config: createSSHConfig(),
 		HostKeyAlgorithms: allHostKeyAlgorithms()}
 	address := net.JoinHostPort(cfg.Host, cfg.Port)
@@ -47,7 +47,7 @@ func newSSHClientContext(ctx context.Context, cfg *SSHClientOptions) (*SSHClient
 		transport, err = (&net.Dialer{}).DialContext(ctx, "tcp", address)
 	} else {
 		for _, proxyCfg := range cfg.proxySSHClientOptions {
-			proxy, err = newSSHClientContext(ctx, &proxyCfg)
+			proxy, err = newSSHClientContext(ctx, &proxyCfg, proxyCfg.gatewayAuthCallback())
 			if err == nil {
 				break
 			}
