@@ -6,7 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jumpserver/koko/internal/sessiontools"
-	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func (c *Connection) executeDatabaseCommand(ctx context.Context, command string, emit Emit) (Result, error) {

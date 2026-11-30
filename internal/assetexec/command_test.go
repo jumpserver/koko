@@ -9,7 +9,7 @@ import (
 	dm "gitee.com/chunanyong/dm"
 	db2 "github.com/go-db2/go-db2"
 	"github.com/jumpserver/koko/internal/sessiontools"
-	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func TestDB2DamengStatementRejectionEvidence(t *testing.T) {

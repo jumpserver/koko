@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/internal/dbconn"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 var mongoDBRunCommandPattern = regexp.MustCompile(
@@ -48,7 +48,7 @@ func NewMongoDBExecutor(
 	if err != nil {
 		return nil, err
 	}
-	client, err := mongo.Connect(ctx, clientOptions)
+	client, err := mongo.Connect(clientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("initialize MongoDB background connection: %w", err)
 	}

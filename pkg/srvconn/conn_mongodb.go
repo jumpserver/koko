@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/pkg/logger"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/jumpserver/koko/pkg/localcommand"
 )
@@ -269,7 +269,7 @@ func checkMongoDBAccount(args *sqlOption) error {
 		}
 		clientOptions.SetDialer(dialer)
 	}
-	client, err := mongo.Connect(context.TODO(), clientOptions)
+	client, err := mongo.Connect(clientOptions)
 	if err != nil {
 		return err
 	}
