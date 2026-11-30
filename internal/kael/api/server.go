@@ -38,6 +38,7 @@ type Server struct {
 	origin        *identity.OriginVerifier
 	logger        *zap.Logger
 	engine        *gin.Engine
+	screenUploads chan struct{}
 }
 
 func New(options Options) (*Server, error) {
@@ -48,7 +49,7 @@ func New(options Options) (*Server, error) {
 		options.Logger = zap.NewNop()
 	}
 	gin.SetMode(gin.ReleaseMode)
-	server := &Server{service: options.Service, authenticator: options.Authenticator, origin: options.Origin, logger: options.Logger}
+	server := &Server{service: options.Service, authenticator: options.Authenticator, origin: options.Origin, logger: options.Logger, screenUploads: make(chan struct{}, 4)}
 	engine := gin.New()
 	// Handlers that pass Gin's context must still propagate request values,
 	// cancellation and deadlines to the service layer.
@@ -75,6 +76,7 @@ func (s *Server) routes() {
 	api.GET("/bootstrap", func(c *gin.Context) { c.JSON(http.StatusOK, s.service.Bootstrap()) })
 	api.GET("/assistants", s.assistants)
 	api.GET("/runtime-profiles", s.assistants)
+	api.POST("/desktop-model-check", s.checkDesktopModel)
 	api.GET("/conversations", s.listConversations)
 	api.POST("/conversations", s.createConversation)
 	api.GET("/conversations/:id", s.getConversation)
@@ -107,6 +109,7 @@ func (s *Server) routes() {
 	api.POST("/runs/:id/cancel", s.cancelRun)
 	api.POST("/runs/:id/resume", s.resumeRun)
 	api.POST("/tool-calls/:id/results", s.submitToolResult)
+	api.POST("/tool-calls/:id/screen", s.uploadDesktopScreen)
 	api.GET("/approvals/:id", s.getApproval)
 	api.POST("/approvals/:id/decisions", s.decideApproval)
 
@@ -339,6 +342,43 @@ func (s *Server) createArtifact(c *gin.Context) {
 	}
 	c.Header("Location", "/kael/api/v1/artifacts/"+value.ID+"/content")
 	c.JSON(http.StatusCreated, value)
+}
+
+func (s *Server) checkDesktopModel(c *gin.Context) {
+	code, err := s.service.CheckDesktopModel(c.Request.Context())
+	if err != nil {
+		s.writeError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"code": code})
+}
+
+func (s *Server) uploadDesktopScreen(c *gin.Context) {
+	// Bound concurrent multipart buffers and image decoding in addition to cached frames.
+	select {
+	case s.screenUploads <- struct{}{}:
+		defer func() { <-s.screenUploads }()
+	default:
+		s.writePublicError(c, http.StatusTooManyRequests, "screen_upload_busy", "too many desktop screenshots are being uploaded", true)
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, service.MaxDesktopScreenBytes+16*1024)
+	file, err := c.FormFile("file")
+	if err != nil {
+		if requestTooLarge(err) {
+			s.writePublicError(c, http.StatusRequestEntityTooLarge, "request_too_large", "desktop screenshot request exceeds the size limit", false)
+			return
+		}
+		s.writePublicError(c, http.StatusBadRequest, "file_required", "desktop screenshot file is required", false)
+		return
+	}
+	ref, err := s.service.UploadDesktopScreen(c.Request.Context(), principal(c), c.Param("id"), c.PostForm("run_id"), c.PostForm("panel_session_id"), file)
+	if err != nil {
+		s.writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"frame_ref": ref})
 }
 
 func (s *Server) getArtifact(c *gin.Context) {
@@ -777,7 +817,7 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	switch serviceErr.Kind {
 	case service.Invalid:
 		status = http.StatusBadRequest
-		if serviceErr.Code == "artifact_too_large" {
+		if serviceErr.Code == "artifact_too_large" || serviceErr.Code == "screen_too_large" {
 			status = http.StatusRequestEntityTooLarge
 		}
 	case service.NotFound:
