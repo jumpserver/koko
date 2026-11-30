@@ -568,6 +568,7 @@ func (v *Server) closeSession(s *session, reason string) {
 	}
 	v.cleanup.Add(1)
 	s.closed = true
+	reason = s.grant.RememberCloseReason(reason)
 	cs := make([]*console, 0, len(s.consoles))
 	for _, c := range s.consoles {
 		cs = append(cs, c)

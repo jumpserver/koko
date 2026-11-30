@@ -137,6 +137,21 @@ func (g *Grant) CloseLocal() {
 	g.mu.Unlock()
 }
 
+// RememberCloseReason carries the engine's terminal decision through asynchronous
+// worker cleanup. Core may already have terminated the grant with a precise cause.
+func (g *Grant) RememberCloseReason(reason string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.rememberCloseReasonLocked(reason)
+}
+
+func (g *Grant) rememberCloseReasonLocked(reason string) string {
+	if g.closeReason == "" {
+		g.closeReason = reason
+	}
+	return g.closeReason
+}
+
 // Check is intentionally independent of the browser connection. Call it before
 // all operations, including metadata and result reads, not only SQL execution.
 func (g *Grant) Check() error {
