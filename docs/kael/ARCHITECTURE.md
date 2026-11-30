@@ -71,7 +71,7 @@ Codex App Server 是唯一推理引擎，通过子进程 stdio 双向 JSON-RPC �
 
 Core TerminalConfig 的 `CHAT_AI_*` 是模型配置与凭据来源。每次 Run 执行前读取配置，已开始的 turn 不热切模型。Chat AI 关闭或模型未配置不阻止 Kael 启动，但会拒绝执行 Run；Core 保存有效配置后可再次发起请求。
 
-模型端点必须支持 Responses API。Harness 不提供 Chat Completions 路径，明确拒绝 DeepSeek Provider 配置；请求和流式自动重试均关闭。模型密钥只传入子进程环境，不写入命令行、配置文件或客户端。
+模型端点必须支持 Responses API。Harness 不提供 Chat Completions 路径，明确拒绝 DeepSeek Provider 配置；Codex 对可重试的模型 HTTP 请求最多重试两次，流式响应中断后不重试。Kael 在服务端失败日志中记录 Codex 提供的错误类型、HTTP 状态码和可识别的连接错误。模型密钥只传入子进程环境，不写入命令行、配置文件或客户端。
 
 `bootstrap` 返回 `agent_engine=codex`、`agent_protocol_version=1`。`model.requested` / `model.completed` 的 `scope=agent_turn` 表示完整 turn，耗时包含工具和审批等待。ModelCall 与 ModelRequestCount 记录 turn，不能解释为 Codex 内部模型请求数；usage 使用 Codex 累积计数减去本 turn 起点。
 

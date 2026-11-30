@@ -19,6 +19,8 @@ import (
 	"github.com/jumpserver/koko/internal/kael/model"
 )
 
+const modelRequestMaxRetries = 2
+
 type ToolObservation struct {
 	ToolCallID string
 	Status     string
@@ -335,7 +337,7 @@ base_url = %s
 env_key = "KAEL_MODEL_API_KEY"
 wire_api = "responses"
 supports_websockets = false
-request_max_retries = 0
+request_max_retries = %d
 stream_max_retries = 0
 stream_idle_timeout_ms = %d
 [features]
@@ -356,7 +358,7 @@ multi_agent = false
 [memories]
 generate_memories = false
 use_memories = false
-`, baseURL, modelIdleTimeout(config).Milliseconds())
+`, baseURL, modelRequestMaxRetries, modelIdleTimeout(config).Milliseconds())
 	if err = os.WriteFile(filepath.Join(home, "config.toml"), []byte(policy), 0600); err != nil {
 		return nil, false, err
 	}
@@ -379,7 +381,7 @@ use_memories = false
 		dynamic = append(dynamic, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "inputSchema": tool.Parameters, "deferLoading": false})
 	}
 	params := map[string]any{"model": config.Model, "modelProvider": "kael", "cwd": workspace, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never", "environments": []any{}, "dynamicTools": dynamic, "developerInstructions": instructions(input), "config": map[string]any{
-		"model_providers.kael": map[string]any{"name": "Kael", "base_url": strings.TrimRight(config.BaseURL, "/"), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": 0, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
+		"model_providers.kael": map[string]any{"name": "Kael", "base_url": strings.TrimRight(config.BaseURL, "/"), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": modelRequestMaxRetries, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
 	}}
 	var response struct {
 		Thread struct {
