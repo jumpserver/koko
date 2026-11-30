@@ -17,6 +17,7 @@ import (
 
 	"github.com/jumpserver/koko/internal/assetexec"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func httpTestEndpoint(t *testing.T, scheme string) (*Runtime, *HTTP, *atomic.Int32, chan string) {
@@ -173,6 +174,37 @@ func TestHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T) {
 	}
 }
 
+func closedToolSchemas(t *testing.T, tools []*mcp.Tool) map[string]*jsonschema.Schema {
+	t.Helper()
+	result := map[string]*jsonschema.Schema{}
+	for _, tool := range tools {
+		encoded, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var document map[string]any
+		if err := json.Unmarshal(encoded, &document); err != nil {
+			t.Fatal(err)
+		}
+		if document["oneOf"] == nil {
+			continue
+		}
+		// WorkBuddy may close the root object while converting MCP schemas.
+		document["additionalProperties"] = false
+		compiler := jsonschema.NewCompiler()
+		const location = "https://schema.invalid/input.json"
+		if err := compiler.AddResource(location, document); err != nil {
+			t.Fatal(err)
+		}
+		schema, err := compiler.Compile(location)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result[tool.Name] = schema
+	}
+	return result
+}
+
 func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 	t.Helper()
 	r, endpoint, _, remote := httpTestEndpoint(t, scheme)
@@ -209,6 +241,7 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closedSchemas := closedToolSchemas(t, listed.Tools)
 	expectedTools := map[string]bool{
 		"search_assets": true, "connect_asset": false, "query_sessions": true,
 		"disconnect_asset": false, "execute_command": false, "query_actions": true,
@@ -238,6 +271,11 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 	}
 	call := func(name string, args map[string]any) map[string]any {
 		t.Helper()
+		if schema := closedSchemas[name]; schema != nil {
+			if err := schema.Validate(args); err != nil {
+				t.Fatalf("client rejected %s arguments: %v", name, err)
+			}
+		}
 		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		if err != nil || result == nil || result.IsError {
 			t.Fatalf("native tools/call %s failed: %v %v", name, result, err)
@@ -370,6 +408,11 @@ func TestHTTPFileToolSchemasRequireExplicitContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedSchemas := closedToolSchemas(t, listed.Tools)
 	for _, test := range []struct {
 		name, operation string
 		extra           map[string]any
@@ -430,6 +473,9 @@ func TestHTTPFileToolSchemasRequireExplicitContent(t *testing.T) {
 		}
 		for key, value := range test.extra {
 			args[key] = value
+		}
+		if err := closedSchemas[test.name].Validate(args); err != nil {
+			t.Fatalf("client rejected %s operation=%s: %v", test.name, test.operation, err)
 		}
 		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: test.name, Arguments: args})
 		if err != nil || result == nil || result.IsError {
