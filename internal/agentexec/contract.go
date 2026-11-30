@@ -54,6 +54,8 @@ func toolError(err error) ToolError {
 			result.NextStep = "lookup_by_idempotency_key"
 		case result.Code == "result_expired":
 			result.NextStep = "stop"
+		case result.Code == "mcp_face_not_supported":
+			result.NextStep = "use_web_terminal"
 		case result.Code == "sftp_session_required" || result.Code == "shell_session_required" || result.Code == "shell_context_required":
 			result.NextStep = "choose_compatible_session"
 		case result.Code == "asset_not_found":

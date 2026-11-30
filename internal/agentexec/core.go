@@ -25,6 +25,7 @@ var identifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Only translate public Core codes; never reflect credential error bodies.
 var publicErrorHints = map[string]string{
+	"mcp_face_not_supported": "MCP connections do not support face verification or online face monitoring. Use JumpServer Web Terminal.",
 	"sftp_session_required":  "Use a separate connect_asset session with protocol=sftp and virtual paths rooted at /.",
 	"shell_session_required": "execute_command requires a command session.",
 	"shell_context_required": "cwd and env apply only to SSH sessions.",
