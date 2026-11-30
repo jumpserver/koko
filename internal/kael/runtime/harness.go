@@ -25,6 +25,8 @@ import (
 const modelRequestMaxRetries = 5
 
 type ToolObservation struct {
+	// Image is resolved by the service for the authenticated tool call.
+	Image      *model.ContentPart
 	ToolCallID string
 	Status     string
 	Result     json.RawMessage
@@ -42,6 +44,7 @@ type Input struct {
 	Registrations       []domain.Registration
 	Artifacts           map[string][]model.ContentPart
 	OutputMessageID     string
+	toolCallLimit       int // Lower dynamic-call limit for a synthetic capability check.
 }
 
 type Callbacks struct {
@@ -115,6 +118,10 @@ func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoa
 	if err = os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
+	return newHarnessInstance(resolved, root, loader, gateway)
+}
+
+func newHarnessInstance(binary, root string, loader model.ConfigLoader, gateway *modelgateway.Gateway) (*Harness, error) {
 	directory, err := os.MkdirTemp(root, "instance-")
 	if err != nil {
 		return nil, err
@@ -123,7 +130,7 @@ func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoa
 	// may intentionally keep Chat AI disabled until an administrator configures
 	// the model in the UI. Load and validate it in Execute so Kael stays healthy
 	// and picks up the first valid configuration without a restart.
-	h := &Harness{binary: resolved, root: directory, loader: loader, gateway: gateway, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
+	h := &Harness{binary: binary, root: directory, loader: loader, gateway: gateway, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
 	go h.reap()
 	return h, nil
 }

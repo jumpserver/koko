@@ -132,6 +132,8 @@ type Service struct {
 	accountPasswordsMu sync.Mutex
 	accountPasswords   map[string]string
 	approvalSecrets    map[string]map[string]string
+	desktopScreens     desktopScreenCache
+	desktopModelCheck  sync.Mutex
 }
 
 func New(options Options) (*Service, error) {
@@ -212,6 +214,7 @@ func (s *Service) Start(ctx context.Context) error {
 
 func (s *Service) Close() {
 	s.stopOnce.Do(func() {
+		defer s.desktopScreens.close()
 		defer func() {
 			s.credentialsMu.Lock()
 			clear(s.runCredentials)
@@ -311,6 +314,7 @@ func (s *Service) maintenance() {
 			return
 		case <-ticker.C:
 			now := time.Now().UTC()
+			s.desktopScreens.prune(now)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			err := s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.Maintain(now, now.Add(-s.eventRetention)) })
 			if err == nil {

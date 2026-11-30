@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -385,6 +386,9 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 			}
 		}
 		w.status, w.errorCode = resp.StatusCode, upstreamErrorCode(failure.Error.Code, failure.Error.Type)
+		if feature := RejectedFeature(resp.StatusCode, failure.Error.Message, failure.Error.Code, failure.Error.Param); feature != "" && w.errorCode != "context_length_exceeded" {
+			w.errorCode = feature
+		}
 		return false
 	}
 	var input io.Reader = resp.Body
@@ -445,6 +449,42 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 		}
 	}
 	return false
+}
+
+// Match an explicit refusal of the feature. An HTTP status or the occurrence of
+// a feature name in an unrelated error or request URL provides no such evidence.
+func unsupportedFeature(feature string) *regexp.Regexp {
+	const refusal = `(?:not supported|unsupported|not implemented|not allowed)`
+	return regexp.MustCompile(`(?i)(?:\b(?:does not support|doesn't support|cannot accept|unsupported(?: (?:parameter|value|type|content type))?)[ :]+(?:the )?['"\x60]?` + feature + `(?:$|[\s'"\x60,:;!?)]|\.(?:\s|$))|` + feature + `['"\x60]? (?:is |are )?(?:currently )?` + refusal + `\b)`)
+}
+
+var desktopToolsRefused = unsupportedFeature(`\b(?:(?:custom |function )?tools?|tool calling|function calling)`)
+var desktopImageRefused = unsupportedFeature(`\b(?:input[_ ]images?|image[_ ]inputs?|image_url|images?|vision)`)
+var responsesRefused = unsupportedFeature(`(?:\bresponses (?:api|endpoint)|(?:/v1)?/responses)`)
+var responsesRouteMissing = regexp.MustCompile(`(?i)(?:\bcannot post (?:/v1)?/responses\b|(?:/v1)?/responses['"]? (?:endpoint )?(?:not found|does not exist)|\bunknown (?:endpoint|route)[: ]+['"]?(?:post )?(?:/v1)?/responses\b)`)
+var imageValueRejected = regexp.MustCompile(`(?i)\binvalid (?:value|content type)[: ]+['"\x60]input_image['"\x60]`)
+
+// RejectedFeature preserves only a known capability error when the gateway
+// redacts the provider body. Codex can also report these errors directly.
+func RejectedFeature(status int, text, code, param string) string {
+	switch status {
+	case 0, 400, 404, 405, 415, 422, 501:
+	default:
+		return ""
+	}
+	if code == "unsupported_responses" || responsesRefused.MatchString(text) || responsesRouteMissing.MatchString(text) {
+		return "unsupported_responses"
+	}
+	if status == 404 || status == 405 || status == 501 {
+		return ""
+	}
+	if code == "unsupported_images" || desktopImageRefused.MatchString(text) || imageValueRejected.MatchString(text) || code == "invalid_image" || code == "invalid_image_format" || code == "unsupported_image_media_type" {
+		return "unsupported_images"
+	}
+	if code == "unsupported_tools" || desktopToolsRefused.MatchString(text) || (param == "tools" && (code == "unsupported_parameter" || code == "unknown_parameter")) {
+		return "unsupported_tools"
+	}
+	return ""
 }
 
 func upstreamErrorCode(code, kind string) string {
