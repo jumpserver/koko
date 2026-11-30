@@ -56,6 +56,7 @@ type Connection struct {
 
 	wsLock    sync.Mutex
 	guacdLock sync.Mutex
+	input     desktopInput
 
 	outputFilter *OutputStreamInterceptingFilter
 
@@ -258,6 +259,21 @@ func (t *Connection) Run(ctx *gin.Context) (err error) {
 					continue
 				}
 
+				if ret.Opcode == guacd.InstructionKey || ret.Opcode == guacd.InstructionMouse {
+					sent, inputErr := t.forwardInput(ret, message)
+					if inputErr != nil {
+						exit <- inputErr
+						break
+					}
+					if sent && ret.Opcode == guacd.InstructionKey {
+						userInputMessageChan <- &session.Message{Opcode: ret.Opcode, Body: ret.Args, Meta: meta}
+					}
+					select {
+					case activeChan <- struct{}{}:
+					default:
+					}
+					continue
+				}
 				if t.lockedStatus.Load() {
 					switch ret.Opcode {
 					case guacd.InstructionClientSync,
@@ -282,19 +298,12 @@ func (t *Connection) Run(ctx *gin.Context) (err error) {
 					continue
 				}
 
-				switch ret.Opcode {
-				case guacd.InstructionKey:
-					userInputMessageChan <- &session.Message{
-						Opcode: ret.Opcode, Body: ret.Args,
-						Meta: meta}
-				case "INPUT_ACTIVE":
+				if ret.Opcode == "INPUT_ACTIVE" {
 					select {
 					case activeChan <- struct{}{}:
 					default:
 					}
 					continue
-				default:
-
 				}
 
 				switch ret.Opcode {
@@ -405,7 +414,9 @@ func (t *Connection) Run(ctx *gin.Context) (err error) {
 func (t *Connection) HandleTask(task *model.TerminalTask) error {
 	switch task.Name {
 	case model.TaskUnlockSession:
-		t.lockedStatus.Store(false)
+		if err := t.setPaused(false); err != nil {
+			return err
+		}
 		t.operatorUser.Store(task.Kwargs.CreatedByUser)
 		data := map[string]interface{}{
 			"user": task.Kwargs.CreatedByUser,
@@ -415,8 +426,10 @@ func (t *Connection) HandleTask(task *model.TerminalTask) error {
 		_ = t.SendWsMessage(ins)
 		t.notifySessionAction(ShareSessionResume, task.Kwargs.CreatedByUser)
 	case model.TaskLockSession:
-		t.lockedStatus.Store(true)
 		t.operatorUser.Store(task.Kwargs.CreatedByUser)
+		if err := t.setPaused(true); err != nil {
+			return err
+		}
 		data := map[string]interface{}{
 			"user": task.Kwargs.CreatedByUser,
 		}
