@@ -26,13 +26,25 @@ func operationFor[T any](operation string, fn func(context.Context, Principal, T
 }
 
 func registerToolGroup(server *mcp.Server, issuer, name, description string, operations ...toolOperation) {
-	schema := &jsonschema.Schema{Type: "object"}
+	schema := &jsonschema.Schema{
+		Type:       "object",
+		Required:   []string{"operation"},
+		Properties: map[string]*jsonschema.Schema{"operation": {Type: "string"}},
+	}
 	for _, operation := range operations {
+		schema.Properties["operation"].Enum = append(schema.Properties["operation"].Enum, operation.operation)
 		branches := operation.schema.OneOf
 		if len(branches) == 0 {
 			branches = []*jsonschema.Schema{operation.schema}
 		}
 		for _, branch := range branches {
+			// Clients may close the root object before interpreting oneOf. Expose
+			// field names and types here; constraints and defaults stay per branch.
+			for name, property := range branch.Properties {
+				schema.Properties[name] = &jsonschema.Schema{
+					Type: property.Type, Types: property.Types, Description: property.Description,
+				}
+			}
 			variant := branch.CloneSchemas()
 			variant.Properties["operation"] = &jsonschema.Schema{Type: "string", Enum: []any{operation.operation}}
 			variant.Required = append([]string{"operation"}, branch.Required...)
