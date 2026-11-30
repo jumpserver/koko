@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,7 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	}
 	var mu sync.Mutex
 	requests := 0
+	failedFollowups := 0
 	var firstInput []any
 	var firstInstructions any
 	releaseCancelledRequest := make(chan struct{})
@@ -82,6 +84,12 @@ func TestCodexAppServerIntegration(t *testing.T) {
 			return
 		}
 		mu.Lock()
+		if requests == 1 && failedFollowups < 2 {
+			failedFollowups++
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		requests++
 		n := requests
 		currentInput := body["input"].([]any)
@@ -192,4 +200,57 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		t.Fatal("cancelled Codex session retained for reuse")
 	}
 
+}
+
+func TestCodexModelFailureRetries(t *testing.T) {
+	binary := os.Getenv("KAEL_TEST_CODEX")
+	if binary == "" {
+		t.Skip("set KAEL_TEST_CODEX for the protocol integration test")
+	}
+	for _, tc := range []struct {
+		name             string
+		status, requests int
+	}{
+		{"persistent 503", http.StatusServiceUnavailable, 3},
+		{"interrupted stream", http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/responses") {
+					http.NotFound(w, r)
+					return
+				}
+				requests.Add(1)
+				if tc.status != http.StatusOK {
+					http.Error(w, "private provider response", tc.status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			harness, err := NewHarness(ctx, binary, t.TempDir(), func(context.Context) (model.Config, error) {
+				return model.Config{Provider: "openai", Model: "gpt-5.4", APIKey: "fixture-key", BaseURL: server.URL + "/v1"}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer harness.Close()
+			input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
+			_, err = harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+				t.Fatal("unexpected tool execution")
+				return ToolObservation{}, nil
+			}))
+			var providerErr *model.ProviderError
+			if !errors.As(err, &providerErr) || int(requests.Load()) != tc.requests || strings.Contains(err.Error(), "private provider response") {
+				t.Fatalf("requests=%d want=%d, error=%v", requests.Load(), tc.requests, err)
+			}
+			if tc.status == http.StatusServiceUnavailable && providerErr.Status != tc.status {
+				t.Fatalf("missing upstream HTTP status in %v", err)
+			}
+		})
+	}
 }

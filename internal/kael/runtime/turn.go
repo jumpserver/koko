@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jumpserver/koko/internal/kael/domain"
@@ -25,6 +27,12 @@ type toolReceipt struct {
 	reply       toolReply
 }
 
+type turnError struct {
+	Info              json.RawMessage `json:"codexErrorInfo"`
+	Message           string          `json:"message"`
+	AdditionalDetails string          `json:"additionalDetails"`
+}
+
 type turnEvent struct {
 	ThreadID  string          `json:"threadId"`
 	TurnID    string          `json:"turnId"`
@@ -40,11 +48,9 @@ type turnEvent struct {
 		Text string `json:"text"`
 	} `json:"item"`
 	Turn struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-		Error  struct {
-			Info json.RawMessage `json:"codexErrorInfo"`
-		} `json:"error"`
+		ID     string    `json:"id"`
+		Status string    `json:"status"`
+		Error  turnError `json:"error"`
 	} `json:"turn"`
 	TokenUsage struct {
 		Total tokenUsage `json:"total"`
@@ -221,7 +227,7 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 				return completion, context.Canceled
 			}
 			if e.Turn.Status != "completed" {
-				return completion, codexFailure(e.Turn.Error.Info)
+				return completion, codexFailure(e.Turn.Error)
 			}
 			if strings.TrimSpace(completion.Answer) == "" {
 				return completion, &model.ProviderError{Kind: model.ErrorInvalidOutput, Message: "Codex completed without an answer"}
@@ -235,16 +241,54 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 	}
 }
 
-func codexFailure(info json.RawMessage) error {
+var codexErrorName = regexp.MustCompile(`^[a-z][a-zA-Z0-9]{0,63}$`)
+var codexHTTPStatus = regexp.MustCompile(`^unexpected status ([1-5][0-9]{2})\b`)
+var transportCause = regexp.MustCompile(`(?i)\b(connection reset by peer|connection refused|broken pipe|unexpected eof|timed out|timeout|dns error|certificate verify failed|stream closed before response\.completed)\b`)
+
+func codexFailure(failure turnError) error {
+	// Codex uses either a string or a single tagged object for codexErrorInfo.
+	var name string
+	var status int
+	if json.Unmarshal(failure.Info, &name) != nil {
+		var variants map[string]struct {
+			Status int `json:"httpStatusCode"`
+		}
+		if json.Unmarshal(failure.Info, &variants) == nil && len(variants) == 1 {
+			for tag, details := range variants {
+				name, status = tag, details.Status
+			}
+		}
+	}
+	if !codexErrorName.MatchString(name) {
+		name = "unknown"
+	}
+	// Older runtimes report "other" and only include the HTTP status in the message.
+	if status == 0 {
+		if match := codexHTTPStatus.FindStringSubmatch(failure.Message); match != nil {
+			status, _ = strconv.Atoi(match[1])
+		}
+	}
+	message := "Codex agent turn failed: " + name
+	if status >= 100 && status <= 599 {
+		message += fmt.Sprintf(" (HTTP %d)", status)
+	}
+	// Free-form errors can include provider response bodies, URLs and credentials.
+	// Only copy known transport diagnostics into the server log.
+	cause := transportCause.FindString(failure.AdditionalDetails)
+	if cause == "" {
+		cause = transportCause.FindString(failure.Message)
+	}
+	if cause != "" {
+		message += ": " + strings.ToLower(cause)
+	}
 	kind := model.ErrorUnavailable
-	value := string(info)
 	switch {
-	case strings.Contains(value, "usageLimitExceeded"):
+	case name == "usageLimitExceeded":
 		kind = model.ErrorRateLimit
-	case strings.Contains(value, "contextWindowExceeded"):
+	case name == "contextWindowExceeded":
 		kind = model.ErrorInvalidRequest
-	case strings.Contains(value, "401") || strings.Contains(value, "403"):
+	case status == 401 || status == 403:
 		kind = model.ErrorAuthentication
 	}
-	return &model.ProviderError{Kind: kind, Message: "Codex agent turn failed; check provider and runtime configuration"}
+	return &model.ProviderError{Kind: kind, Status: status, Message: message}
 }

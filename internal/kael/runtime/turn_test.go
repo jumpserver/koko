@@ -144,6 +144,28 @@ func TestCrossThreadEventsAndPartialStreamFailClosed(t *testing.T) {
 		}
 	}
 }
+func TestFailedTurnDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		info, message, details, want string
+		kind                         model.ErrorKind
+	}{
+		{`{"responseTooManyFailedAttempts":{"httpStatusCode":503}}`, "upstream body with private data", "", "responseTooManyFailedAttempts (HTTP 503)", model.ErrorUnavailable},
+		{`"other"`, "unexpected status 502 Bad Gateway: private response, url: private URL", "", "other (HTTP 502)", model.ErrorUnavailable},
+		{`{"httpConnectionFailed":{"httpStatusCode":401}}`, "Bearer secret", "", "httpConnectionFailed (HTTP 401)", model.ErrorAuthentication},
+		{`{"responseStreamDisconnected":{"httpStatusCode":null}}`, "provider URL", "connection reset by peer: private URL", "responseStreamDisconnected: connection reset by peer", model.ErrorUnavailable},
+		{`"usageLimitExceeded"`, "", "", "usageLimitExceeded", model.ErrorRateLimit},
+		{`null`, "timed out fetching private URL", "", "unknown: timed out", model.ErrorUnavailable},
+	} {
+		failure := turnError{Info: json.RawMessage(tc.info), Message: tc.message, AdditionalDetails: tc.details}
+		session, _ := testSession([]rpcMessage{event("turn/completed", map[string]any{"turn": map[string]any{"id": "turn", "status": "failed", "error": failure}})})
+		_, err := runTurn(context.Background(), session, "turn", Input{}, nil, Callbacks{})
+		var providerErr *model.ProviderError
+		if !errors.As(err, &providerErr) || providerErr.Kind != tc.kind || err.Error() != "Codex agent turn failed: "+tc.want {
+			t.Errorf("info=%s: got %v, want %s", tc.info, err, tc.want)
+		}
+	}
+}
+
 func TestHistoryAndConfigurationBoundaries(t *testing.T) {
 	before := []historyEntry{{ID: "a", Role: "user", Content: "question"}, {ID: "b", Role: "assistant", Content: "answer"}}
 	after := append(append([]historyEntry{}, before...), historyEntry{ID: "c", Role: "user", Content: "continue"})
