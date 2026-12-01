@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/jumpserver/koko/internal/sessiontools"
+
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
 
@@ -23,18 +25,6 @@ var usqlProtocolAlias = map[string]string{
 var errUnknownProtocol = errors.New("unknown protocol")
 
 type DatabaseConnectionInfo = sessiontools.DatabaseConfig
-
-func (s *Server) notifyDatabaseConnection(localTunnelAddr *net.TCPAddr) {
-	if s.OnDatabaseConnection == nil || !s.SupportsBackgroundExecution() {
-		return
-	}
-	protocol := s.connOpts.authInfo.Protocol
-	if !isDatabaseProtocol(protocol) {
-		return
-	}
-	info := s.databaseConnectionInfo(localTunnelAddr)
-	go s.OnDatabaseConnection(info)
-}
 
 func (s *Server) databaseConnectionInfo(localTunnelAddr *net.TCPAddr) DatabaseConnectionInfo {
 	token := *s.connOpts.authInfo
@@ -57,6 +47,7 @@ func (s *Server) databaseConnectionInfo(localTunnelAddr *net.TCPAddr) DatabaseCo
 func (s *Server) databaseCLIOptions(info DatabaseConnectionInfo) []srvconn.SqlOption {
 	win := s.UserConn.Pty().Window
 	return []srvconn.SqlOption{
+		srvconn.SqlContext(s.UserConn.Context()),
 		srvconn.SqlAssetName(s.connOpts.authInfo.Asset.Name),
 		srvconn.SqlHost(info.Host),
 		srvconn.SqlServerName(info.ServerName),
@@ -74,16 +65,7 @@ func (s *Server) databaseCLIOptions(info DatabaseConnectionInfo) []srvconn.SqlOp
 }
 
 func isDatabaseProtocol(protocol string) bool {
-	switch protocol {
-	case srvconn.ProtocolRedis, srvconn.ProtocolMongoDB,
-		srvconn.ProtocolMySQL, srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql, srvconn.ProtocolSQLServer,
-		srvconn.ProtocolClickHouse, srvconn.ProtocolOracle,
-		srvconn.ProtocolDameng, srvconn.ProtocolDB2:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(srvconn.SupportedDBProtocols(), protocol)
 }
 
 func (s *Server) getUSQLConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.USQLConn, err error) {

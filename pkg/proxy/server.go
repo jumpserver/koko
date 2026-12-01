@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/term"
@@ -101,6 +102,11 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 	}
 
 	commandACLs := session.OrderedCommandACLs(connOpts.authInfo.CommandFilterACLs)
+	if isDatabaseProtocol(protocol) {
+		if err := validateDatabaseACLs(commandACLs); err != nil {
+			return nil, err
+		}
+	}
 	return &Server{
 		ID:            apiSessionRef.ID,
 		UserConn:      conn,
@@ -162,10 +168,9 @@ type Server struct {
 
 	keyboardMode int32
 
-	OnSessionInfo        func(info *SessionInfo)
-	OnSSHClient          func(client *srvconn.SSHClient)
-	OnDatabaseConnection func(info DatabaseConnectionInfo)
-	OnWinRMConnection    func(conn *srvconn.WinRMConnection)
+	OnSessionInfo     func(info *SessionInfo)
+	OnSSHClient       func(client *srvconn.SSHClient)
+	OnWinRMConnection func(conn *srvconn.WinRMConnection)
 	// SessionEndReason is available after Proxy returns.
 	SessionEndReason model.SessionLifecycleReasonErr
 	// ConnectionError retains the cause when setup fails before a session starts.
@@ -188,21 +193,47 @@ type SessionInfo struct {
 }
 
 type CommandACLDecision struct {
-	Action    model.CommandAction
-	ACLID     string
-	ItemID    string
-	Name      string
-	Matched   string
-	DetailURL string
-	Reviewers []string
-	Processor string
-	Reviewed  bool
+	FromReview bool
+	Action     model.CommandAction
+	ACLID      string
+	ItemID     string
+	Name       string
+	Matched    string
+	DetailURL  string
+	Reviewers  []string
+	Processor  string
+	Reviewed   bool
+
+	// ReviewClosed distinguishes a canceled Core ticket from a reviewer rejection.
+	ReviewClosed bool
 }
 
 type agentToolCommandGrant struct {
 	command  string
 	decision CommandACLDecision
 	expires  time.Time
+}
+
+// Validate and compile the database session's private copy before accepting input.
+func validateDatabaseACLs(rules model.CommandACLs) error {
+	for i := range rules {
+		rule := &rules[i]
+		if rule.ID == "" {
+			return errors.New("database command ACL is missing its ID")
+		}
+		switch rule.Action {
+		case model.ActionAccept, model.ActionReject, model.ActionReview, model.ActionWarning, model.ActionNotifyAndWarn:
+		default:
+			return errors.New("unsupported database command ACL action")
+		}
+		for j := range rule.CommandGroups {
+			item := &rule.CommandGroups[j]
+			if item.RePattern == "" || item.Pattern() == nil {
+				return errors.New("invalid database command ACL pattern")
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) MatchCommandACL(command string) CommandACLDecision {
@@ -265,10 +296,31 @@ func (s *Server) RevokeAgentToolCommand(command string) {
 
 func (s *Server) ReviewCommand(
 	ctx context.Context, decision CommandACLDecision, command string,
-	onProgress func(CommandACLDecision),
+	onProgress func(CommandACLDecision), actorID string,
 ) (CommandACLDecision, error) {
 	if err := ctx.Err(); err != nil {
 		return decision, err
+	}
+	if s.isDatabaseSession() {
+		var reviewable bool
+		command, reviewable = s.databaseDisplayInput(command)
+		if !reviewable {
+			return decision, errors.New("database command cannot be safely displayed for review")
+		}
+	}
+	return s.reviewDisplayCommand(ctx, decision, command, onProgress, actorID)
+}
+
+func (s *Server) reviewDisplayCommand(
+	ctx context.Context, decision CommandACLDecision, command string,
+	onProgress func(CommandACLDecision), actorID string,
+) (CommandACLDecision, error) {
+	// Core attributes the ticket to the session owner and retains 4090 Unicode characters.
+	if actorID == "" || s.connOpts == nil || s.connOpts.authInfo == nil || actorID != s.connOpts.authInfo.User.ID {
+		return decision, errors.New("only the session owner can submit a command for review")
+	}
+	if !utf8.ValidString(command) || utf8.RuneCountInString(command) > 4090 {
+		return decision, errors.New("command review requires valid UTF-8 text of at most 4090 characters")
 	}
 	ticket, err := session.SubmitCommandReview(s.jmsService, s.ID, decision.ACLID, command, s.connOpts.getLang())
 	if err != nil {
@@ -314,6 +366,8 @@ func (s *Server) ReviewCommand(
 		return decision, err
 	}
 	decision.Action = model.ActionReject
+	decision.FromReview = true
+	decision.ReviewClosed = status.State == model.TicketClosed
 	if status.State == model.TicketApproved {
 		decision.Action = model.ActionAccept
 		decision.Reviewed = true
@@ -329,18 +383,16 @@ func (s *Server) RecordBackgroundCommand(
 	if decision != nil {
 		aclID, itemID = decision.ACLID, decision.ItemID
 		switch {
+		case decision.ReviewClosed:
+			riskLevel = model.ReviewCancel
 		case decision.Reviewed:
 			riskLevel = model.ReviewAccept
 		default:
 			switch decision.Action {
 			case model.ActionReject:
 				riskLevel = model.RejectLevel
-				// The ACL snapshot retains the review origin after its decision becomes reject.
-				for _, rule := range s.commandACLs {
-					if rule.ID == decision.ACLID && rule.Action == model.ActionReview {
-						riskLevel = model.ReviewReject
-						break
-					}
+				if decision.FromReview {
+					riskLevel = model.ReviewReject
 				}
 			case model.ActionReview:
 				riskLevel = model.ReviewCancel
@@ -348,6 +400,12 @@ func (s *Server) RecordBackgroundCommand(
 				riskLevel = model.WarningLevel
 			}
 		}
+	}
+	if s.isDatabaseSession() {
+		command, _ = s.databaseDisplayInput(command)
+		// The driver never received this tool request. Its error can contain
+		// unmasked values; keep only the attribution and ACL decision.
+		output = "[database tool request] source=ai actor_id=" + s.connOpts.authInfo.User.ID + databaseACLMetadata(aclID, itemID)
 	}
 	if exitCode != nil {
 		output = fmt.Sprintf("[exit %d]\n%s", *exitCode, output)
@@ -402,10 +460,7 @@ func (s *Server) SupportsBackgroundExecution() bool {
 		return false
 	}
 	switch s.connOpts.authInfo.Protocol {
-	case srvconn.ProtocolSSH, srvconn.ProtocolWinRM, srvconn.ProtocolMySQL, srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql, srvconn.ProtocolSQLServer,
-		srvconn.ProtocolOracle, srvconn.ProtocolDameng, srvconn.ProtocolClickHouse,
-		srvconn.ProtocolRedis, srvconn.ProtocolMongoDB:
+	case srvconn.ProtocolSSH, srvconn.ProtocolWinRM:
 		return true
 	default:
 		return false
@@ -537,6 +592,7 @@ func (s *Server) GetCommandRecorder() *CommandRecorder {
 		closed:     make(chan struct{}),
 		jmsService: s.jmsService,
 	}
+	cmdR.nativeDatabase = s.isDatabaseSession()
 	go cmdR.record()
 	return &cmdR
 }
@@ -1359,7 +1415,6 @@ func (s *Server) Proxy() {
 	}
 
 	logger.Infof("Conn[%s] create session %s success", s.UserConn.ID(), s.ID)
-	s.notifyDatabaseConnection(proxyAddr)
 	if s.OnSessionInfo != nil {
 		actions := s.connOpts.authInfo.Actions
 		tokenConnOpts := s.connOpts.authInfo.ConnectOptions

@@ -3,7 +3,9 @@ package handler
 import (
 	"database/sql"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jumpserver/koko/pkg/dbkit/masking"
 )
@@ -11,6 +13,8 @@ import (
 // WarpRows 是对 sql.Rows 的包装，支持按列索引脱敏
 type WarpRows struct {
 	rows          *sql.Rows
+	count         int64
+	audit         *maskedPreview
 	maskIndexes   []int
 	temp          []interface{}
 	dataMaskRules map[int]masking.Transform
@@ -54,7 +58,11 @@ func (w *WarpRows) bindColumns() error {
 
 // Next 代理
 func (w *WarpRows) Next() bool {
-	return w.rows.Next()
+	if !w.rows.Next() {
+		return false
+	}
+	w.count++
+	return true
 }
 
 // Scan 对行进行读取并按规则脱敏
@@ -95,6 +103,9 @@ func (w *WarpRows) Scan(dest ...interface{}) error {
 				}
 			default:
 				dest[i] = rule.Pattern
+			}
+			if w.audit != nil && w.count <= 3 {
+				w.audit.add(dest[i].(string))
 			}
 		} else if slices.Contains(w.maskIndexes, i) && !ok {
 			// Preserve the legacy NewWarpRows constructor's unassigned cells.
@@ -138,4 +149,34 @@ func (w *WarpRows) NextResultSet() bool {
 	}
 	w.planErr = w.bindColumns()
 	return w.planErr == nil
+}
+
+// Keep only a few values already transformed by an applicable masking rule.
+// Unmatched cells and column names may contain arbitrary data. Never format
+// those cells or copy the PTY stream (including user-provided titles/footers).
+type maskedPreview struct{ values []string }
+
+func (m *maskedPreview) add(value string) {
+	if len(m.values) >= 3 {
+		return
+	}
+	truncated := len(value) > 24
+	if truncated {
+		value = value[:24]
+		for !utf8.ValidString(value) && len(value) > 0 {
+			value = value[:len(value)-1]
+		}
+	}
+	value = strconv.QuoteToASCII(value)
+	if truncated {
+		value += "…"
+	}
+	m.values = append(m.values, value)
+}
+
+func (m *maskedPreview) summary() string {
+	if len(m.values) == 0 {
+		return "Query completed; values omitted"
+	}
+	return "Masked values: " + strings.Join(m.values, ", ")
 }

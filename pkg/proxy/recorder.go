@@ -26,7 +26,8 @@ type CommandRecorder struct {
 	queue  chan *model.Command
 	closed chan struct{}
 
-	jmsService *service.JMService
+	jmsService     *service.JMService
+	nativeDatabase bool
 }
 
 func (c *CommandRecorder) Record(command *model.Command) {
@@ -42,12 +43,62 @@ func (c *CommandRecorder) End() {
 	close(c.closed)
 }
 
+func canNotifyCommand(command *model.Command) bool {
+	validID := func(id string) bool { return len(id) == 36 && common.ValidUUIDString(id) }
+	return command.RiskLevel >= model.WarningLevel && command.RiskLevel < model.ReviewAccept &&
+		validID(command.CmdFilterAclId) && validID(command.CmdGroupId) && validID(command.SessionID)
+}
+
+func (c *CommandRecorder) sendDatabaseAlerts(batches <-chan []*model.Command) {
+	const attempts = 3
+	for batch := range batches {
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if c.jmsService.NotifyCommand(batch) == nil {
+				break
+			}
+			if attempt == attempts {
+				logger.Errorf("Session %s: dropping %d unconfirmed database command alerts after %d attempts", c.sessionID, len(batch), attempt)
+				break
+			}
+			logger.Warnf("Session %s: database command alert attempt %d failed, retrying %d alerts", c.sessionID, attempt, len(batch))
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+	}
+}
+
 func (c *CommandRecorder) record() {
-	cmdList := make([]*model.Command, 0, 10)
-	notificationList := make([]*model.Command, 0, 10)
-	maxRetry := 0
 	logger.Infof("Session %s: Command recorder start", c.sessionID)
 	defer logger.Infof("Session %s: Command recorder close", c.sessionID)
+	cmdList := make([]*model.Command, 0, 10)
+	notificationList := make([]*model.Command, 0, 10)
+	var receipts *storage.CommandReceiptStorage
+	var alerts chan []*model.Command
+	if c.nativeDatabase {
+		if c.storage.TypeName() == "server" {
+			receipts = storage.NewCommandReceiptStorage(c.jmsService)
+		}
+		// Keep at most two waiting batches behind one in flight. An alert outage
+		// must not stall command storage or create a worker for every batch.
+		alerts = make(chan []*model.Command, 2)
+		var worker sync.WaitGroup
+		worker.Go(func() { c.sendDatabaseAlerts(alerts) })
+		defer func() {
+			close(alerts)
+			worker.Wait()
+		}()
+	}
+	var events []storage.CommandEvent
+	appendCommand := func(command *model.Command) {
+		cmdList = append(cmdList, command)
+		if receipts != nil {
+			events = append(events, storage.CommandEvent{Command: command, ID: common.UUID()})
+		}
+		if canNotifyCommand(command) {
+			notificationList = append(notificationList, command)
+			logger.Debugf("Session %s: command notify %d", c.sessionID, command.RiskLevel)
+		}
+	}
+	maxRetry := 0
 	tick := time.NewTicker(time.Second * 10)
 	defer tick.Stop()
 	for {
@@ -56,11 +107,7 @@ func (c *CommandRecorder) record() {
 			// End may race with the worker receiving the final queued commands.
 			// Drain them before deciding that the recording is complete.
 			for len(c.queue) > 0 {
-				command := <-c.queue
-				cmdList = append(cmdList, command)
-				if command.RiskLevel >= model.WarningLevel && command.RiskLevel < model.ReviewAccept {
-					notificationList = append(notificationList, command)
-				}
+				appendCommand(<-c.queue)
 			}
 			if len(cmdList) == 0 {
 				return
@@ -69,11 +116,7 @@ func (c *CommandRecorder) record() {
 			if !ok {
 				return
 			}
-			if p.RiskLevel >= model.WarningLevel && p.RiskLevel < model.ReviewAccept {
-				notificationList = append(notificationList, p)
-				logger.Debugf("Session %s: command notify %d", c.sessionID, p.RiskLevel)
-			}
-			cmdList = append(cmdList, p)
+			appendCommand(p)
 			if len(cmdList) < 5 {
 				continue
 			}
@@ -82,7 +125,14 @@ func (c *CommandRecorder) record() {
 				continue
 			}
 		}
-		if len(notificationList) > 0 {
+		if len(notificationList) > 0 && alerts != nil {
+			select {
+			case alerts <- notificationList:
+			default:
+				logger.Errorf("Session %s: database command alert queue full, dropping %d alerts", c.sessionID, len(notificationList))
+			}
+			notificationList = nil
+		} else if len(notificationList) > 0 {
 			if err := c.jmsService.NotifyCommand(notificationList); err == nil {
 				logger.Debugf("Session %s: %d command notify success", c.sessionID, len(notificationList))
 				notificationList = notificationList[:0]
@@ -90,13 +140,19 @@ func (c *CommandRecorder) record() {
 				logger.Errorf("Session %s: command notify err: %s", c.sessionID, err)
 			}
 		}
-		err := c.storage.BulkSave(cmdList)
-		if err != nil && c.storage.TypeName() != "server" {
-			logger.Warnf("Session %s: Switch default command storage save.", c.sessionID)
-			err = c.jmsService.PushSessionCommand(cmdList)
+		var err error
+		if receipts != nil {
+			err = receipts.Save(events)
+		} else {
+			err = c.storage.BulkSave(cmdList)
+			if err != nil && c.storage.TypeName() != "server" {
+				logger.Warnf("Session %s: Switch default command storage save.", c.sessionID)
+				err = c.jmsService.PushSessionCommand(cmdList)
+			}
 		}
 		if err == nil {
 			cmdList = cmdList[:0]
+			events = events[:0]
 			maxRetry = 0
 			continue
 		}
@@ -106,6 +162,9 @@ func (c *CommandRecorder) record() {
 
 		if maxRetry > 5 {
 			cmdList = cmdList[1:]
+			if receipts != nil {
+				events = events[1:]
+			}
 		}
 		maxRetry++
 	}

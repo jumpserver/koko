@@ -54,7 +54,7 @@ func NewTerminalObserver(width, height int, protocol string) (*TerminalObserver,
 	promptPrefix := ""
 	switch protocol {
 	case srvconn.ProtocolMySQL, srvconn.ProtocolClickHouse, srvconn.ProtocolSQLServer,
-		srvconn.ProtocolOracle, srvconn.ProtocolDameng:
+		srvconn.ProtocolOracle, srvconn.ProtocolDameng, srvconn.ProtocolDB2, srvconn.ProtocolRedis, srvconn.ProtocolMongoDB:
 		promptPrefix = protocol
 	case srvconn.ProtocolMariadb:
 		promptPrefix = "maria"
@@ -136,6 +136,9 @@ func (o *TerminalObserver) Feed(data []byte) {
 }
 
 func (o *TerminalObserver) isPrompt(row string) bool {
+	if o.promptPrefix == srvconn.ProtocolRedis || o.promptPrefix == srvconn.ProtocolMongoDB {
+		return strings.HasPrefix(row, o.promptPrefix+":") && strings.HasSuffix(row, ">")
+	}
 	if o.promptPrefix != "" {
 		prefix, state, ok := strings.Cut(row, "=")
 		if !ok || (state != ">" && state != "#" && state != "~") {

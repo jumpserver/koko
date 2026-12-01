@@ -96,6 +96,10 @@ func (lcmd *LocalCommand) Write(p []byte) (n int, err error) {
 	return lcmd.ptyFd.Write(p)
 }
 
+func (lcmd *LocalCommand) Interrupt() error {
+	return lcmd.cmd.Process.Signal(os.Interrupt)
+}
+
 func (lcmd *LocalCommand) Close() error {
 	select {
 	case <-lcmd.ptyClosed:

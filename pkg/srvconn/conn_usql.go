@@ -1,6 +1,7 @@
 package srvconn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 
 	"github.com/jumpserver/koko/internal/usqltls"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/localcommand"
 	"github.com/jumpserver/koko/pkg/logger"
 )
@@ -27,41 +30,91 @@ var (
 )
 
 func NewUSQLConnection(opts ...SqlOption) (*USQLConn, error) {
-	var (
-		lCmd *localcommand.LocalCommand
-		err  error
-	)
-
-	var args = &sqlOption{}
-
+	opt := &sqlOption{}
 	for _, setter := range opts {
-		setter(args)
+		setter(opt)
 	}
-
-	lCmd, err = startUSQLCommand(args)
-	if err != nil {
-		return nil, err
-	}
-	err = lCmd.SetWinSize(args.win.Width, args.win.Height)
-	if err != nil {
-		_ = lCmd.Close()
-		return nil, err
-	}
-	return &USQLConn{LocalCommand: lCmd}, nil
-}
-
-type USQLConn struct {
-	*localcommand.LocalCommand
-}
-
-func (conn *USQLConn) KeepAlive() error { return nil }
-
-func startUSQLCommand(opt *sqlOption) (*localcommand.LocalCommand, error) {
 	args, err := opt.USQLCommandArgs()
 	if err != nil {
 		return nil, err
 	}
-	return opt.launchUSQL(args, nil)
+	return startManagedUSQL(opt, args)
+}
+
+// KoKo always owns both the command policy and the editor input. The PTY
+// still carries terminal output, resizing and the initial password exchange.
+func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn, err error) {
+	conn := &USQLConn{}
+	defer func() {
+		if err != nil {
+			_ = conn.Close()
+		}
+	}()
+	parent, control, err := commandcontrol.SocketPair()
+	if err != nil {
+		return nil, err
+	}
+	input, writer, err := os.Pipe()
+	if err != nil {
+		_ = parent.Close()
+		_ = control.Close()
+		return nil, err
+	}
+	conn.input = writer
+	var files usqlFiles
+	args = append(args, "--command-control-fd="+strconv.Itoa(files.add(control)))
+	args = append(args, "--command-input-fd="+strconv.Itoa(files.add(input)))
+	conn.LocalCommand, err = opt.launchUSQL(args, files, env...)
+	// Drop the inherited ends before the handshake so an early child exit is visible.
+	_ = control.Close()
+	_ = input.Close()
+	if err != nil {
+		_ = parent.Close()
+		return nil, err
+	}
+	ctx := opt.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn.control, err = commandcontrol.Accept(ctx, parent)
+	if err != nil {
+		return nil, fmt.Errorf("usql command control handshake: %w", err)
+	}
+	return conn, nil
+}
+
+type USQLConn struct {
+	*localcommand.LocalCommand
+	control *commandcontrol.Session
+	input   *os.File
+}
+
+func (conn *USQLConn) NativeCommandSession() *commandcontrol.Session { return conn.control }
+
+func (conn *USQLConn) Write(p []byte) (int, error) {
+	if conn.input == nil {
+		return 0, errors.New("missing managed editor input")
+	}
+	if err := conn.input.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return 0, err
+	}
+	return conn.input.Write(p)
+}
+
+func (conn *USQLConn) KeepAlive() error { return nil }
+
+func (conn *USQLConn) Close() error {
+	// Input may already be blocked; close the process without another PTY write.
+	if conn.input != nil {
+		_ = conn.input.Close()
+	}
+	if conn.control != nil {
+		_ = conn.control.Close()
+	}
+	if conn.LocalCommand != nil {
+		return conn.LocalCommand.Close()
+	}
+	return nil
 }
 
 func (o *sqlOption) tlsReferences() (ca, cert, key string) {

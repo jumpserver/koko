@@ -21,6 +21,11 @@ linters:
           - staticcheck
         path: pkg/proxy/recorderstorage/s3\.go
         text: 'SA1019:.*github\.com/aws/aws-sdk-go'
+      # Existing MongoDB assets may use RFC 1423 encrypted PEM keys.
+      - linters:
+          - staticcheck
+        path: '^internal/usqltls/mongo\.go$'
+        text: 'SA1019: x509\.(IsEncryptedPEMBlock|DecryptPEMBlock) has been deprecated'
     paths:
       - cmd/demo
       - cmd/i18ntool

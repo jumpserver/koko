@@ -112,6 +112,9 @@ func (s *mongoSession) wrapBSON(value any, kind string) goja.Value {
 }
 func (s *mongoSession) must(err error) {
 	if err != nil {
+		if s.control != nil && s.controlErr == nil && errors.Is(err, errMongoManaged) {
+			err = s.rejectOperation(s.ctx, err)
+		}
 		object := s.vm.NewGoError(err)
 		var labeler interface{ HasErrorLabel(string) bool }
 		if errors.As(err, &labeler) {

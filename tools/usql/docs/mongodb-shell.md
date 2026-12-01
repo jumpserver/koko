@@ -6,6 +6,12 @@ Goja executes JavaScript inside the statically built Go executable. The pinned
 gomongo executor remains the fallback for ordinary collection helpers.
 No Node.js installation, mongosh process or native encryption library is used.
 
+## Koko-managed sessions
+
+Koko authorizes the complete JavaScript program and each evaluated database operation before dispatch. The operation check includes the database and the canonical Extended JSON command. Nested audit records use a fixed operation label because evaluated arguments can contain data from earlier queries. The maximum input is 64 KiB per authorization.
+
+Use shell session handles for transactions. Koko retains the writer while a transaction is active. Both bulk modes authorize individual writes. Cursor creation and each additional server batch require authorization. Managed change streams use an explicit aggregation. After interruption, callers can resume with a delivered event's resume token. Client-initiated connections, identity or connection setting changes, local script loading and credential-bearing commands are disabled in managed sessions. Connection setup, topology discovery and resource cleanup remain driver-managed.
+
 ## Supported interfaces
 
 | Area | Interfaces |

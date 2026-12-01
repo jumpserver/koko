@@ -3,6 +3,7 @@ package nosql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -204,6 +205,18 @@ func (h *mongoHandle) command(database string, command bson.D) bson.D {
 // Writes and unknown commands always select a primary, regardless of a
 // connection's read preference. Explicit runReadCommand can opt into reads.
 func (h *mongoHandle) runCommand(database string, command bson.D, read bool) bson.D {
+	result, err := h.dispatchCommand(database, command, read)
+	var writeErr mongo.WriteException
+	if h.s.control == nil || result == nil || !errors.As(err, &writeErr) {
+		h.s.must(err)
+	}
+	return result
+}
+
+func (h *mongoHandle) dispatchCommand(database string, command bson.D, read bool) (bson.D, error) {
+	if err := h.s.checkSessionFields(command); err != nil {
+		return nil, err
+	}
 	keys := make(map[string]bool, len(command))
 	for _, e := range command {
 		if keys[e.Key] {
@@ -216,11 +229,30 @@ func (h *mongoHandle) runCommand(database string, command bson.D, read bool) bso
 	if read && h.session == nil && h.connection().readPreference != nil {
 		opts.SetReadPreference(h.connection().readPreference)
 	}
-	h.s.must(h.client().Database(database).RunCommand(h.context(), h.prepareCommand(command), opts).Decode(&result))
-	return result
+	command = h.prepareCommand(command)
+	err := h.s.operation(h.context(), database, command, func(ctx context.Context) error {
+		if err := h.client().Database(database).RunCommand(ctx, command, opts).Decode(&result); err != nil {
+			return err
+		}
+		if h.s.control != nil {
+			if err := mongoWriteFailure(result); err != nil {
+				return err
+			}
+			mongoResultCounts(ctx, command[0].Key, result)
+		}
+		return nil
+	})
+	return result, err
 }
 func (h *mongoHandle) write(command bson.D) bson.D {
-	result := h.command(h.database, command)
+	result, err := h.dispatchCommand(h.database, command, mongoReadCommand(command))
+	h.s.must(err)
+	if h.s.control == nil {
+		h.s.must(mongoWriteFailure(result))
+	}
+	return result
+}
+func mongoWriteFailure(result bson.D) error {
 	var exception mongo.WriteException
 	if labels, ok := docGet(result, "errorLabels").(bson.A); ok {
 		for _, label := range labels {
@@ -238,11 +270,13 @@ func (h *mongoHandle) write(command bson.D) bson.D {
 	}
 	if len(exception.WriteErrors) > 0 || exception.WriteConcernError != nil {
 		raw, err := bson.Marshal(result)
-		h.s.must(err)
+		if err != nil {
+			return err
+		}
 		exception.Raw = raw
-		h.s.must(exception)
+		return exception
 	}
-	return result
+	return nil
 }
 
 func (h *mongoHandle) acknowledged(command bson.D) bool {
@@ -257,6 +291,10 @@ func (s *mongoSession) requiredDocument(value goja.Value, name string) bson.D {
 	return s.document(value)
 }
 func (h *mongoHandle) helper(method string, call goja.FunctionCall) goja.Value {
+	// These compatibility helpers can submit driver calls inside gomongo.
+	if h.s.control != nil {
+		return h.managedCollectionInfo(method, call)
+	}
 	arguments := make([]string, len(call.Arguments))
 	for i, value := range call.Arguments {
 		literal, err := shellLiteral(h.s.toBSON(value))

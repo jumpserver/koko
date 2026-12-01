@@ -2,6 +2,7 @@ package srvconn
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/internal/usqltls"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 )
 
 func TestNativeNoSQLArgs(t *testing.T) {
@@ -43,6 +45,21 @@ func TestNativeNoSQLArgs(t *testing.T) {
 		t.Fatal("empty password should not open a separate prompt")
 	}
 }
+
+type noSQLPTYPolicy struct {
+	denied chan commandcontrol.Request
+}
+
+func (noSQLPTYPolicy) Ready(context.Context, bool, uint64) error { return nil }
+func (p noSQLPTYPolicy) Authorize(_ context.Context, r commandcontrol.Request) (commandcontrol.Decision, error) {
+	action := commandcontrol.Allow
+	if (r.Kind == commandcontrol.KindRedis || r.Kind == commandcontrol.KindMongoOperation) && strings.Contains(r.Command, "koko-deny-marker") {
+		action = commandcontrol.Deny
+		p.denied <- r
+	}
+	return commandcontrol.Decision{ID: r.ID, Action: action}, nil
+}
+func (noSQLPTYPolicy) Report(context.Context, commandcontrol.Result) error { return nil }
 
 func TestLiveNativeNoSQLPTY(t *testing.T) {
 	binary := os.Getenv("USQL_NOSQL_TEST_BINARY")
@@ -95,7 +112,10 @@ func TestLiveNativeNoSQLPTY(t *testing.T) {
 					opts = append(opts, SqlCaCert(read("tls-ca")), SqlClientCert(read("tls-cert")), SqlCertKey(read("tls-key")))
 				}
 			}
-			var conn ServerConnection
+			var conn interface {
+				ServerConnection
+				NativeCommandSession() *commandcontrol.Session
+			}
 			if test.name == "MongoDB" {
 				conn, err = NewMongoDBConnection(opts...)
 			} else {
@@ -105,6 +125,8 @@ func TestLiveNativeNoSQLPTY(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
+			policy := noSQLPTYPolicy{denied: make(chan commandcontrol.Request, 1)}
+			go func() { _ = conn.NativeCommandSession().Serve(t.Context(), policy) }()
 			reader := bufio.NewReader(conn)
 			readUntil := func(want string) string {
 				t.Helper()
@@ -161,6 +183,21 @@ func TestLiveNativeNoSQLPTY(t *testing.T) {
 			write(test.command + "\r")
 			readUntil(test.want)
 			readUntil("> ")
+			denied := "ECHO koko-deny-marker"
+			if test.name == "MongoDB" {
+				denied = `db.runCommand({["pi"+"ng"]:1,comment:"koko-deny-marker"})`
+			}
+			write(denied + "\r")
+			readUntil("command authorization denied")
+			readUntil("> ")
+			select {
+			case req := <-policy.denied:
+				if test.name == "MongoDB" && (req.ParentID == 0 || req.Raw != "ping") {
+					t.Fatal("computed MongoDB operation not authorized inside its submitted script")
+				}
+			default:
+				t.Fatal("denied command did not reach native policy")
+			}
 			for _, marker := range []string{"tapd-first", "tapd-second"} {
 				write(test.echo + marker + test.suffix + "\r")
 				readUntil("\r\n" + marker + "\r\n")
