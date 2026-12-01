@@ -1,0 +1,8 @@
+---
+exclude_paths:
+  - "pkg/chen/third_party/**"
+  - "tools/usql/text/license.go"
+engines:
+  lizard:
+    exclude_paths:
+      - "**/*_test.go"
