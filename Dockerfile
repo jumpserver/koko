@@ -80,5 +80,3 @@ VOLUME /opt/koko/data /opt/kael/data
 ENTRYPOINT ["/init"]
 
 EXPOSE 2222 5000 5001 8083
-
-STOPSIGNAL SIGQUIT
