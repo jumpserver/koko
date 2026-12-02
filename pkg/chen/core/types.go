@@ -209,6 +209,7 @@ type AuditRecord struct {
 	ID     string
 	SQL    string
 	Output string
+	Replay *ReplayEvent // presentation only; never sent to command storage
 	// ReplayOutput contains only the result values already masked for display.
 	// Command audit keeps its summary while session replay retains the result.
 	ReplayOutput string

@@ -114,7 +114,7 @@ func (v *Server) catalogProgramObject(w http.ResponseWriter, r *http.Request) {
 	}
 	var policy *core.PolicyError
 	if errors.As(err, &policy) {
-		req.outcome = policy.Code
+		req.definitionOutcome(policy.Code)
 		if !v.finishCatalog(w, r, req, 0, nil) {
 			return
 		}
@@ -127,7 +127,7 @@ func (v *Server) catalogProgramObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
-		req.outcome = data.Status
+		req.definitionOutcome(data.Status)
 	}
 	if v.finishCatalog(w, r, req, 1, err) {
 		writeJSON(w, 200, data)

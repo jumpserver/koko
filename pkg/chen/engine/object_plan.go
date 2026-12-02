@@ -335,10 +335,46 @@ func (v *Server) recheckObjectPolicies(ctx context.Context, s *session, approved
 	return nil
 }
 
+// A step exposes the SQL already masked for preview. Its policy SQL and driver
+// bindings can contain unmasked arguments and must stay out of the recording.
+func (p *objectPlan) replayAction(step int) *core.ReplayEvent {
+	ref := p.commands.Ref
+	action := p.req.Action
+	switch action {
+	case "readDefinition":
+		action = "Read definition"
+	case "fetchCursor":
+		action = "Fetch cursor"
+	case "setState":
+		action = "Change state"
+	case "invoke":
+		action = "Invoke"
+	case "create":
+		action = "Create"
+	case "edit":
+		action = "Edit"
+	case "rename":
+		action = "Rename"
+	case "drop":
+		action = "Drop"
+	}
+	title := action + " " + string(ref.Kind) + " · " + strings.TrimPrefix(ref.Schema+"."+ref.Name, ".")
+	if step > 0 && len(p.commands.Steps) > 1 {
+		title += fmt.Sprintf(" (step %d/%d)", step, len(p.commands.Steps))
+	}
+	event := &core.ReplayEvent{Kind: "operation", Title: title, Important: true}
+	if step > 0 {
+		event.Kind = "sql"
+		event.Title += "\n" + p.commands.Steps[step-1].SQL
+	}
+	return event
+}
+
 func (e *execution) objectBoundaryAudit(command string) core.AuditRecord {
 	decision := e.objectDecisions[command]
 	return core.AuditRecord{
 		ID: e.view.ID + ":" + strings.ToLower(command), SQL: command,
+		Replay:    &core.ReplayEvent{Kind: "transaction", Title: command, Important: true},
 		StartedAt: time.Now(), RiskClassified: true,
 		ACLID: decision.ACLID, GroupID: decision.GroupID, RiskLevel: decision.RiskLevel,
 	}

@@ -42,6 +42,7 @@ func (v *Server) objectRecovery(w http.ResponseWriter, r *http.Request) {
 	scope := &catalogRequest{session: s, conn: c.conn, ctx: ctx, database: p.commands.Ref.Database, scope: catalogScope{
 		operation: "object-recovery", ref: p.commands.Ref, kind: string(p.commands.Ref.Kind), schema: p.commands.Ref.Schema,
 	}}
+	scope.describeProgramCatalog()
 	if err := v.catalogAudit(scope, "requested", 0); err != nil {
 		fail(w, 503, "audit_persistence_failed", "Recovery access could not be audited")
 		return

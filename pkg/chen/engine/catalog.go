@@ -33,6 +33,8 @@ type catalogPage[T any] struct {
 type catalogRequest struct {
 	session  *session
 	resource *catalogResource
+	replay   core.ReplayEvent
+	unit     string
 	conn     *sql.Conn
 	ctx      context.Context
 	database string
@@ -282,6 +284,7 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		}
 		request.after = after
 	}
+	request.describeProgramCatalog()
 	if err := v.catalogAudit(request, "requested", 0); err != nil {
 		finish()
 		fail(w, 503, "audit_persistence_failed", "Catalog access could not be audited")
@@ -314,7 +317,8 @@ func (v *Server) catalogAudit(req *catalogRequest, outcome string, count int) er
 	if req.scope.operation == "overview" {
 		output += fmt.Sprintf(" section=%s sort=%s", req.scope.section, req.scope.sort)
 	}
-	return v.provider.Record(ctx, req.session.grant, core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen catalog " + req.scope.operation + " */", Output: output, StartedAt: now, FinishedAt: now})
+	record := core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen catalog " + req.scope.operation + " */", Output: output, StartedAt: now, FinishedAt: now}
+	return v.recordCatalogReplay(ctx, req, record, outcome, count)
 }
 func (v *Server) finishCatalog(w http.ResponseWriter, r *http.Request, req *catalogRequest, count int, err error) bool {
 	if req.ctx.Err() != nil {
@@ -350,35 +354,37 @@ func (v *Server) finishCatalog(w http.ResponseWriter, r *http.Request, req *cata
 	return true
 }
 func catalogError(w http.ResponseWriter, r *http.Request, s *session, err error) {
+	status, api := catalogFailure(r, s, err)
+	fail(w, status, api.Code, api.Message)
+}
+
+func catalogFailure(r *http.Request, s *session, err error) (int, APIError) {
 	if diagnostic := safeDatabaseError(err); diagnostic != nil {
 		switch diagnostic.Code {
 		case "42501", "MSSQL_229", "MSSQL_916", "MSSQL_4060", "CLICKHOUSE_497":
 			err = errors.Join(sqlservice.ErrCatalogForbidden, err)
 		}
 	}
+	if status, api := catalogProgramFailure(err); status != 0 && s.ctx.Err() == nil && !errors.Is(err, sqlservice.ErrCatalogForbidden) {
+		return status, api
+	}
 	switch {
 	case s.ctx.Err() != nil:
-		fail(w, 410, "session_closed", "Session is closed")
+		return 410, APIError{"session_closed", "Session is closed"}
 	case errors.Is(err, sqlservice.ErrCatalogForbidden):
-		fail(w, 403, "catalog_forbidden", "Catalog access is denied")
-	case errors.Is(err, sqlservice.ErrCatalogUnsupported):
-		fail(w, 422, "catalog_operation_unsupported", "This operation is not currently supported for the connected database version.")
-	case errors.Is(err, errRoutineCatalogChanged):
-		fail(w, 409, "catalog_contract_changed", "Catalog version changed; refresh the object list")
-	case errors.Is(err, sqlservice.ErrObjectChanged):
-		fail(w, 409, "catalog_object_changed", "Object definition changed; read it again")
+		return 403, APIError{"catalog_forbidden", "Catalog access is denied"}
 	case errors.Is(err, sqlservice.ErrDiagramContractChanged):
-		fail(w, 409, "diagram_contract_changed", "Catalog product, version or fields changed; refresh the diagram")
+		return 409, APIError{"diagram_contract_changed", "Catalog product, version or fields changed; refresh the diagram"}
 	case errors.Is(err, sqlservice.ErrOverviewContractChanged):
-		fail(w, 409, "overview_contract_changed", "Catalog product, version or fields changed; refresh the overview")
+		return 409, APIError{"overview_contract_changed", "Catalog product, version or fields changed; refresh the overview"}
 	case errors.Is(err, sqlservice.ErrCatalogNotFound):
-		fail(w, 404, "catalog_not_found", "Object is unavailable or does not exist")
+		return 404, APIError{"catalog_not_found", "Object is unavailable or does not exist"}
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		fail(w, 504, "catalog_timeout", "Catalog request timed out")
+		return 504, APIError{"catalog_timeout", "Catalog request timed out"}
 	case r.Context().Err() != nil:
-		fail(w, 408, "request_canceled", "Catalog request was canceled")
+		return 408, APIError{"request_canceled", "Catalog request was canceled"}
 	default:
-		fail(w, 502, "catalog_failed", "Unable to read the authorized catalog")
+		return 502, APIError{"catalog_failed", "Unable to read the authorized catalog"}
 	}
 }
 

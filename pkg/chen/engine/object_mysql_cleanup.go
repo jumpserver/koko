@@ -37,7 +37,11 @@ func (v *Server) clearFailedObjectVariables(s *session, c *console, e *execution
 		invalidateEditConnection(s, c)
 		return false
 	}
-	before := time.Now()
+	record := core.AuditRecord{
+		ID: e.view.ID + ":cleanup", SQL: stmt, StartedAt: time.Now(), RiskClassified: true,
+		Replay: &core.ReplayEvent{Kind: "operation", Title: "Release routine output variables"},
+	}
+	startErr := core.StartReplay(v.provider, s.grant, &record)
 	_, err := c.conn.ExecContext(ctx, stmt)
 	msg, status := "Released routine output variables", "succeeded"
 	if err != nil {
@@ -50,11 +54,12 @@ func (v *Server) clearFailedObjectVariables(s *session, c *console, e *execution
 			x.ObjectPlan.Steps[last].Durability = "session"
 		}
 	})
-	record := core.AuditRecord{ID: e.view.ID + ":cleanup", SQL: stmt, Output: msg, StartedAt: before, FinishedAt: time.Now(), RiskClassified: true}
+	record.FinishedAt, record.Output = time.Now(), msg
+	record.Replay.Detail = msg
 	if err != nil {
 		record.Error = msg
 	}
 	auditCtx, cancel := context.WithTimeout(context.Background(), databaseCleanupTimeout)
 	defer cancel()
-	return v.provider.Record(auditCtx, s.grant, record) == nil
+	return v.provider.Record(auditCtx, s.grant, record) == nil && startErr == nil
 }

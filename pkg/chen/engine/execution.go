@@ -204,6 +204,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	objectTransaction := false
 	mysqlObject := e.objectPlan != nil && d.UsesMySQLSyntax() && e.objectPlan.req.Action != "readDefinition"
 	mysqlInvoke := mysqlObject && e.objectPlan.req.Action == "invoke"
+	if e.objectPlan != nil {
+		audit.Replay = e.objectPlan.replayAction(0)
+	}
 	var objectPolicies map[string]string
 	confirmedCancel := false
 	triggeredWarnings := map[string]core.AuditRecord{}
@@ -356,6 +359,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		if objectTransaction {
 			rollback := e.objectBoundaryAudit("ROLLBACK")
+			if err := core.StartReplay(v.provider, s.grant, &rollback); err != nil {
+				// A recorder failure must never prevent rollback.
+				auditStatus = "failed"
+			}
 			cleanup, stop := context.WithTimeout(context.Background(), databaseCleanupTimeout)
 			rbErr := v.recheckObjectPolicies(cleanup, s, objectPolicies, rollback.SQL)
 			if rbErr == nil {
@@ -763,6 +770,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		if len(analysis.Statements) > 1 && d == dialect.PostgreSQL && !c.manual {
 			audit = e.objectBoundaryAudit("BEGIN")
+			if err = core.StartReplay(v.provider, s.grant, &audit); err != nil {
+				failure(err, &APIError{"audit_persistence_failed", "Could not record the object transaction boundary"})
+				return
+			}
 			if err = v.recheckObjectPolicies(e.ctx, s, objectPolicies, "BEGIN"); err != nil {
 				denyCommand(err)
 				return
@@ -781,6 +792,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	for statementIndex, statement := range analysis.Statements {
 		e.objectStep = statementIndex
 		audit = core.AuditRecord{ID: fmt.Sprintf("%s:statement:%d", e.view.ID, statementIndex+1), SQL: statement.SQL, StartedAt: time.Now(), RiskClassified: true}
+		if p := e.objectPlan; p != nil {
+			audit.Replay = p.replayAction(statementIndex + 1)
+		}
 		if e.browse != nil || e.queryPage != nil || e.planMode != "" {
 			audit.SQL = e.sql
 		}
@@ -1138,6 +1152,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		audit = e.objectBoundaryAudit("COMMIT")
 		auditPending = true
 		triggeredWarnings = nil
+		if err = core.StartReplay(v.provider, s.grant, &audit); err != nil {
+			failure(err, &APIError{"audit_persistence_failed", "Could not record the object transaction boundary"})
+			return
+		}
 		if err := v.recheckObjectPolicies(e.ctx, s, objectPolicies, "COMMIT"); err != nil {
 			denyCommand(err)
 			return
