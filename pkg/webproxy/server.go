@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pires/go-proxyproto"
+
 	"github.com/jumpserver/koko/pkg/logger"
 )
 
@@ -16,6 +18,7 @@ const shutdownTimeout = 5 * time.Second
 
 type Server struct {
 	server      *http.Server
+	proxyPolicy proxyproto.ConnPolicyFunc
 	transport   *http.Transport
 	auth        proxyAuth
 	recordings  *recordingManager
@@ -23,9 +26,13 @@ type Server struct {
 	coreService webProxyService
 }
 
-func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
-
+func NewServer(bindHost, port, trustedProxyCIDRs, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
+	policy, err := webProxyPolicy(trustedProxyCIDRs)
+	if err != nil {
+		return nil, err
+	}
 	proxy := &Server{
+		proxyPolicy: policy,
 		transport: &http.Transport{
 			Proxy:                 nil,
 			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -55,9 +62,25 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 
 func (s *Server) Start() {
 	logger.Infof("Start Web proxy server at %s", s.server.Addr)
-	if err := s.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	listener, err := net.Listen("tcp", s.server.Addr)
+	if err == nil {
+		err = s.serve(listener)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Errorf("Web proxy server stopped unexpectedly: %s", err)
 	}
+}
+
+func (s *Server) serve(listener net.Listener) error {
+	if s.proxyPolicy != nil {
+		listener = &proxyproto.Listener{
+			Listener:          listener,
+			ConnPolicy:        s.proxyPolicy,
+			ReadHeaderTimeout: 3 * time.Second,
+			ValidateHeader:    requireProxyV1TCP,
+		}
+	}
+	return s.server.Serve(listener)
 }
 
 func (s *Server) Stop() {
