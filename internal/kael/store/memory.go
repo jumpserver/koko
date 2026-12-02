@@ -46,7 +46,7 @@ type memoryState struct {
 type memoryTx struct{ state *memoryState }
 
 type readinessPersistence interface {
-	Ready(context.Context) error
+	Ready(context.Context, *memoryState) error
 }
 
 type metricsPersistence interface {
@@ -202,15 +202,14 @@ func (s *Memory) Ready(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.RUnlock()
 		return errClosed
 	}
 	persistence, ok := s.persistence.(readinessPersistence)
-	s.mu.RUnlock()
 	if ok {
-		return persistence.Ready(ctx)
+		return persistence.Ready(ctx, s.state)
 	}
 	return ctx.Err()
 }

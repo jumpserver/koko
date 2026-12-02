@@ -29,7 +29,7 @@ func TestCoreStoreCommitRecovery(t *testing.T) {
 		{"refused", []error{component.ErrRuntimeStoreUnavailable, component.ErrRuntimeStoreUnavailable, component.ErrRuntimeStoreUnavailable}, false},
 		{"lost_then_success", []error{component.ErrRuntimeStoreCommitUncertain, nil}, false},
 		{"lost_then_refused", []error{component.ErrRuntimeStoreCommitUncertain, component.ErrRuntimeStoreUnavailable, component.ErrRuntimeStoreUnavailable}, true},
-		{"revision_conflict", []error{component.ErrRuntimeStoreRevisionConflict}, true},
+		{"revision_conflict", []error{component.ErrRuntimeStoreRevisionConflict}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0

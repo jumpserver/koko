@@ -129,11 +129,26 @@ func (p *corePersistence) BackfillAudit(state *memoryState) error {
 			n := min(50, len(audit.Messages))
 			batch.Messages, audit.Messages = audit.Messages[:n], audit.Messages[n:]
 		}
-		line, err := encodeCoreJournalRecord(journalPayload{Delta: &persistentDelta{}}, batch)
-		if err != nil {
-			return err
+		// A peer may have updated this batch while earlier batches were
+		// written. Resolve each ID from the synchronized state on every retry.
+		record := func() ([]byte, error) {
+			current := &auditProjection{Version: 1, Conversations: []auditConversation{}, Messages: []auditMessage{}}
+			for _, row := range batch.Conversations {
+				if value, ok := state.conversations[row.ID]; ok {
+					current.Conversations = append(current.Conversations, conversationAudit(value))
+				}
+			}
+			for _, row := range batch.Messages {
+				if value, ok := state.messages[row.ID]; ok {
+					current.Messages = append(current.Messages, messageAudit(value))
+				}
+			}
+			if len(current.Conversations) == 0 && len(current.Messages) == 0 {
+				return nil, nil
+			}
+			return encodeCoreJournalRecord(journalPayload{Delta: &persistentDelta{}}, current)
 		}
-		if err = p.appendLocked(false, line); err != nil {
+		if err := p.appendDeltaLocked(state, record, nil); err != nil {
 			return err
 		}
 	}

@@ -206,17 +206,21 @@ Service 依赖 `ports.Store` / `ports.Tx`，生产装配使用带 split persiste
 
 加载使用 `after`、`limit` 和一次性 nonce 分页，验证整页 HMAC receipt、记录顺序与 revision 后重放。提交绑定 `commit_id`、`expected_revision`、snapshot 标志、record 和 HMAC integrity；Core 按 commit ID 幂等，以 revision CAS 追加，Kael 校验返回的 revision、commit ID 和 receipt。
 
-网络错误和 5xx 最多尝试三次，每次使用同一提交请求。结果仍不确定、回执校验失败或 revision 冲突时，adapter 标记不可用，readiness 与后续写失败，需要重启并从 Journal 重放，不能猜测提交结果。单条历史 record 上限 8 MiB，超过上限直接拒绝，不使 adapter 进入不可用状态。
+网络错误和 5xx 最多尝试三次，每次使用同一提交请求。重试后仍无法确认提交结果时，存储进入不可用状态，需重启并从 Journal 重放。单条历史记录上限为 8 MiB。
 
 正常运行持续追加历史 delta，不周期性生成 snapshot 或清除早期记录，启动重放开销随历史增长。载入包含完整运行态的旧版 Kael Journal 时，现有加载代码会分离 Terminal 数据并写入精简历史 snapshot；该路径不导入旧 Platform ORM 或 Koko 历史。
 
-所有 Kael component account 使用同一个 `default` store，当前只支持一个活动写入者。CAS 提供冲突检测，不提供多实例状态同步或分布式 Run ownership。Core 故障时普通历史不会自动改写本地。
+所有 Kael 组件账户使用同一个 `default` store。就绪探测和明确的 CAS 版本冲突会触发增量重放，副本校验日志页后合并共享历史。不同会话的独立写入会按新版本重试，最多尝试八个版本。同一会话的历史已被其他副本修改，或共享历史中的消息幂等键冲突时，本次事务返回冲突，调用方可重新读取再提交。持续竞争达到重试上限时返回临时不可用。
+
+活动 Run、Panel 和 SSE 订阅归创建它们的副本管理。多副本部署需要会话亲和，且每个副本单独挂载本地数据目录。
 
 Core Journal 无按 user/org 的物理 purge、级联删除或 retention。Conversation DELETE 是软删除，相关 Message/Artifact 历史并未因此物理清除。
 
 ### Terminal JSONL 与重启
 
 Terminal Journal 为带版本、checksum 的事务记录，启动时仅截断末尾不完整记录，按阈值原子压缩快照。状态持久化成功后才对进程内读者和订阅者可见。
+
+Terminal 事务先写本地 JSONL，再向 Core 提交审计。若本地状态已落盘而 Core 审计最终失败，副本停止继续写入，重启后从本地 Journal 恢复并回填审计。
 
 重启恢复 Terminal 历史后，未完成 Run 收敛为 `interrupted/process_restarted`，相关未完成消息和工具取消，未决 Approval 过期，Panel/Registration 过期。客户端必须建立新的执行绑定；持久化记录不等于恢复浏览器连接。
 

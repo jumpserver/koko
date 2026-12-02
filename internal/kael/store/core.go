@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -19,6 +20,7 @@ import (
 const (
 	coreStorePageSize       = 1000
 	coreStoreCommitAttempts = 3
+	coreStoreCASAttempts    = 8
 	coreStoreMaxRecordBytes = 8 * 1024 * 1024
 )
 
@@ -39,6 +41,16 @@ func NewCore(client *component.Client, runtimeRoot string, options ...RetentionO
 	if client == nil {
 		return nil, fmt.Errorf("Core runtime store client is required")
 	}
+	// A legacy snapshot can only replace the exact revision it was built from.
+	for attempt := 1; ; attempt++ {
+		store, err := newCore(client, runtimeRoot, options...)
+		if !errors.Is(err, component.ErrRuntimeStoreRevisionConflict) || attempt == coreStoreCommitAttempts {
+			return store, err
+		}
+	}
+}
+
+func newCore(client coreRuntimeStoreClient, runtimeRoot string, options ...RetentionOptions) (*Memory, error) {
 	core, loadedCore, err := openCorePersistence(client)
 	if err != nil {
 		return nil, err
@@ -75,25 +87,17 @@ func NewCore(client *component.Client, runtimeRoot string, options ...RetentionO
 		}
 	}
 
-	if err = core.BackfillAudit(mergeMemoryStates(coreState, terminalState)); err != nil {
-		return nil, fmt.Errorf("backfill Core audit history: %w", err)
-	}
-	now := time.Now().UTC()
-	coreState, err = recoverPersistence(core, coreState, now)
-	if err != nil {
-		return nil, fmt.Errorf("recover Core runtime state: %w", err)
-	}
-	previousTerminal := terminalState
-	terminalState, err = recoverPersistence(terminal, terminalState, now)
+	terminalState, err = recoverPersistence(terminal, terminalState, time.Now().UTC())
 	if err != nil {
 		return nil, fmt.Errorf("recover Terminal AI runtime state: %w", err)
 	}
-	if err = core.commitWithAudit(coreState, coreState, auditChanges(previousTerminal, terminalState)); err != nil {
-		return nil, fmt.Errorf("audit recovered Terminal AI state: %w", err)
+	state := mergeMemoryStates(coreState, terminalState)
+	if err = core.BackfillAudit(state); err != nil {
+		return nil, fmt.Errorf("backfill Core audit history: %w", err)
 	}
 	closeTerminal = false
 	return &Memory{
-		state:       mergeMemoryStates(coreState, terminalState),
+		state:       state,
 		persistence: &splitPersistence{core: core, terminal: terminal},
 	}, nil
 }
@@ -110,50 +114,90 @@ func recoverPersistence(persistence statePersistence, state *memoryState, now ti
 	return next, nil
 }
 
-func openCorePersistence(client *component.Client) (*corePersistence, *memoryState, error) {
-	state := newMemoryState()
-	after := uint64(0)
-	recordsSinceSnapshot := 0
+func openCorePersistence(client coreRuntimeStoreClient) (*corePersistence, *memoryState, error) {
+	p := &corePersistence{client: client}
+	state, err := p.replayLocked(context.Background(), newMemoryState)
+	if state == nil {
+		state = newMemoryState()
+	}
+	return p, state, err
+}
+
+// Replay into a private state. Publish the cursor only after every page has
+// validated. Finish once a page reaches the initial head, even if peers append.
+func (p *corePersistence) replayLocked(ctx context.Context, base func() *memoryState) (*memoryState, error) {
+	after, recordsSinceSnapshot := p.revision, p.recordsSinceSnapshot
+	var state *memoryState
+	var head uint64
 	for {
-		page, err := client.LoadRuntimeStore(after, coreStorePageSize)
+		page, err := p.client.LoadRuntimeStoreContext(ctx, after, coreStorePageSize)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
+		}
+		if after == p.revision {
+			head = page.Revision
+		}
+		if page.Revision < after || page.Revision < head {
+			return nil, p.poisonLocked(fmt.Errorf("Core runtime store head regressed to revision %d", page.Revision))
 		}
 		for _, item := range page.Results {
-			if item.Revision <= after {
-				return nil, nil, fmt.Errorf("Core runtime store returned non-increasing revision %d", item.Revision)
+			if item.Revision <= after || item.Revision > page.Revision {
+				return nil, fmt.Errorf("Core runtime store returned invalid revision %d after %d", item.Revision, after)
 			}
 			if item.Revision != after+1 && !item.Snapshot {
-				return nil, nil, fmt.Errorf("Core runtime store skipped from revision %d to non-snapshot revision %d", after, item.Revision)
+				return nil, fmt.Errorf("Core runtime store skipped from revision %d to non-snapshot revision %d", after, item.Revision)
 			}
 			payload, err := decodeCoreRecord(item.Record)
 			if err != nil {
-				return nil, nil, fmt.Errorf("decode Core runtime store revision %d: %w", item.Revision, err)
+				return nil, fmt.Errorf("decode Core runtime store revision %d: %w", item.Revision, err)
 			}
 			if item.Snapshot != (payload.Snapshot != nil) {
-				return nil, nil, fmt.Errorf("Core runtime store revision %d has inconsistent snapshot metadata", item.Revision)
+				return nil, fmt.Errorf("Core runtime store revision %d has inconsistent snapshot metadata", item.Revision)
 			}
 			if payload.Snapshot != nil {
 				state = payload.Snapshot.memoryState()
 				recordsSinceSnapshot = 0
 			}
 			if payload.Delta != nil {
+				if state == nil {
+					state = base()
+				}
 				applyPersistentDelta(state, *payload.Delta)
 				recordsSinceSnapshot++
 			}
 			after = item.Revision
 		}
-		if page.HasMore {
-			if len(page.Results) == 0 {
-				return nil, nil, fmt.Errorf("Core runtime store pagination did not advance")
-			}
-			continue
+		if page.HasMore && (len(page.Results) == 0 || after >= page.Revision) {
+			return nil, fmt.Errorf("Core runtime store pagination did not advance")
 		}
-		if page.Revision != after {
-			return nil, nil, fmt.Errorf("Core runtime store load ended at revision %d, expected %d", after, page.Revision)
+		if !page.HasMore && page.Revision != after {
+			return nil, fmt.Errorf("Core runtime store load ended at revision %d, expected %d", after, page.Revision)
 		}
-		return &corePersistence{client: client, revision: after, recordsSinceSnapshot: recordsSinceSnapshot}, state, nil
+		if after >= head {
+			p.revision, p.recordsSinceSnapshot = after, recordsSinceSnapshot
+			return state, nil
+		}
 	}
+}
+
+// Only merge durable changes. Local panels, running turns, streaming messages
+// and the Terminal JSONL history are owned by this process.
+func (p *corePersistence) refreshLocked(ctx context.Context, live *memoryState) (persistentDelta, error) {
+	var before *memoryState
+	base := func() *memoryState {
+		before = corePersistableState(live)
+		return before.clone()
+	}
+	state, err := p.replayLocked(ctx, base)
+	if err != nil || state == nil {
+		return persistentDelta{}, err
+	}
+	if before == nil { // Replay started with a snapshot.
+		before = corePersistableState(live)
+	}
+	delta := diffPersistentState(before, corePersistableState(state))
+	applyPersistentDelta(live, delta)
+	return delta, nil
 }
 
 func decodeCoreRecord(line string) (journalPayload, error) {
@@ -188,9 +232,8 @@ func (p *corePersistence) commitWithAudit(previous, next *memoryState, audit *au
 	if p.poisoned != nil {
 		return p.unavailableLocked()
 	}
-	previous = corePersistableState(previous)
-	next = corePersistableState(next)
-	delta := diffPersistentState(previous, next)
+	base := corePersistableState(previous)
+	delta := diffPersistentState(base, corePersistableState(next))
 	if delta.empty() && audit == nil {
 		return nil
 	}
@@ -198,7 +241,94 @@ func (p *corePersistence) commitWithAudit(previous, next *memoryState, audit *au
 	if err != nil {
 		return err
 	}
-	return p.appendLocked(false, line)
+	return p.appendDeltaLocked(previous, func() ([]byte, error) { return line, nil }, func(remote persistentDelta) error {
+		localKeys := historyKeys(delta, base)
+		for key := range historyKeys(remote, base) {
+			if _, exists := localKeys[key]; exists {
+				return fmt.Errorf("%w: Core history changed during the transaction", ports.ErrConflict)
+			}
+		}
+		applyPersistentDelta(next, remote)
+		return nil
+	})
+}
+
+type historyKey struct{ kind, id, organization, subject string }
+
+// A message also depends on its conversation and the owner's idempotency key.
+// An attachment belongs to the conversation of its message.
+func historyKeys(delta persistentDelta, base *memoryState) map[historyKey]struct{} {
+	keys := make(map[historyKey]struct{})
+	conversation := func(id string) { keys[historyKey{kind: "conversation", id: id}] = struct{}{} }
+	message := func(id string) {
+		keys[historyKey{kind: "message", id: id}] = struct{}{}
+		value, ok := delta.Upserts.Messages[id]
+		if !ok {
+			value = base.messages[id]
+		}
+		conversation(value.ConversationID)
+		if value.IdempotencyKey != "" {
+			keys[historyKey{"idempotency", value.IdempotencyKey, value.OrganizationID, value.SubjectID}] = struct{}{}
+		}
+	}
+	artifact := func(id string) {
+		keys[historyKey{kind: "artifact", id: id}] = struct{}{}
+		value, ok := delta.Upserts.Artifacts[id]
+		if !ok {
+			value = base.artifacts[id]
+		}
+		message(value.MessageID)
+	}
+	for id := range delta.Upserts.Conversations {
+		conversation(id)
+	}
+	for _, id := range delta.Deletes.Conversations {
+		conversation(id)
+	}
+	for id := range delta.Upserts.Messages {
+		message(id)
+	}
+	for _, id := range delta.Deletes.Messages {
+		message(id)
+	}
+	for id := range delta.Upserts.Artifacts {
+		artifact(id)
+	}
+	for _, id := range delta.Deletes.Artifacts {
+		artifact(id)
+	}
+	return keys
+}
+
+func (p *corePersistence) appendDeltaLocked(live *memoryState, record func() ([]byte, error), merge func(persistentDelta) error) error {
+	for attempt := 0; attempt < coreStoreCASAttempts; attempt++ {
+		line, err := record()
+		if err != nil || len(line) == 0 {
+			return err
+		}
+		err = p.appendLocked(false, line)
+		if !errors.Is(err, component.ErrRuntimeStoreRevisionConflict) {
+			return err
+		}
+		if attempt > 0 {
+			// Spread repeated CAS retries before fetching the next revision.
+			time.Sleep(rand.N(time.Duration(attempt) * 15 * time.Millisecond))
+		}
+		before := p.revision
+		remote, err := p.refreshLocked(context.Background(), live)
+		if err != nil {
+			return fmt.Errorf("%w: refresh Core history: %w", ports.ErrUnavailable, err)
+		}
+		if before == p.revision {
+			return fmt.Errorf("%w: Core revision conflict without a newer signed revision", ports.ErrUnavailable)
+		}
+		if merge != nil {
+			if err = merge(remote); err != nil {
+				return err
+			}
+		}
+	}
+	return fmt.Errorf("%w: Core history advanced on every commit attempt", ports.ErrUnavailable)
 }
 
 // ReplaceSnapshot immediately replaces an older Core runtime snapshot with the
@@ -233,7 +363,10 @@ func (p *corePersistence) appendLocked(snapshot bool, line []byte) error {
 			break
 		}
 		if errors.Is(err, component.ErrRuntimeStoreRevisionConflict) {
-			return p.poisonLocked(fmt.Errorf("runtime store revision conflict: %v", err))
+			if uncertainSeen {
+				return p.poisonLocked(fmt.Errorf("revision conflict after an uncertain commit: %v", err))
+			}
+			return err
 		}
 		uncertain := errors.Is(err, component.ErrRuntimeStoreCommitUncertain)
 		unavailable := errors.Is(err, component.ErrRuntimeStoreUnavailable)
@@ -453,7 +586,7 @@ func removeConversationSubgraphs(result *memoryState, conversations map[string]s
 	return result
 }
 
-func (p *corePersistence) Ready(ctx context.Context) error {
+func (p *corePersistence) Ready(ctx context.Context, state *memoryState) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -465,12 +598,8 @@ func (p *corePersistence) Ready(ctx context.Context) error {
 	if p.poisoned != nil {
 		return p.unavailableLocked()
 	}
-	page, err := p.client.LoadRuntimeStoreContext(ctx, p.revision, 1)
-	if err != nil {
+	if _, err := p.refreshLocked(ctx, state); err != nil {
 		return fmt.Errorf("check Core runtime store: %w", err)
-	}
-	if page.Revision != p.revision || len(page.Results) > 0 || page.HasMore {
-		return p.poisonLocked(fmt.Errorf("Core runtime store advanced from local revision %d to %d", p.revision, page.Revision))
 	}
 	return nil
 }
