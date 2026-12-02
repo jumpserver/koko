@@ -22,6 +22,9 @@ BOOTSTRAP_TOKEN: <PleasgeChangeSameWithJumpserver>
 WEB_PROXY_ENABLED: true
 WEB_PROXY_BIND_HOST: 127.0.0.1
 WEB_PROXY_PORT: 5001
+# 仅填写直接连接 KoKo 的可信代理 CIDR，以逗号分隔。来自这些地址的连接必须发送 PROXY v1 TCP4/TCP6 头。
+# 默认为空，所有连接使用 TCP 对端地址。
+# WEB_PROXY_TRUSTED_PROXY_CIDRS: "192.0.2.10/32,2001:db8::10/128"
 WEB_PROXY_RECORDING_ENABLED: true
 WEB_PROXY_FFMPEG_PATH: ffmpeg
 

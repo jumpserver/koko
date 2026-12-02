@@ -29,6 +29,7 @@ type Config struct {
 	WebProxyEnabled          bool   `mapstructure:"WEB_PROXY_ENABLED"`
 	WebProxyBindHost         string `mapstructure:"WEB_PROXY_BIND_HOST"`
 	WebProxyPort             string `mapstructure:"WEB_PROXY_PORT"`
+	WebProxyTrustedCIDRs     string `mapstructure:"WEB_PROXY_TRUSTED_PROXY_CIDRS"`
 	WebProxyRecordingEnabled bool   `mapstructure:"WEB_PROXY_RECORDING_ENABLED"`
 	WebProxyFFmpegPath       string `mapstructure:"WEB_PROXY_FFMPEG_PATH"`
 	SSHTimeout               int    `mapstructure:"SSH_TIMEOUT"`
