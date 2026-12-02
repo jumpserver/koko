@@ -88,6 +88,7 @@ func RunForever(confPath string) {
 		if err != nil {
 			logger.Fatalf("Invalid Web proxy configuration: %s", err)
 		}
+		webProxySrv.SetInternalTargets(internalWebProxyTargets(conf)...)
 	}
 	appContext, cancel := context.WithCancel(context.Background())
 	app := &Koko{
@@ -103,6 +104,18 @@ func RunForever(confPath string) {
 	runTasks(jmsService, lionRuntime, chenRuntime)
 	<-gracefulStop
 	app.Stop()
+}
+
+func internalWebProxyTargets(conf config.Config) []string {
+	targets := []string{
+		conf.CoreHost,
+		conf.VideoWorkerHost,
+		conf.RedisHost,
+		conf.RedisSentinelHosts,
+		conf.GuaHost,
+		conf.GuacdAddrs,
+	}
+	return append(targets, conf.RedisClusters...)
 }
 
 func bootstrap() {
