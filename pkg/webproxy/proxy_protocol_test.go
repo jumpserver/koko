@@ -37,7 +37,10 @@ func TestWebProxyClientAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, remoteHost(r.RemoteAddr))
+				if got := remoteHost(r.RemoteAddr); got != tt.want {
+					t.Errorf("request client address = %q, want %q", got, tt.want)
+				}
+				w.WriteHeader(http.StatusNoContent)
 			})
 			l, err := net.Listen("tcp4", s.server.Addr)
 			if err != nil {
@@ -57,26 +60,27 @@ func TestWebProxyClientAddress(t *testing.T) {
 			if _, err = io.WriteString(c, tt.prefix+"GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.99\r\nConnection: close\r\n\r\n"); err != nil {
 				t.Fatal(err)
 			}
-			res, err := http.ReadResponse(bufio.NewReader(c), nil)
-			if err != nil {
-				var timeout net.Error
-				if tt.want != "" || (errors.As(err, &timeout) && timeout.Timeout()) {
-					t.Fatal(err)
-				}
-				return
-			}
-			defer res.Body.Close()
-			if tt.want == "" {
-				if res.StatusCode < 400 {
-					t.Fatalf("unexpected HTTP status %d", res.StatusCode)
-				}
-				return
-			}
-			body, err := io.ReadAll(res.Body)
-			if err != nil || res.StatusCode != http.StatusOK || string(body) != tt.want {
-				t.Fatalf("HTTP status %d, address %q, error %v", res.StatusCode, body, err)
-			}
+			checkWebProxyResponse(t, c, tt.want != "")
 		})
+	}
+}
+
+func checkWebProxyResponse(t *testing.T, conn net.Conn, wantAccepted bool) {
+	t.Helper()
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		var timeout net.Error
+		if wantAccepted || (errors.As(err, &timeout) && timeout.Timeout()) {
+			t.Fatal(err)
+		}
+		return
+	}
+	defer res.Body.Close()
+	if wantAccepted && res.StatusCode != http.StatusNoContent {
+		t.Fatalf("accepted request returned HTTP %d, want 204", res.StatusCode)
+	}
+	if !wantAccepted && res.StatusCode < 400 {
+		t.Fatalf("rejected request returned HTTP %d", res.StatusCode)
 	}
 }
 
