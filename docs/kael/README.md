@@ -11,9 +11,9 @@
 
 ## 在 KoKo 镜像中运行 Kael
 
-s6 使用相同的容器用户启动 KoKo 和 Kael，镜像默认为 root。迁移时先停止旧 Kael，再将原数据目录以可读写方式挂载到 `/opt/kael/data`，即可复用原有组件密钥。多副本部署时保留一个活动实例，在其余副本上设置 `KAEL_ENABLED=false` 或 `0`。
+s6 使用相同的容器用户启动 KoKo 和 Kael，镜像默认为 root。迁移时先停止旧 Kael，再将原数据目录以可读写方式挂载到 `/opt/kael/data`，即可复用原有组件密钥。多个 Kael 副本可向同一 Core 写入会话历史和审计。每个副本应使用独立的 `/opt/kael/data` 卷，分别保存组件密钥、Terminal 历史与附件。
 
-配置文件可挂载到 `/opt/kael/config.yml`，也可用 `KAEL_NAME`、`KAEL_BIND_HOST` 和 `KAEL_HTTP_PORT` 单独配置 Kael。网关应将 `/kael/` 转发到启用 Kael 的实例，默认端口为 `8083`，保留路径前缀并关闭 SSE 缓冲。就绪探测端点为 `/kael/health/ready`。
+配置文件可挂载到 `/opt/kael/config.yml`，也可用 `KAEL_NAME`、`KAEL_BIND_HOST` 和 `KAEL_HTTP_PORT` 单独配置 Kael。网关应将同一活动会话的 `/kael/` 请求（含 SSE 重连和工具回执）转发到创建它的副本。默认端口为 `8083`，保留路径前缀并关闭 SSE 缓冲。就绪探测端点为 `/kael/health/ready`。
 
 ## 许可证
 

@@ -457,7 +457,7 @@ func (p *jsonlPersistence) Commit(previous, next *memoryState) error {
 	return nil
 }
 
-func (p *jsonlPersistence) Ready(ctx context.Context) error {
+func (p *jsonlPersistence) Ready(ctx context.Context, _ *memoryState) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
