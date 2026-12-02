@@ -369,6 +369,14 @@ func (ad *AssetDir) ReadDirWithCurrentPath(path string) (
 	if con == nil || con.isClosed {
 		return nil, "", sftp.ErrSshFxConnectionLost
 	}
+	// The web file manager opens with an empty path: start at the account's
+	// home instead of the SFTP root, so sftp_home can stay at "/" and the
+	// whole filesystem remains reachable.
+	if ad.isFromWebTerminal && path == "" && con.HomeDirPath != "" {
+		if _, inRoot := virtualSFTPPath(con.rootDirPath, con.HomeDirPath); inRoot {
+			realPath = filepath.Clean(con.HomeDirPath)
+		}
+	}
 	currentPath = realPath
 	if ad.isFromWebTerminal {
 		var confined bool
