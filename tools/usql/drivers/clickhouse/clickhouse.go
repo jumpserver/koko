@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"strings"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -18,6 +17,7 @@ import (
 	_ "github.com/xo/usql/drivers/clickhouse"
 
 	"github.com/jumpserver/koko/internal/dbconn"
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 func init() {
@@ -58,7 +58,7 @@ func certificateOptions(u *url.URL, q url.Values) (*ch.Options, error) {
 		{"ssl-key", &config.TLS.ClientKey},
 	} {
 		if path := q.Get(file.param); path != "" {
-			content, err := os.ReadFile(path)
+			content, err := usqltls.ReadFile(path)
 			if err != nil || len(content) == 0 {
 				return nil, fmt.Errorf("cannot load ClickHouse %s file", file.param)
 			}

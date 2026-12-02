@@ -804,7 +804,7 @@ func (s *Server) getContainerConn(clusterServer string) (
 
 func (s *Server) getRedisConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.RedisConn, err error) {
 	info := s.databaseConnectionInfo(localTunnelAddr)
-	opts := append(s.databaseCLIOptions(info), srvconn.SqlClusterMode(info.ClusterMode))
+	opts := append(s.databaseCLIOptions(info), srvconn.SqlClusterMode(info.ClusterMode), srvconn.SqlAllowInvalidCert(info.AllowInvalidCert))
 	srvConn, err = srvconn.NewRedisConnection(opts...)
 	return
 }

@@ -14,13 +14,9 @@ type sqlOption struct {
 	UseSSL           bool
 	SqlPgSSLMode     string
 	CaCert           string
-	CaCertPath       string
 	ClientCert       string
-	ClientCertPath   string
 	CertKey          string
-	CertKeyPath      string
 	AllowInvalidCert bool
-	tlsDir           string // Private certificate files owned by this CLI process.
 
 	SQLServerDisableEncrypt bool // for sqlserver 2008
 	OracleUseSYSDBA         bool

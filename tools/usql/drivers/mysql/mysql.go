@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 
@@ -19,6 +18,8 @@ import (
 	"github.com/xo/usql/drivers"
 	"github.com/xo/usql/drivers/metadata"
 	mymeta "github.com/xo/usql/drivers/metadata/mysql"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 func init() {
@@ -126,7 +127,7 @@ func connectionTLS(params url.Values, host string) (*tls.Config, error) {
 		}
 	}
 	if ca := params.Get("ssl-ca"); ca != "" {
-		data, err := os.ReadFile(ca)
+		data, err := usqltls.ReadFile(ca)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read database CA certificate")
 		}
@@ -140,7 +141,7 @@ func connectionTLS(params url.Values, host string) (*tls.Config, error) {
 		return nil, fmt.Errorf("database client certificate and key must be configured together")
 	}
 	if cert != "" {
-		pair, err := tls.LoadX509KeyPair(cert, key)
+		pair, err := usqltls.LoadKeyPair(cert, key)
 		if err != nil {
 			return nil, fmt.Errorf("invalid database client certificate/key")
 		}

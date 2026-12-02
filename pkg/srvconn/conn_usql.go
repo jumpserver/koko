@@ -6,13 +6,19 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 	"github.com/jumpserver/koko/pkg/localcommand"
+	"github.com/jumpserver/koko/pkg/logger"
 )
 
 var (
@@ -38,57 +44,170 @@ func NewUSQLConnection(opts ...SqlOption) (*USQLConn, error) {
 	err = lCmd.SetWinSize(args.win.Width, args.win.Height)
 	if err != nil {
 		_ = lCmd.Close()
-		args.cleanupTLSFiles()
 		return nil, err
 	}
-	return &USQLConn{options: args, LocalCommand: lCmd}, nil
+	return &USQLConn{LocalCommand: lCmd}, nil
 }
 
 type USQLConn struct {
-	options *sqlOption
 	*localcommand.LocalCommand
 }
 
 func (conn *USQLConn) KeepAlive() error { return nil }
-
-func (conn *USQLConn) Close() error {
-	// Input may already be blocked; close the process without another PTY write.
-	err := conn.LocalCommand.Close()
-	if conn.options != nil {
-		conn.options.cleanupTLSFiles()
-	}
-	return err
-}
-
-func (o *sqlOption) cleanupTLSFiles() {
-	if o.tlsDir != "" {
-		// tlsDir is assigned only by MkdirTemp, never from an asset or DSN.
-		_ = os.RemoveAll(o.tlsDir)
-	}
-}
 
 func startUSQLCommand(opt *sqlOption) (*localcommand.LocalCommand, error) {
 	args, err := opt.USQLCommandArgs()
 	if err != nil {
 		return nil, err
 	}
-	lcmd, err := localcommand.New("usql", args, localcommand.WithEnv([]string{
-		"PAGE=",
-	}))
+	return opt.launchUSQL(args, nil)
+}
+
+func (o *sqlOption) tlsReferences() (ca, cert, key string) {
+	if o.CaCert != "" {
+		ca = usqltls.CAFile
+	}
+	if o.ClientCert != "" {
+		cert = usqltls.CertFile
+	}
+	if o.CertKey != "" {
+		key = usqltls.KeyFile
+	}
+	return
+}
+
+func (o *sqlOption) tlsMaterial() usqltls.Material {
+	if !o.UseSSL {
+		return usqltls.Material{}
+	}
+	switch o.Schema {
+	case "oracle", "sqlserver", "dameng":
+		// These WebCLI drivers do not consume asset certificate material.
+		return usqltls.Material{}
+	}
+	m := usqltls.Material{CA: o.CaCert, Cert: o.ClientCert, Key: o.CertKey}
+	if m.Key != "" {
+		for name, value := range o.GetConnectionOptions() {
+			if usqltls.IsMongoKeyPassword(name) {
+				m.KeyPassword = value
+			}
+		}
+	}
+	return m
+}
+
+func newUSQLWorkDir(cred *syscall.Credential) (string, func(), error) {
+	// Keep the top-level entry owned by KoKo in the sticky /tmp directory.
+	// With a separate child UID, only the work subdirectory changes owner.
+	root, err := os.MkdirTemp("/tmp", "koko-usql-session-")
 	if err != nil {
-		opt.cleanupTLSFiles()
+		return "", nil, err
+	}
+	cleanup := func() {
+		if err := os.RemoveAll(root); err != nil {
+			logger.Warnf("Remove usql session directory %s: %s", root, err)
+		}
+	}
+	dir := filepath.Join(root, "work")
+	if err = os.Mkdir(dir, 0700); err == nil && cred != nil {
+		if err = os.Chown(dir, int(cred.Uid), int(cred.Gid)); err == nil {
+			err = os.Chmod(root, 0711)
+		}
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return dir, cleanup, nil
+}
+
+type usqlFiles []*os.File
+
+// add returns the descriptor the child receives through exec.Cmd.ExtraFiles.
+func (files *usqlFiles) add(file *os.File) int {
+	fd := 3 + len(*files)
+	*files = append(*files, file)
+	return fd
+}
+
+type usqlProcess struct {
+	credential *syscall.Credential
+	env        []string
+	extraFiles usqlFiles
+	tlsReader  *os.File
+}
+
+func (p *usqlProcess) closeTLS() {
+	if p.tlsReader != nil {
+		_ = p.tlsReader.Close()
+	}
+}
+
+// The caller's files keep their descriptor numbers; the optional TLS pipe follows.
+// The caller retains ownership of files and may close them after launchUSQL returns.
+func (o *sqlOption) launchUSQL(args []string, files usqlFiles, env ...string) (*localcommand.LocalCommand, error) {
+	p, err := o.prepareUSQL(files, env...)
+	if err != nil {
 		return nil, err
 	}
-	return lcmd, nil
+	defer p.closeTLS()
+	dir, cleanup, err := newUSQLWorkDir(p.credential)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := localcommand.New("usql", args,
+		localcommand.WithCmdCredential(p.credential),
+		localcommand.WithEnv(append(p.env, "TMPDIR="+dir)),
+		localcommand.WithWorkDir(dir),
+		localcommand.WithPtyWin(o.win.Width, o.win.Height),
+		localcommand.WithExtraFiles(p.extraFiles...),
+		localcommand.WithExitCleanup(cleanup),
+	)
+	if err != nil {
+		cleanup()
+	}
+	return cmd, err
+}
+
+func (o *sqlOption) usqlOutput(cmd *exec.Cmd) ([]byte, error) {
+	p, err := o.prepareUSQL(cmd.ExtraFiles)
+	if err != nil {
+		return nil, err
+	}
+	defer p.closeTLS()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: p.credential}
+	cmd.Dir = "/" // Non-interactive driver discovery needs no writable directory.
+	cmd.Env = p.env
+	cmd.ExtraFiles = p.extraFiles
+	return cmd.CombinedOutput()
+}
+
+func (o *sqlOption) prepareUSQL(files usqlFiles, env ...string) (*usqlProcess, error) {
+	cred, err := usqlCredential()
+	if err != nil {
+		return nil, err
+	}
+	p := &usqlProcess{
+		credential: cred,
+		env:        append(env, "USQL_HISTORY=/dev/null", "USQL_PAGER="),
+		extraFiles: slices.Clip(files),
+	}
+	material := o.tlsMaterial()
+	if material == (usqltls.Material{}) {
+		return p, nil
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	p.tlsReader = r
+	fd := p.extraFiles.add(r)
+	p.env = append(p.env, usqltls.Env+"="+strconv.Itoa(fd))
+	go material.WriteToPipe(w)
+	return p, nil
 }
 
 func (o *sqlOption) USQLCommandArgs() ([]string, error) {
-	ready := false
-	defer func() {
-		if !ready {
-			o.cleanupTLSFiles()
-		}
-	}()
 	if o.Schema == "db2" && strings.TrimSpace(o.DBName) == "" {
 		return nil, errors.New("Db2 requires a database name; configure the asset's default database")
 	}
@@ -110,22 +229,7 @@ func (o *sqlOption) USQLCommandArgs() ([]string, error) {
 			(o.ClientCert == "") != (o.CertKey == "") {
 			return nil, errors.New("database client certificate and key must be configured together")
 		}
-		dir, err := os.MkdirTemp("", "koko-usql-tls-")
-		if err != nil {
-			return nil, err
-		}
-		o.tlsDir = dir
-		paths := make([]string, 3)
-		for i, content := range []string{o.CaCert, o.ClientCert, o.CertKey} {
-			if content == "" {
-				continue
-			}
-			paths[i] = filepath.Join(dir, strconv.Itoa(i)+".pem")
-			if err := os.WriteFile(paths[i], []byte(content), 0600); err != nil {
-				return nil, err
-			}
-		}
-		caCertPath, clientCertPath, clientCertKeyPath := paths[0], paths[1], paths[2]
+		caCertPath, clientCertPath, clientCertKeyPath := o.tlsReferences()
 
 		switch o.Schema {
 		case "clickhouse":
@@ -229,6 +333,5 @@ func (o *sqlOption) USQLCommandArgs() ([]string, error) {
 	// KoKo collects the account password before launching usql. Let a failed
 	// supplied password end this connection instead of usql recursively opening
 	// an unlimited independent password prompt.
-	ready = true
-	return []string{dsn, prompt1, "--no-password"}, nil
+	return []string{dsn, prompt1, "--no-password", "--no-init"}, nil
 }

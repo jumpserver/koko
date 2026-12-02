@@ -14,10 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jumpserver/koko/pkg/logger"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/jumpserver/koko/internal/usqltls"
 	"github.com/jumpserver/koko/pkg/localcommand"
 )
 
@@ -55,20 +54,6 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 		setter(args)
 	}
 
-	if args.UseSSL {
-		caCertPath, err := StoreCAFileToLocal(args.CaCert)
-		if err != nil {
-			return nil, err
-		}
-		certKeyPath, err := StoreCAFileToLocal(args.CertKey)
-		if err != nil {
-			return nil, err
-		}
-		args.CaCertPath = caCertPath
-		args.CertKeyPath = certKeyPath
-		defer ClearTempFileDelay(time.Minute, caCertPath, certKeyPath)
-	}
-
 	if err := checkMongoDBAccount(args); err != nil {
 		return nil, err
 	}
@@ -82,11 +67,10 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 		_ = lCmd.Close()
 		return nil, err
 	}
-	return &MongoDBConn{options: args, LocalCommand: lCmd}, nil
+	return &MongoDBConn{LocalCommand: lCmd}, nil
 }
 
 type MongoDBConn struct {
-	options *sqlOption
 	*localcommand.LocalCommand
 }
 
@@ -100,16 +84,7 @@ func (conn *MongoDBConn) Close() error {
 
 func startMongoDBCommand(opt *sqlOption) (lcmd *localcommand.LocalCommand, err error) {
 	cmd := opt.MongoDBCommandArgs()
-	envOpt := localcommand.WithEnv(append(opt.MongoDBCommandEnv(), "USQL_HISTORY=/dev/null"))
-	opts, err := BuildNobodyWithOpts(localcommand.WithPtyWin(opt.win.Width, opt.win.Height), envOpt)
-	if err != nil {
-		logger.Errorf("build nobody with opts error: %s", err)
-		return nil, err
-	}
-	tmpWorkDir := os.TempDir()
-	opts = append(opts, localcommand.WithWorkDir(tmpWorkDir))
-	opts = append(opts, envOpt)
-	lcmd, err = localcommand.New("usql", cmd, opts...)
+	lcmd, err = opt.launchUSQL(cmd, nil, opt.MongoDBCommandEnv()...)
 	if err != nil {
 		return nil, err
 	}
@@ -158,11 +133,12 @@ func doNoSQLLogin(opt *sqlOption, lcmd *localcommand.LocalCommand) (*localcomman
 func addMongoParamsWithSSL(args *sqlOption, params map[string]string) {
 	if args.UseSSL {
 		params["tls"] = "true"
-		if args.CaCertPath != "" {
-			params["tlsCAFile"] = args.CaCertPath
+		ca, _, key := args.tlsReferences()
+		if ca != "" {
+			params["tlsCAFile"] = ca
 		}
-		if args.CertKeyPath != "" {
-			params["tlsCertificateKeyFile"] = args.CertKeyPath
+		if key != "" {
+			params["tlsCertificateKeyFile"] = key
 		}
 		if args.AllowInvalidCert {
 			params["tlsInsecure"] = "true"
@@ -206,6 +182,9 @@ func (opt *sqlOption) GetParams() (params map[string]string) {
 	connectionOpts := opt.GetConnectionOptions()
 	if len(connectionOpts) > 0 {
 		for k, v := range connectionOpts {
+			if opt.UseSSL && opt.CertKey != "" && usqltls.IsMongoKeyPassword(k) {
+				continue
+			}
 			params[k] = v
 		}
 	}
@@ -255,13 +234,16 @@ func (opt *sqlOption) MongoDBCommandEnv() []string {
 func checkMongoDBAccount(args *sqlOption) error {
 	host := net.JoinHostPort(args.Host, strconv.Itoa(args.Port))
 	params := args.GetParams()
-	uri := BuildMongoDBURI(
+	u := buildMongoDBURL(
 		MongoHost(host),
 		MongoAuth(args.Username, args.Password),
 		MongoDBName(args.DBName),
 		MongoParams(params),
 	)
-	clientOptions := options.Client().ApplyURI(uri)
+	clientOptions, err := args.tlsMaterial().MongoOptions(u)
+	if err != nil {
+		return err
+	}
 	if args.ProxyURL != "" {
 		dialer, err := newMongoProxyDialer(args.ProxyURL)
 		if err != nil {
@@ -339,6 +321,9 @@ func buildMongoDBURL(opts ...MongoOpt) *url.URL {
 	mongoURI := &url.URL{Scheme: "mongodb"}
 	for _, setter := range opts {
 		setter(mongoURI)
+	}
+	if mongoURI.Path == "" && mongoURI.RawQuery != "" {
+		mongoURI.Path = "/" // The MongoDB driver requires a slash before URI options.
 	}
 	return mongoURI
 }

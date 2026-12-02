@@ -73,7 +73,7 @@ func TestCertificateAuthorityModeKeepsSNIWithoutVerifyingHostname(t *testing.T) 
 	cert := server.Certificate()
 	q := url.Values{"sslmode": {"verify-ca"}, "sslinline": {"true"},
 		"sslrootcert": {string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))}}
-	cfg, err := certificateAuthorityTLS(q, "different-identity.example")
+	cfg, err := connectionTLS(q, "different-identity.example")
 	if err != nil || cfg.ServerName != "different-identity.example" || cfg.MinVersion != tls.VersionTLS12 {
 		t.Fatal("CA-only mode lost SNI or TLS policy", err)
 	}
@@ -82,12 +82,12 @@ func TestCertificateAuthorityModeKeepsSNIWithoutVerifyingHostname(t *testing.T) 
 		t.Fatal("verify-ca must validate the chain without requiring a matching hostname", err)
 	}
 	q.Del("sslrootcert")
-	cfg, err = certificateAuthorityTLS(q, "different-identity.example")
+	cfg, err = connectionTLS(q, "different-identity.example")
 	if err != nil || cfg.VerifyConnection(state) == nil {
 		t.Fatal("CA-only mode accepted an untrusted certificate")
 	}
 	q.Set("sslcert", "unpaired")
-	if _, err := certificateAuthorityTLS(q, "host"); err == nil {
+	if _, err := connectionTLS(q, "host"); err == nil {
 		t.Fatal("unpaired client certificate accepted")
 	}
 }

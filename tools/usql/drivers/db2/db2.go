@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +17,8 @@ import (
 	db2driver "github.com/go-db2/go-db2"
 	"github.com/xo/dburl"
 	"github.com/xo/usql/drivers"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 func init() {
@@ -174,7 +175,7 @@ func open(_, dsn string) (*sql.DB, error) {
 		}
 		cfg.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
 		if cfg.SSLRootCAPath != "" {
-			data, err := os.ReadFile(cfg.SSLRootCAPath)
+			data, err := usqltls.ReadFile(cfg.SSLRootCAPath)
 			if err != nil {
 				return nil, fmt.Errorf("read Db2 root CA: %w", err)
 			}
@@ -184,7 +185,7 @@ func open(_, dsn string) (*sql.DB, error) {
 			}
 		}
 		if cfg.SSLClientCertPath != "" {
-			cert, err := tls.LoadX509KeyPair(cfg.SSLClientCertPath, cfg.SSLClientKeyPath)
+			cert, err := usqltls.LoadKeyPair(cfg.SSLClientCertPath, cfg.SSLClientKeyPath)
 			if err != nil {
 				return nil, fmt.Errorf("load Db2 client certificate: %w", err)
 			}

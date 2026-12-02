@@ -10,17 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"sync"
 
-	"github.com/jumpserver/koko/pkg/dbkit/catalog"
-	"github.com/jumpserver/koko/pkg/dbkit/dialect"
 	obdriver "github.com/oceanbase/go-oceanbase-driver"
 	"github.com/xo/dburl"
 	"github.com/xo/usql/drivers"
 	"github.com/xo/usql/drivers/metadata"
 	mymeta "github.com/xo/usql/drivers/metadata/mysql"
+
+	"github.com/jumpserver/koko/internal/usqltls"
+	"github.com/jumpserver/koko/pkg/dbkit/catalog"
+	"github.com/jumpserver/koko/pkg/dbkit/dialect"
 )
 
 var (
@@ -138,7 +139,7 @@ func oceanBaseTLSConfig(u *dburl.URL, caPath, certPath, keyPath string) (string,
 		if path == "" {
 			continue
 		}
-		content, err := os.ReadFile(path)
+		content, err := usqltls.ReadFile(path)
 		if err != nil {
 			return "", fmt.Errorf("read OceanBase TLS file: %w", err)
 		}
@@ -158,7 +159,7 @@ func oceanBaseTLSConfig(u *dburl.URL, caPath, certPath, keyPath string) (string,
 		if certPath == "" || keyPath == "" {
 			return "", errors.New("OceanBase client certificate and key must be supplied together")
 		}
-		certificate, err := tls.LoadX509KeyPair(certPath, keyPath)
+		certificate, err := usqltls.LoadKeyPair(certPath, keyPath)
 		if err != nil {
 			return "", fmt.Errorf("load OceanBase client certificate: %w", err)
 		}

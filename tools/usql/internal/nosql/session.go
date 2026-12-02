@@ -15,6 +15,8 @@ import (
 
 	"github.com/gohxs/readline"
 	"github.com/xo/usql/rline"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 type Input struct {
@@ -87,7 +89,7 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 	var backend session
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	if strings.HasPrefix(u.Scheme, "mongodb") {
-		backend, err = openMongo(connectCtx, u, config.JSON)
+		backend, err = openMongoWithTLS(connectCtx, u, config.JSON, usqltls.Current())
 	} else {
 		backend, err = openRedis(connectCtx, u, config.JSON)
 	}

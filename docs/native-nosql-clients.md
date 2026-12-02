@@ -7,7 +7,14 @@ preserves the first usql prompt instead of draining legacy password-mask bytes.
 Session history is disabled in these child processes; KoKo retains its existing
 command control and recording paths. MongoDB HTTP gateways, connection options,
 authentication source and TLS parameters are retained. Redis supports its
-database, ACL username, TLS files and Cluster routing flag through the usql URL.
+database, ACL username and Cluster routing flag through the usql URL.
+KoKo runs each database terminal as `nobody` and passes its configured CA,
+client certificate and key to the bundled usql in memory through a private pipe.
+Each interactive session starts with its own working directory, also used as
+`TMPDIR`. KoKo removes it if startup fails or when the child process exits.
+If KoKo itself is killed before cleanup runs, the directory can remain under
+`/tmp/koko-usql-session-*`. Sessions share the same OS identity, so filesystem
+permissions for `nobody` still apply to absolute paths.
 
 The usql implementation uses gomongo, Go drivers and an embedded pure-Go Goja
 JavaScript engine. MongoDB includes scripts, BSON/EJSON, streaming cursors, bulk

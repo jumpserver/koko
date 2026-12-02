@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"time"
 
 	"github.com/lib/pq"
@@ -18,6 +19,8 @@ import (
 	"github.com/xo/usql/drivers"
 	_ "github.com/xo/usql/drivers/postgres"
 	"github.com/xo/usql/text"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 func init() {
@@ -27,7 +30,7 @@ func init() {
 		upstream := d.Open
 		d.Open = func(ctx context.Context, source *dburl.URL, stdout, stderr func() io.Writer) (func(string, string) (*sql.DB, error), error) {
 			q := source.Query()
-			if !q.Has("hostaddr") && q.Get("sslmode") != "prefer" && !caOnlyMode(q) {
+			if !managedTLS(q) && !q.Has("hostaddr") && q.Get("sslmode") != "prefer" && !caOnlyMode(q) {
 				return upstream(ctx, source, stdout, stderr)
 			}
 			return func(_, _ string) (*sql.DB, error) {
@@ -55,6 +58,10 @@ func init() {
 	}
 }
 
+func managedTLS(q url.Values) bool {
+	return q.Get("sslrootcert") == usqltls.CAFile || q.Get("sslcert") == usqltls.CertFile || q.Get("sslkey") == usqltls.KeyFile
+}
+
 func managedConnector(source *dburl.URL) (driver.Connector, error) {
 	u := *source
 	q := u.Query()
@@ -68,12 +75,11 @@ func managedConnector(source *dburl.URL) (driver.Connector, error) {
 		q.Set("sslmode", "require")
 	}
 	dialer := addressDialer{host: hostaddr}
-	if caOnlyMode(q) {
-		// lib/pq 1.10.9 incorrectly applies hostname verification to verify-ca
-		// when SNI is enabled. Negotiate here to retain SNI, chain-only policy
-		// and encrypted cancellation, without patching the upstream driver.
+	if caOnlyMode(q) || managedTLS(q) {
+		// The dialer negotiates TLS for in-memory credentials and for verify-ca
+		// with SNI. lib/pq still owns the SQL connection and cancellation.
 		var err error
-		dialer.tls, err = certificateAuthorityTLS(q, u.Hostname())
+		dialer.tls, err = connectionTLS(q, u.Hostname())
 		if err != nil {
 			return nil, err
 		}

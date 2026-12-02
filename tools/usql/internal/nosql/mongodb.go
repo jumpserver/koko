@@ -19,14 +19,16 @@ import (
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/connstring"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 type mongoSession struct {
+	material       usqltls.Material
 	client         *mongo.Client
 	shell          *gomongo.Client
 	database       string
@@ -48,6 +50,10 @@ type mongoSession struct {
 }
 
 func openMongo(ctx context.Context, u *url.URL, jsonOutput bool) (session, error) {
+	return openMongoWithTLS(ctx, u, jsonOutput, usqltls.Material{})
+}
+
+func openMongoWithTLS(ctx context.Context, u *url.URL, jsonOutput bool, material usqltls.Material) (session, error) {
 	q := u.Query()
 	if len(q["proxy"]) > 1 {
 		return nil, errors.New("duplicate MongoDB proxy option")
@@ -60,7 +66,11 @@ func openMongo(ctx context.Context, u *url.URL, jsonOutput bool) (session, error
 	if err != nil {
 		return nil, errors.New("invalid MongoDB connection URL or options")
 	}
-	config := options.Client().ApplyURI(clean.String()).SetAppName("jumpserver-usql")
+	config, err := material.MongoOptions(&clean)
+	if err != nil {
+		return nil, err
+	}
+	config.SetAppName("jumpserver-usql")
 	if proxyURL != "" {
 		dialer, err := newMongoProxy(proxyURL)
 		if err != nil {
@@ -82,7 +92,7 @@ func openMongo(ctx context.Context, u *url.URL, jsonOutput bool) (session, error
 	if database == "" {
 		database = "test"
 	}
-	s := &mongoSession{client: client, shell: gomongo.NewClient(client), database: database, json: jsonOutput, uri: u.String(), batchSize: 20, cursors: make(map[*mongoCursor]struct{}), sessions: make(map[*mongo.Session]*mongoSessionState)}
+	s := &mongoSession{material: material, client: client, shell: gomongo.NewClient(client), database: database, json: jsonOutput, uri: u.String(), batchSize: 20, cursors: make(map[*mongoCursor]struct{}), sessions: make(map[*mongo.Session]*mongoSessionState)}
 	s.initRuntime()
 	s.readPreference, s.readConcern, s.writeConcern = config.ReadPreference, config.ReadConcern, config.WriteConcern
 	return s, nil
