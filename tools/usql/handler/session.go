@@ -8,8 +8,8 @@ import (
 )
 
 // sessionConn adapts a dedicated connection to the legacy drivers.DB interface.
-// SQL Server resets session state (including USE) when a pooled connection is
-// checked out again, so an interactive session must retain its connection.
+// Managed transactions and SQL Server session state (including USE) must
+// survive across separately executed commands on the same connection.
 type sessionConn struct{ *sql.Conn }
 
 var _ drivers.DB = (*sessionConn)(nil)

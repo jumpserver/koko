@@ -20,10 +20,6 @@ import (
 	"github.com/jumpserver/koko/pkg/localcommand"
 )
 
-const (
-	mongodbPrompt = "Enter password:"
-)
-
 var errInvalidMongoProxyURL = errors.New("invalid MongoDB HTTP proxy URL")
 
 var (
@@ -31,10 +27,6 @@ var (
 )
 
 func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
-	var (
-		lCmd *localcommand.LocalCommand
-		err  error
-	)
 	args := &sqlOption{
 		Username:         os.Getenv("USER"),
 		Password:         os.Getenv("PASSWORD"),
@@ -57,48 +49,30 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 	if err := checkMongoDBAccount(args); err != nil {
 		return nil, err
 	}
-	lCmd, err = startMongoDBCommand(args)
-
+	conn, err := startManagedNoSQL(args, "MongoDB", args.MongoDBCommandArgs(), args.MongoDBCommandEnv())
 	if err != nil {
 		return nil, err
 	}
-	err = lCmd.SetWinSize(args.win.Width, args.win.Height)
-	if err != nil {
-		_ = lCmd.Close()
-		return nil, err
-	}
-	return &MongoDBConn{LocalCommand: lCmd}, nil
+	return &MongoDBConn{conn}, nil
 }
 
-type MongoDBConn struct {
-	*localcommand.LocalCommand
-}
+type MongoDBConn struct{ *USQLConn }
 
-func (conn *MongoDBConn) KeepAlive() error {
-	return nil
-}
-
-func (conn *MongoDBConn) Close() error {
-	return conn.LocalCommand.Close()
-}
-
-func startMongoDBCommand(opt *sqlOption) (lcmd *localcommand.LocalCommand, err error) {
-	cmd := opt.MongoDBCommandArgs()
-	lcmd, err = opt.launchUSQL(cmd, nil, opt.MongoDBCommandEnv()...)
+func startManagedNoSQL(opt *sqlOption, name string, args, env []string) (*USQLConn, error) {
+	conn, err := startManagedUSQL(opt, args, env...)
 	if err != nil {
 		return nil, err
 	}
 	if opt.Password != "" {
-		lcmd, err = MatchLoginPrefix(mongodbPrompt, "MongoDB", lcmd)
-		if err != nil {
-			return lcmd, err
+		if _, err = MatchLoginPrefix("Enter password:", name, conn.LocalCommand); err == nil {
+			_, err = doNoSQLLogin(opt, conn.LocalCommand)
 		}
-		lcmd, err = doNoSQLLogin(opt, lcmd)
 		if err != nil {
-			return lcmd, err
+			_ = conn.Close()
+			return nil, err
 		}
 	}
-	return lcmd, nil
+	return conn, nil
 }
 
 // Readline redraws its password prompt for every injected character. Consume

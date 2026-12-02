@@ -320,24 +320,7 @@ func (p *Parser) isEnterKeyPress(b []byte) bool {
 		return true
 	}
 	// 多行命令，会有 \r 字符，此处也需要拦截
-	if bytes.ContainsRune(b, '\r') {
-		return true
-	}
-	switch p.protocolType {
-	case srvconn.ProtocolMySQL,
-		srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql,
-		srvconn.ProtocolClickHouse,
-		srvconn.ProtocolOracle,
-		srvconn.ProtocolDameng,
-		srvconn.ProtocolDB2,
-		srvconn.ProtocolSQLServer:
-		// terminal 右键粘贴时，没有 \r 只有 \n
-		if bytes.ContainsRune(b, '\n') && bytes.ContainsRune(b, ';') {
-			return true
-		}
-	}
-	return false
+	return bytes.ContainsRune(b, '\r')
 }
 
 // parseInputState 切换用户输入状态, 并结算命令和结果

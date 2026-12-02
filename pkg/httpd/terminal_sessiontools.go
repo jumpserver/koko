@@ -68,21 +68,13 @@ func newTerminalToolController(
 		context: contextSnapshot, protocol: toolProtocol,
 		ctx: ctx, cancel: cancel,
 	}
-	if !terminalBackgroundExecutorExpected(
-		token.Protocol, server.SupportsBackgroundExecution(),
-	) {
+	if token.Protocol != srvconn.ProtocolSSH && token.Protocol != srvconn.ProtocolWinRM {
+		// Database tools submit to the terminal's native usql authorization boundary.
 		controller.factory = func(context.Context) (sessiontools.CommandExecutor, error) {
 			return nil, nil
 		}
 	}
 	return controller, nil
-}
-
-func terminalBackgroundExecutorExpected(protocol string, backgroundEnabled bool) bool {
-	if protocol == srvconn.ProtocolSSH || protocol == srvconn.ProtocolWinRM {
-		return true
-	}
-	return backgroundEnabled && sessiontools.ProtocolSupportsBackgroundExecutor(protocol)
 }
 
 func (c *terminalToolController) setResourceSession(info *proxy.SessionInfo) {
@@ -116,14 +108,6 @@ func (c *terminalToolController) attachWinRM(conn *srvconn.WinRMConnection) {
 		}
 		c.startLocked()
 	}
-}
-
-func (c *terminalToolController) attachDatabase(info proxy.DatabaseConnectionInfo) {
-	config := info
-	config.DataMaskingRules = append([]model.DataMaskingRule(nil), info.DataMaskingRules...)
-	c.attach(func(ctx context.Context) (sessiontools.CommandExecutor, error) {
-		return sessiontools.NewDatabaseExecutor(ctx, config)
-	})
 }
 
 func (c *terminalToolController) attach(factory commandExecutorFactory) {
@@ -169,6 +153,7 @@ func (c *terminalToolController) initialize(
 		Executor: executor, Protocol: c.protocol,
 		Validate: sessiontools.ProtocolCommandValidator(c.protocol),
 		Hooks: sessiontools.MCPCommandHooks{
+			CommandDisplay: c.server.CommandDisplay,
 			CommandACLCheck: func(command string) sessiontools.CommandACLDecision {
 				return agentToolACLDecision(c.server.MatchCommandACL(command))
 			},
@@ -268,10 +253,10 @@ func (c *terminalToolController) reviewCommand(
 		Action: model.CommandAction(decision.Action),
 		ACLID:  decision.ACLID, ItemID: decision.ItemID,
 		Name: decision.Name, Matched: decision.Matched,
-		Reviewed: decision.Reviewed,
+		Reviewed: decision.Reviewed, FromReview: decision.FromReview, ReviewClosed: decision.ReviewClosed,
 	}, command, func(current proxy.CommandACLDecision) {
 		onProgress(agentToolACLDecision(current))
-	})
+	}, c.ws.ConnectToken.User.ID)
 	return agentToolACLDecision(reviewed), err
 }
 
@@ -286,7 +271,7 @@ func (c *terminalToolController) recordCommand(
 			Action: model.CommandAction(decision.Action),
 			ACLID:  decision.ACLID, ItemID: decision.ItemID,
 			Name: decision.Name, Matched: decision.Matched,
-			Reviewed: decision.Reviewed,
+			Reviewed: decision.Reviewed, FromReview: decision.FromReview, ReviewClosed: decision.ReviewClosed,
 		}
 	}
 	c.server.RecordBackgroundCommand(command, output, exitCode, value)
@@ -329,7 +314,7 @@ func (c *terminalToolController) executePTY(
 			Action: model.CommandAction(decision.Action),
 			ACLID:  decision.ACLID, ItemID: decision.ItemID,
 			Name: decision.Name, Matched: decision.Matched,
-			Reviewed: decision.Reviewed,
+			Reviewed: decision.Reviewed, FromReview: decision.FromReview, ReviewClosed: decision.ReviewClosed,
 		}
 		c.server.AuthorizeAgentToolCommand(command, &value)
 		defer c.server.RevokeAgentToolCommand(command)
@@ -451,7 +436,7 @@ func agentToolACLDecision(value proxy.CommandACLDecision) sessiontools.CommandAC
 		Action: string(value.Action), ACLID: value.ACLID,
 		ItemID: value.ItemID, Name: value.Name, Matched: value.Matched,
 		DetailURL: value.DetailURL, Reviewers: value.Reviewers,
-		Processor: value.Processor, Reviewed: value.Reviewed,
+		Processor: value.Processor, Reviewed: value.Reviewed, FromReview: value.FromReview, ReviewClosed: value.ReviewClosed,
 	}
 }
 

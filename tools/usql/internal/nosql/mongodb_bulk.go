@@ -1,6 +1,7 @@
 package nosql
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -51,6 +52,27 @@ func (h *mongoHandle) bulkWrite(call goja.FunctionCall) goja.Value {
 		if doc[0].Key != "insertOne" {
 			if _, ok := filter.(bson.D); !ok {
 				panic(s.vm.NewTypeError("bulk update/delete/replace requires a filter document"))
+			}
+		}
+		if s.control != nil {
+			// The standalone driver validates update types while marshalling its
+			// WriteModels. Check all models before dispatching an individual write.
+			switch doc[0].Key {
+			case "replaceOne":
+				replacement, ok := docGet(body, "replacement").(bson.D)
+				if !ok || (len(replacement) > 0 && strings.HasPrefix(replacement[0].Key, "$")) {
+					panic(s.vm.NewTypeError("bulk replacement requires a document without update operators"))
+				}
+			case "updateOne", "updateMany":
+				switch update := docGet(body, "update").(type) {
+				case bson.A:
+				case bson.D:
+					if len(update) == 0 || !strings.HasPrefix(update[0].Key, "$") {
+						panic(s.vm.NewTypeError("bulk update requires update operators"))
+					}
+				default:
+					panic(s.vm.NewTypeError("bulk update requires update operators or a pipeline"))
+				}
 			}
 		}
 		collation := bulkCollation(asDocument(docGet(body, "collation")))
@@ -129,7 +151,8 @@ func (h *mongoHandle) bulkWrite(call goja.FunctionCall) goja.Value {
 		}
 	}
 	opts := options.BulkWrite()
-	for _, e := range s.document(call.Argument(1)) {
+	bulkOpts := s.document(call.Argument(1))
+	for _, e := range bulkOpts {
 		switch e.Key {
 		case "ordered":
 			opts.SetOrdered(e.Value == true)
@@ -143,14 +166,108 @@ func (h *mongoHandle) bulkWrite(call goja.FunctionCall) goja.Value {
 			panic(s.vm.NewTypeError("unsupported bulk option " + e.Key))
 		}
 	}
-	result, err := h.client().Database(h.database).Collection(h.collection).BulkWrite(h.context(), models, opts)
-	s.must(err)
+	var result *mongo.BulkWriteResult
+	if s.control != nil {
+		result = h.managedBulk(operations, bulkOpts)
+	} else {
+		var err error
+		result, err = h.client().Database(h.database).Collection(h.collection).BulkWrite(h.context(), models, opts)
+		s.must(err)
+	}
 	ids := bson.D{}
 	for index, id := range result.UpsertedIDs {
 		ids = append(ids, bson.E{Key: fmt.Sprint(index), Value: id})
 	}
 	return s.fromBSON(bson.D{{Key: "acknowledged", Value: result.Acknowledged}, {Key: "insertedCount", Value: result.InsertedCount}, {Key: "matchedCount", Value: result.MatchedCount}, {Key: "modifiedCount", Value: result.ModifiedCount}, {Key: "deletedCount", Value: result.DeletedCount}, {Key: "upsertedCount", Value: result.UpsertedCount}, {Key: "upsertedIds", Value: ids}})
 }
+
+// Keep authoritative per-write decisions, including for a dynamically built
+// or unordered batch. Unordered writes continue after server write failures;
+// a policy failure always stops the program before the next operation.
+func (h *mongoHandle) managedBulk(operations bson.A, opts bson.D) *mongo.BulkWriteResult {
+	ordered := docGet(opts, "ordered") != false
+	var failures mongo.BulkWriteException
+	result := &mongo.BulkWriteResult{Acknowledged: true, UpsertedIDs: make(map[int64]interface{})}
+	for i, item := range operations {
+		operation := asDocument(item)[0]
+		body := asDocument(operation.Value)
+		var cmd bson.D
+		switch operation.Key {
+		case "insertOne":
+			doc := asDocument(docGet(body, "document"))
+			if docGet(doc, "_id") == nil {
+				doc = append(mapDocument("_id", bson.NewObjectID()), doc...)
+			}
+			cmd = bson.D{{Key: "insert", Value: h.collection}, {Key: "documents", Value: bson.A{doc}}}
+		case "deleteOne", "deleteMany":
+			limit := int32(0)
+			if operation.Key == "deleteOne" {
+				limit = 1
+			}
+			entry := bson.D{{Key: "q", Value: docGet(body, "filter")}, {Key: "limit", Value: limit}}
+			entry = append(entry, docWithout(body, "filter")...)
+			cmd = bson.D{{Key: "delete", Value: h.collection}, {Key: "deletes", Value: bson.A{entry}}}
+		case "updateOne", "updateMany", "replaceOne":
+			field := "update"
+			if operation.Key == "replaceOne" {
+				field = "replacement"
+			}
+			entry := bson.D{{Key: "q", Value: docGet(body, "filter")}, {Key: "u", Value: docGet(body, field)}, {Key: "multi", Value: operation.Key == "updateMany"}}
+			entry = append(entry, docWithout(body, "filter", field)...)
+			cmd = bson.D{{Key: "update", Value: h.collection}, {Key: "updates", Value: bson.A{entry}}}
+		default:
+			h.s.must(errMongoManaged)
+		}
+		if cmd[0].Key == "delete" {
+			cmd = append(cmd, docWithout(opts, "bypassDocumentValidation")...)
+		} else {
+			cmd = append(cmd, opts...)
+		}
+		reply, err := h.dispatchCommand(h.database, cmd, false)
+		if err != nil {
+			var writeErr mongo.WriteException
+			if !errors.As(err, &writeErr) {
+				h.s.must(err)
+			}
+			for _, failure := range writeErr.WriteErrors {
+				failure.Index = i
+				failures.WriteErrors = append(failures.WriteErrors, mongo.BulkWriteError{WriteError: failure})
+			}
+			if writeErr.WriteConcernError != nil {
+				failures.WriteConcernError = writeErr.WriteConcernError
+			}
+			failures.Labels = append(failures.Labels, writeErr.Labels...)
+			if ordered {
+				break
+			}
+			continue
+		}
+		if !h.acknowledged(cmd) {
+			result.Acknowledged = false
+			continue
+		}
+		n := numeric(docGet(reply, "n"))
+		switch cmd[0].Key {
+		case "insert":
+			result.InsertedCount += n
+		case "delete":
+			result.DeletedCount += n
+		case "update":
+			if upserts, ok := docGet(reply, "upserted").(bson.A); ok && len(upserts) > 0 {
+				result.UpsertedIDs[int64(i)] = docGet(asDocument(upserts[0]), "_id")
+				result.UpsertedCount++
+				n--
+			}
+			result.MatchedCount += n
+			result.ModifiedCount += numeric(docGet(reply, "nModified"))
+		}
+	}
+	if len(failures.WriteErrors) != 0 || failures.WriteConcernError != nil {
+		h.s.must(failures)
+	}
+	return result
+}
+
 func (h *mongoHandle) bulkBuilder(ordered bool) goja.Value {
 	s := h.s
 	object := s.vm.NewObject()

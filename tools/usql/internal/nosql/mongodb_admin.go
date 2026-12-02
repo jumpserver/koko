@@ -1,6 +1,7 @@
 package nosql
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -262,7 +263,8 @@ type mongoSessionState struct{ inTransaction bool }
 
 func (s *mongoSession) newSession(handle *mongoHandle, call goja.FunctionCall) goja.Value {
 	opts := options.Session()
-	for _, e := range s.document(call.Argument(0)) {
+	document := s.document(call.Argument(0))
+	for _, e := range document {
 		switch e.Key {
 		case "causalConsistency":
 			opts.SetCausalConsistency(e.Value == true)
@@ -274,8 +276,12 @@ func (s *mongoSession) newSession(handle *mongoHandle, call goja.FunctionCall) g
 			panic(s.vm.NewTypeError("unsupported session option " + e.Key))
 		}
 	}
-	session, err := handle.client().StartSession(opts)
-	s.must(err)
+	var session *mongo.Session
+	s.must(s.operation(handle.context(), handle.database, mapDocument("startSession", document), func(context.Context) error {
+		var err error
+		session, err = handle.client().StartSession(opts)
+		return err
+	}))
 	s.sessions[session] = &mongoSessionState{}
 	return s.sessionObject(session)
 }
@@ -343,25 +349,38 @@ func (s *mongoSession) sessionObject(session *mongo.Session) goja.Value {
 	_ = object.Set("inTransaction", func(goja.FunctionCall) goja.Value { check(); return s.vm.ToValue(state.inTransaction) })
 	_ = object.Set("startTransaction", func(call goja.FunctionCall) goja.Value {
 		check()
-		s.must(session.StartTransaction(transactionOptions(s, s.document(call.Argument(0)))))
+		document := s.document(call.Argument(0))
+		opts := transactionOptions(s, document)
+		s.must(s.operation(s.ctx, "admin", mapDocument("startTransaction", document), func(context.Context) error {
+			return session.StartTransaction(opts)
+		}))
 		state.inTransaction = true
 		return goja.Undefined()
 	})
 	_ = object.Set("commitTransaction", func(goja.FunctionCall) goja.Value {
 		check()
-		s.must(session.CommitTransaction(s.ctx))
+		s.must(s.operation(s.ctx, "admin", mapDocument("commitTransaction", int32(1)), session.CommitTransaction))
 		state.inTransaction = false
 		return goja.Undefined()
 	})
 	_ = object.Set("abortTransaction", func(goja.FunctionCall) goja.Value {
 		check()
-		s.must(session.AbortTransaction(s.ctx))
+		s.must(s.operation(s.ctx, "admin", mapDocument("abortTransaction", int32(1)), session.AbortTransaction))
 		state.inTransaction = false
 		return goja.Undefined()
 	})
 	_ = object.Set("endSession", func(goja.FunctionCall) goja.Value {
 		check()
-		session.EndSession(s.ctx)
+		// EndSession implicitly aborts an active transaction. Expose that
+		// operation explicitly while a user command still owns the session.
+		if state.inTransaction && s.control != nil {
+			s.must(s.operation(s.ctx, "admin", mapDocument("abortTransaction", int32(1)), session.AbortTransaction))
+			state.inTransaction = false
+		}
+		s.must(s.operation(s.ctx, "admin", mapDocument("endSession", int32(1)), func(ctx context.Context) error {
+			session.EndSession(ctx)
+			return nil
+		}))
 		state.inTransaction = false
 		delete(s.sessions, session)
 		return goja.Undefined()

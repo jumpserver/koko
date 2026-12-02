@@ -162,6 +162,9 @@ func (s *mongoSession) executeProgram(ctx context.Context, w io.Writer, filename
 				panic(reason)
 			}
 		}
+		if s.controlErr != nil {
+			resultErr, s.controlErr = s.controlErr, nil
+		}
 	}()
 	if s.vm == nil {
 		s.initRuntime()
@@ -293,6 +296,9 @@ func normalizeMongoSource(source string) string {
 }
 
 func (s *mongoSession) readScript(name string) ([]byte, error) {
+	if s.control != nil {
+		return nil, errMongoManaged
+	}
 	if !filepath.IsAbs(name) && s.scriptDir != "" {
 		name = filepath.Join(s.scriptDir, name)
 	}

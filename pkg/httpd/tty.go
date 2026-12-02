@@ -680,11 +680,6 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 				toolController.attachSSH(sshClient)
 			}
 		}
-		srv.OnDatabaseConnection = func(info proxy.DatabaseConnectionInfo) {
-			if toolController != nil {
-				toolController.attachDatabase(info)
-			}
-		}
 		srv.OnWinRMConnection = func(conn *srvconn.WinRMConnection) {
 			if toolController != nil {
 				toolController.attachWinRM(conn)
@@ -750,11 +745,13 @@ func (h *tty) JoinRoom(c *Client, roomID string) {
 		h.ws.RecordLifecycleLog(roomID, model.UserJoinSession, logObj)
 		for {
 			buf := make([]byte, 1024)
-			nr, err := c.Read(buf)
+			nr, source, err := c.ReadWithSource(buf)
 			if nr > 0 && writable {
+				inputMeta := meta
+				inputMeta.Source = source
 				room.Receive(&exchange.RoomMessage{
 					Event: exchange.DataEvent, Body: buf[:nr],
-					Meta: meta})
+					Meta: inputMeta})
 			}
 			if err != nil {
 				logger.Error(err)

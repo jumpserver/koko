@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -23,6 +24,7 @@ type mongoCursor struct {
 	watchPipeline          any
 	watchOptions           bson.D
 	pending                bson.D
+	resumeToken            any
 	ready, started, closed bool
 }
 
@@ -121,14 +123,14 @@ func (c *mongoCursor) Get(key string) goja.Value {
 			}
 			var doc bson.D
 			var ok bool
-			if c.watch {
+			if c.stream != nil {
 				ok = c.stream.TryNext(c.h.context())
 				if ok {
 					s.must(c.stream.Decode(&doc))
 				}
 				s.must(c.stream.Err())
 			} else {
-				ok = c.cursor.TryNext(c.h.context())
+				ok = c.advance(true)
 				if ok {
 					s.must(c.cursor.Decode(&doc))
 				}
@@ -136,6 +138,9 @@ func (c *mongoCursor) Get(key string) goja.Value {
 			}
 			if !ok {
 				return goja.Null()
+			}
+			if c.watch && c.stream == nil {
+				c.resumeToken = docGet(doc, "_id")
 			}
 			return s.fromBSON(doc)
 		})
@@ -164,7 +169,15 @@ func (c *mongoCursor) Get(key string) goja.Value {
 			return goja.Undefined()
 		})
 	case "close":
-		return s.function(func(goja.FunctionCall) goja.Value { s.must(c.close(c.h.context())); return goja.Undefined() })
+		return s.function(func(goja.FunctionCall) goja.Value {
+			ctx := c.h.context()
+			if s.control != nil && c.cursor != nil && c.cursor.ID() != 0 {
+				s.must(s.operation(ctx, c.h.database, c.cursorOperation("killCursors"), c.close))
+			} else {
+				s.must(c.close(ctx))
+			}
+			return goja.Undefined()
+		})
 	case "isClosed", "isExhausted":
 		return s.function(func(goja.FunctionCall) goja.Value { return s.vm.ToValue(c.closed) })
 	case "objsLeftInBatch":
@@ -185,6 +198,9 @@ func (c *mongoCursor) Get(key string) goja.Value {
 	case "getResumeToken":
 		return s.function(func(goja.FunctionCall) goja.Value {
 			c.open()
+			if c.watch && c.stream == nil && c.resumeToken != nil {
+				return s.fromBSON(c.resumeToken)
+			}
 			if c.stream == nil || len(c.stream.ResumeToken()) == 0 {
 				return goja.Null()
 			}
@@ -266,7 +282,10 @@ func (c *mongoCursor) open() {
 		}
 	}()
 	s := c.h.s
-	if c.watch {
+	var maxAwait time.Duration
+	if c.watch && s.control != nil {
+		maxAwait = c.managedWatch()
+	} else if c.watch {
 		opts := options.ChangeStream()
 		for _, e := range c.watchOptions {
 			switch e.Key {
@@ -311,10 +330,87 @@ func (c *mongoCursor) open() {
 	if mongoReadCommand(c.command) && c.h.session == nil && c.h.connection().readPreference != nil {
 		opts.SetReadPreference(c.h.connection().readPreference)
 	}
-	c.cursor, err = c.h.client().Database(c.h.database).RunCommandCursor(c.h.context(), c.h.prepareCommand(c.command), opts)
-	s.must(err)
+	s.must(s.checkSessionFields(c.command))
+	command := c.h.prepareCommand(c.command)
+	s.must(s.operation(c.h.context(), c.h.database, command, func(ctx context.Context) error {
+		c.cursor, err = c.h.client().Database(c.h.database).RunCommandCursor(ctx, command, opts)
+		if err == nil && s.control != nil {
+			commandcontrol.RowsReturned(ctx, int64(c.cursor.RemainingBatchLength()))
+		}
+		return err
+	}))
+	if maxAwait != 0 {
+		c.cursor.SetMaxAwaitTime(maxAwait)
+	}
 	succeeded = true
 }
+
+// Submit a change stream as an explicit aggregation. The driver's Watch
+// helper can resume by issuing a new aggregate without another authorization.
+func (c *mongoCursor) managedWatch() time.Duration {
+	stage, cursor := bson.D{}, bson.D{}
+	var opts bson.D
+	var maxAwait time.Duration
+	for _, e := range c.watchOptions {
+		switch e.Key {
+		case "fullDocument", "fullDocumentBeforeChange", "resumeAfter", "startAfter", "startAtOperationTime", "showExpandedEvents":
+			stage = append(stage, e)
+		case "batchSize":
+			cursor = append(cursor, e)
+		case "comment":
+			opts = append(opts, e)
+		case "maxAwaitTimeMS":
+			maxAwait = time.Duration(numeric(e.Value)) * time.Millisecond
+		default:
+			c.h.s.must(errMongoManaged)
+		}
+	}
+	var target any = int32(1)
+	if c.h.collection != "" {
+		target = c.h.collection
+	}
+	pipeline := append(bson.A{mapDocument("$changeStream", stage)}, c.watchPipeline.(bson.A)...)
+	c.command = append(bson.D{{Key: "aggregate", Value: target}, {Key: "pipeline", Value: pipeline}, {Key: "cursor", Value: cursor}}, opts...)
+	return maxAwait
+}
+
+// The driver pins the server and session of the opening command. Authorize
+// each possible getMore separately; consuming an already-buffered row is local.
+func (c *mongoCursor) cursorOperation(name string) bson.D {
+	return bson.D{{Key: name, Value: c.cursor.ID()}, {Key: "openingCommand", Value: c.command}}
+}
+
+func (c *mongoCursor) advance(try bool) bool {
+	ctx := c.h.context()
+	if c.h.s.control == nil {
+		if try {
+			return c.cursor.TryNext(ctx)
+		}
+		return c.cursor.Next(ctx)
+	}
+	for {
+		if c.cursor.RemainingBatchLength() > 0 || c.cursor.ID() == 0 {
+			return c.cursor.TryNext(ctx)
+		}
+		var more bool
+		c.h.s.must(c.h.s.operation(ctx, c.h.database, c.cursorOperation("getMore"), func(ctx context.Context) error {
+			more = c.cursor.TryNext(ctx)
+			if err := c.cursor.Err(); err != nil {
+				return err
+			}
+			if more {
+				commandcontrol.RowsReturned(ctx, int64(1+c.cursor.RemainingBatchLength()))
+			} else {
+				commandcontrol.RowsReturned(ctx, 0)
+			}
+			return nil
+		}))
+		if more || try || c.cursor.ID() == 0 {
+			return more
+		}
+	}
+}
+
 func (c *mongoCursor) hasNext() bool {
 	if c.closed {
 		return false
@@ -325,14 +421,14 @@ func (c *mongoCursor) hasNext() bool {
 	c.open()
 	s := c.h.s
 	var ok bool
-	if c.watch {
+	if c.stream != nil {
 		ok = c.stream.Next(c.h.context())
 		if ok {
 			s.must(c.stream.Decode(&c.pending))
 		}
 		s.must(c.stream.Err())
 	} else {
-		ok = c.cursor.Next(c.h.context())
+		ok = c.advance(false)
 		if ok {
 			s.must(c.cursor.Decode(&c.pending))
 		}
@@ -349,6 +445,9 @@ func (c *mongoCursor) next() bson.D {
 		panic(c.h.s.vm.NewGoError(errors.New("cursor is exhausted")))
 	}
 	doc := c.pending
+	if c.watch && c.stream == nil {
+		c.resumeToken = docGet(doc, "_id")
+	}
 	c.pending = nil
 	c.ready = false
 	return doc

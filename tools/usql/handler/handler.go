@@ -28,6 +28,7 @@ import (
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/formatters"
 	"github.com/alecthomas/chroma/v2/styles"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/dbkit/masking"
 	"github.com/jumpserver/koko/tools/usql/metacmd"
 	"github.com/jumpserver/koko/tools/usql/text"
@@ -52,12 +53,18 @@ import (
 // statements, and handles backslash (\) commands encountered in the input
 // stream.
 type Handler struct {
-	maskDiagnostics bool
-	maskPolicy      masking.Policy
-	l               rline.IO
-	user            *user.User
-	wd              string
-	nopw            bool
+	control              commandExecutor
+	metaContext          context.Context
+	releaseTx            context.CancelFunc
+	rawTransactions      uint
+	implicitTransactions bool
+	input                commandInput
+	maskDiagnostics      bool
+	maskPolicy           masking.Policy
+	l                    rline.IO
+	user                 *user.User
+	wd                   string
+	nopw                 bool
 	// timing of every command executed
 	timing bool
 	// singleLineMode is single line mode
@@ -84,6 +91,12 @@ type Handler struct {
 
 // New creates a new input handler.
 func New(l rline.IO, user *user.User, wd string, nopw bool) *Handler {
+	return NewWithCommandControl(l, user, wd, nopw, nil)
+}
+
+// NewWithCommandControl configures the session before attaching interactive
+// completion or reading input.
+func NewWithCommandControl(l rline.IO, user *user.User, wd string, nopw bool, client *commandcontrol.Client) *Handler {
 	f, iactive := l.Next, l.Interactive()
 	if iactive {
 		f = func() ([]rune, error) {
@@ -102,11 +115,30 @@ func New(l rline.IO, user *user.User, wd string, nopw bool) *Handler {
 		user: user,
 		wd:   wd,
 		nopw: nopw,
-		buf:  stmt.New(f),
 	}
+	if client != nil {
+		h.control = client
+	}
+	h.buf = stmt.New(func() ([]rune, error) {
+		if h.control != nil {
+			fresh := h.buf.Len == 0 && !h.batch && h.tx == nil && h.rawTransactions == 0 && !h.implicitTransactions
+			if err := h.control.Ready(context.Background(), fresh); err != nil {
+				return nil, err
+			}
+		}
+		line, err := f()
+		if err == nil && h.control != nil {
+			err = h.input.readLine(line)
+		}
+		return line, err
+	})
 	if iactive {
 		l.SetOutput(h.outputHighlighter)
-		l.Completer(completer.NewDefaultCompleter(completer.WithConnStrings(h.connStrings())))
+		if h.control != nil {
+			l.Completer(completer.NewDefaultCompleter())
+		} else {
+			l.Completer(completer.NewDefaultCompleter(completer.WithConnStrings(h.connStrings())))
+		}
 	}
 	return h
 }
@@ -143,7 +175,10 @@ func (h *Handler) outputHighlighter(s string) string {
 	// leading whitespace
 	var leading string
 	// capture current query statement buffer
-	orig := h.buf.RawString()
+	orig := h.buf.String()
+	if h.control == nil {
+		orig = h.buf.RawString()
+	}
 	full := orig
 	if full != "" {
 		full += "\n"
@@ -185,6 +220,9 @@ loop:
 			return s + endl
 		case err == io.EOF:
 			break loop
+		}
+		if h.control != nil && len(st.Vars) != 0 {
+			return s + endl
 		}
 		if st.Ready() || cmd != "" {
 			final += st.RawString()
@@ -252,12 +290,24 @@ func (h *Handler) Run() error {
 		}
 		// read next statement/command
 		cmd, paramstr, err := h.buf.Next(env.Unquote(h.user, false, env.All()))
+		if h.control != nil && (h.buf.Len != 0 || cmd != "") {
+			h.input.resumeLine()
+		}
 		switch {
 		case h.singleLineMode && err == nil:
 			execute = h.buf.Len != 0
 		case err == rline.ErrInterrupt:
-			h.buf.Reset(nil)
+			if h.control != nil {
+				h.discardPending()
+			} else {
+				h.buf.Reset(nil)
+				h.input = commandInput{}
+			}
 			continue
+		case err == errCommandTooLong:
+			// The complete statement boundary is unknown. Audit the oversized
+			// attempt without sending its text, then stop reading this PTY.
+			return h.control.Execute(context.Background(), commandcontrol.Request{Kind: commandcontrol.KindSQL, Oversized: true}, denyOversized)
 		case err != nil:
 			if err == io.EOF {
 				return lastErr
@@ -271,6 +321,14 @@ func (h *Handler) Run() error {
 			// decode
 			r, err := metacmd.Decode(cmd, params)
 			if err != nil {
+				if h.control != nil {
+					h.discardPending()
+					cause := err
+					err = h.authorize(context.Background(), commandcontrol.KindMeta, "[unsupported SQL client command]", "", func(context.Context) error { return cause })
+					if h.controlEnded(err) {
+						return err
+					}
+				}
 				lastErr = WrapErr(cmd, err)
 				switch {
 				case err == text.ErrUnknownCommand:
@@ -283,11 +341,20 @@ func (h *Handler) Run() error {
 				continue
 			}
 			// run
-			opt, err = r.Run(h)
+			opt, err = h.runMeta(cmd, params, r)
+			if err != nil && h.controlEnded(err) {
+				return err
+			}
 			if err != nil && err != rline.ErrInterrupt {
+				if h.control != nil {
+					h.discardPending()
+				}
 				lastErr = WrapErr(cmd, err)
 				fmt.Fprintln(stderr, "error:", err)
 				continue
+			}
+			if h.control != nil && h.buf.Len == 0 {
+				h.input.boundary = true
 			}
 			// print unused command parameters
 			for {
@@ -318,10 +385,25 @@ func (h *Handler) Run() error {
 				//		h.buf.Reset(nil)
 				//	}
 				case "quit", "exit":
-					s = text.QuitDesc
 					if first {
+						if h.control != nil {
+							req := commandcontrol.Request{Kind: commandcontrol.KindMeta, Command: strings.TrimSpace(string(h.buf.Buf))}
+							ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+							err = h.control.Execute(ctx, req, func(context.Context) error { return nil })
+							stop()
+							if err != nil {
+								if h.controlEnded(err) {
+									return err
+								}
+								lastErr = err
+								fmt.Fprintln(stderr, "error:", err)
+								h.discardPending()
+								continue
+							}
+						}
 						return nil
 					}
+					s = text.QuitDesc
 				}
 				fmt.Fprintln(stdout, s)
 			}
@@ -360,7 +442,9 @@ func (h *Handler) Run() error {
 					// append to last
 					h.last += lend + h.buf.String()
 					h.lastPrefix = h.buf.Prefix
-					h.lastRaw += lend + h.buf.RawString()
+					if h.control == nil {
+						h.lastRaw += lend + h.buf.RawString()
+					}
 					h.buf.Reset(nil)
 					// break
 					if h.batchEnd != typ {
@@ -371,7 +455,10 @@ func (h *Handler) Run() error {
 				}
 			}
 			if h.buf.Len != 0 {
-				h.last, h.lastPrefix, h.lastRaw = h.buf.String(), h.buf.Prefix, h.buf.RawString()
+				h.last, h.lastPrefix = h.buf.String(), h.buf.Prefix
+				if h.control == nil {
+					h.lastRaw = h.buf.RawString()
+				}
 				h.buf.Reset(nil)
 			}
 			// log.Printf(">> PROCESS EXECUTE: (%s) `%s`", h.lastPrefix, h.last)
@@ -388,8 +475,22 @@ func (h *Handler) Run() error {
 					out = h.out
 				}
 				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-				if err = h.Execute(ctx, out, opt, h.lastPrefix, h.last, forceBatch, h.unbind()...); err != nil {
+				raw := h.lastRaw
+				if h.control != nil {
+					raw = strings.Join(h.input.lines, "\n")
+					h.input.boundary = true
+				}
+				if err = h.execute(ctx, out, opt, h.lastPrefix, h.last, raw, forceBatch, h.unbind()...); err != nil {
+					if h.controlEnded(err) {
+						// Readline and the kernel may have already buffered additional
+						// pasted lines. End this session at the cancellation boundary.
+						stop()
+						return err
+					}
 					lastErr = WrapErr(h.last, err)
+					if h.control != nil {
+						h.discardPending()
+					}
 					if env.All()["ON_ERROR_STOP"] == "on" {
 						if iactive {
 							fmt.Fprintln(stderr, "error:", err)
@@ -411,15 +512,37 @@ func (h *Handler) Run() error {
 
 // Execute executes a query against the connected database.
 func (h *Handler) Execute(ctx context.Context, w io.Writer, opt metacmd.Option, prefix, sqlstr string, forceTrans bool, bind ...interface{}) error {
+	return h.execute(ctx, w, opt, prefix, sqlstr, sqlstr, forceTrans, bind...)
+}
+
+func (h *Handler) execute(ctx context.Context, w io.Writer, opt metacmd.Option, prefix, sqlstr, raw string, forceTrans bool, bind ...interface{}) error {
 	if h.db == nil {
 		return text.ErrNotConnected
 	}
 	// determine type and pre process string
 	prefix, sqlstr, qtyp, err := drivers.Process(h.u, prefix, sqlstr)
 	if err != nil {
-		return drivers.WrapErr(h.u.Driver, err)
+		err = drivers.WrapErr(h.u.Driver, err)
+		if h.control != nil {
+			return h.authorize(ctx, commandcontrol.KindSQL, "[invalid SQL statement]", "", func(context.Context) error { return err })
+		}
+		return err
 	}
+	if h.control != nil && (len(bind) != 0 || opt.Exec != metacmd.ExecNone && opt.Exec != metacmd.ExecOnly || len(opt.Params) != 0 || h.out != nil) {
+		return h.rejectManagedCommand(ctx, commandcontrol.KindSQL)
+	}
+	run := func(ctx context.Context) error {
+		return h.executeProcessed(ctx, w, opt, prefix, sqlstr, qtyp, forceTrans, bind)
+	}
+	if h.control == nil {
+		return run(ctx)
+	}
+	return h.authorize(ctx, commandcontrol.KindSQL, sqlstr, raw, run)
+}
+
+func (h *Handler) executeProcessed(ctx context.Context, w io.Writer, opt metacmd.Option, prefix, sqlstr string, qtyp, forceTrans bool, bind []interface{}) error {
 	// start a transaction if forced
+	var err error
 	if forceTrans {
 		if err = h.BeginTx(ctx, nil); err != nil {
 			return err
@@ -743,8 +866,14 @@ func (h *Handler) Open(ctx context.Context, params ...string) error {
 	if len(params) == 0 || params[0] == "" {
 		return nil
 	}
-	if h.tx != nil {
+	if h.tx != nil || h.rawTransactions != 0 || h.implicitTransactions {
 		return text.ErrPreviousTransactionExists
+	}
+	if h.control != nil && h.db != nil {
+		if h.metaContext == nil || !metacmd.IsDatabaseChange(ctx) || len(params) != 1 {
+			return errManagedCommand
+		}
+		return h.changeDatabase(h.metaContext, params[0])
 	}
 	if len(params) == 1 {
 		if metacmd.IsDatabaseChange(ctx) {
@@ -791,7 +920,7 @@ func (h *Handler) Open(ctx context.Context, params ...string) error {
 	// force error/check connection
 	if err == nil {
 		if err = drivers.Ping(ctx, h.u, h.db); err == nil {
-			if h.u.Driver == "sqlserver" {
+			if h.u.Driver == "sqlserver" || h.control != nil {
 				var conn *sql.Conn
 				if conn, err = h.db.Conn(ctx); err == nil {
 					h.conn = &sessionConn{conn}
@@ -852,9 +981,21 @@ func (h *Handler) changeDatabase(ctx context.Context, name string) error {
 		return err
 	}
 
-	oldDB := h.db
-	h.u, h.db = u, db
+	var nextConn *sessionConn
+	if h.control != nil {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			_ = db.Close()
+			return err
+		}
+		nextConn = &sessionConn{conn}
+	}
+	oldDB, oldConn := h.db, h.conn
+	h.u, h.db, h.conn = u, db, nextConn
 	drivers.ConfigStmt(h.u, h.buf)
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
 	_ = oldDB.Close()
 	return h.Version(ctx)
 }
@@ -907,12 +1048,14 @@ func (h *Handler) forceParams(u *dburl.URL) {
 	// force driver parameters
 	drivers.ForceParams(u)
 	// see if password entry is present
-	user, err := passfile.Match(u, h.user.HomeDir, text.PassfileName)
-	switch {
-	case err != nil:
-		fmt.Fprintln(h.l.Stderr(), "error:", err)
-	case user != nil:
-		u.User = user
+	if h.control == nil {
+		user, err := passfile.Match(u, h.user.HomeDir, text.PassfileName)
+		switch {
+		case err != nil:
+			fmt.Fprintln(h.l.Stderr(), "error:", err)
+		case user != nil:
+			u.User = user
+		}
 	}
 	// copy back to u
 	z, _ := dburl.Parse(u.String())
@@ -1059,7 +1202,8 @@ func (h *Handler) ChangePassword(user string) (string, error) {
 
 // Version prints the database version information after a successful connection.
 func (h *Handler) Version(ctx context.Context) error {
-	if env.Get("SHOW_HOST_INFORMATION") != "true" || !h.l.Interactive() {
+	// The upstream banner issues a driver-dependent query outside a command.
+	if h.control != nil || env.Get("SHOW_HOST_INFORMATION") != "true" || !h.l.Interactive() {
 		return nil
 	}
 	if h.db == nil {
@@ -1198,6 +1342,9 @@ func (h *Handler) doQuery(ctx context.Context, w io.Writer, opt metacmd.Option, 
 		return err
 	}
 	defer rows.Close()
+	if h.control != nil {
+		h.trackTransaction(typ, sqlstr)
+	}
 	params := env.Pall()
 	params["time"] = env.GoTime()
 	for k, v := range opt.Params {
@@ -1228,6 +1375,10 @@ func (h *Handler) doQuery(ctx context.Context, w io.Writer, opt metacmd.Option, 
 	wRows, err := rowsWithPolicy(rows, h.maskPolicy)
 	if err != nil {
 		return err
+	}
+
+	if h.control != nil {
+		wRows.audit = &maskedPreview{}
 	}
 
 	// set up column type config
@@ -1274,6 +1425,12 @@ func (h *Handler) doQuery(ctx context.Context, w io.Writer, opt metacmd.Option, 
 		pipe.Close()
 		if cmd != nil {
 			_ = cmd.Wait() // a pager's exit status is not the query result
+		}
+	}
+	if opt.Exec != metacmd.ExecCrosstab {
+		commandcontrol.RowsReturned(ctx, wRows.count)
+		if wRows.audit != nil {
+			commandcontrol.SetSummary(ctx, wRows.audit.summary())
 		}
 	}
 	return err
@@ -1371,11 +1528,23 @@ func (h *Handler) doExec(ctx context.Context, w io.Writer, _ metacmd.Option, typ
 		_ = env.Set("ROW_COUNT", "0")
 		return err
 	}
+	// The server has executed the statement even if fetching the affected
+	// row count or writing the terminal output subsequently fails.
+	if h.control != nil {
+		h.trackTransaction(typ, sqlstr)
+	}
 	// get affected
 	count, err := drivers.RowsAffected(h.u, res)
 	if err != nil {
 		_ = env.Set("ROW_COUNT", "0")
 		return err
+	}
+	// clickhouse-go returns a constant zero after every successful ExecContext.
+	if count != 0 || h.u.Driver != "clickhouse" {
+		commandcontrol.RowsAffected(ctx, count)
+	}
+	if h.control != nil {
+		commandcontrol.SetSummary(ctx, "Statement completed")
 	}
 	// print name
 	if env.Get("QUIET") == "off" {
@@ -1391,7 +1560,24 @@ func (h *Handler) doExec(ctx context.Context, w io.Writer, _ metacmd.Option, typ
 
 // Begin begins a transaction.
 func (h *Handler) Begin(txOpts *sql.TxOptions) error {
-	return h.BeginTx(context.Background(), txOpts)
+	if h.control == nil || h.metaContext == nil {
+		return h.BeginTx(context.Background(), txOpts)
+	}
+	// The request can cancel a blocking BeginTx. After begin succeeds the
+	// transaction belongs to the session and survives the request context.
+	ctx, release := context.WithCancel(context.Background())
+	stop := context.AfterFunc(h.metaContext, release)
+	err := h.BeginTx(ctx, txOpts)
+	if !stop() || err != nil {
+		release()
+		if err == nil {
+			_ = h.Rollback()
+			return h.metaContext.Err()
+		}
+		return err
+	}
+	h.releaseTx = release
+	return nil
 }
 
 // Begin begins a transaction in a context.
@@ -1399,7 +1585,7 @@ func (h *Handler) BeginTx(ctx context.Context, txOpts *sql.TxOptions) error {
 	if h.db == nil {
 		return text.ErrNotConnected
 	}
-	if h.tx != nil {
+	if h.tx != nil || h.control != nil && (h.rawTransactions != 0 || h.implicitTransactions) {
 		return text.ErrPreviousTransactionExists
 	}
 	var err error
@@ -1424,6 +1610,10 @@ func (h *Handler) Commit() error {
 	}
 	tx := h.tx
 	h.tx = nil
+	if h.releaseTx != nil {
+		defer h.releaseTx()
+		h.releaseTx = nil
+	}
 	if err := tx.Commit(); err != nil {
 		return drivers.WrapErr(h.u.Driver, err)
 	}
@@ -1440,6 +1630,10 @@ func (h *Handler) Rollback() error {
 	}
 	tx := h.tx
 	h.tx = nil
+	if h.releaseTx != nil {
+		defer h.releaseTx()
+		h.releaseTx = nil
+	}
 	if err := tx.Rollback(); err != nil {
 		return drivers.WrapErr(h.u.Driver, err)
 	}
@@ -1448,6 +1642,9 @@ func (h *Handler) Rollback() error {
 
 // Include includes the specified path.
 func (h *Handler) Include(path string, relative bool) error {
+	if h.control != nil {
+		return errManagedCommand
+	}
 	if relative && !filepath.IsAbs(path) {
 		path = filepath.Join(h.wd, path)
 	}
@@ -1507,6 +1704,9 @@ func (h *Handler) Include(path string, relative bool) error {
 func (h *Handler) MetadataWriter(ctx context.Context) (metadata.Writer, error) {
 	if h.db == nil {
 		return nil, text.ErrNotConnected
+	}
+	if h.control != nil {
+		return nil, errManagedCommand
 	}
 	return drivers.NewMetadataWriter(ctx, h.u, h.DB(), h.l.Stdout(), readerOpts()...)
 }

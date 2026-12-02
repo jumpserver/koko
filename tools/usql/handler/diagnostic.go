@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/tools/usql/internal/dbdiagnostic"
 	"github.com/jumpserver/koko/tools/usql/text"
 	"github.com/xo/usql/rline"
@@ -26,7 +27,12 @@ func (h *Handler) DiagnosticError(err error) error {
 }
 
 func diagnosticMessage(raw string) string {
+	if strings.HasPrefix(raw, commandcontrol.ErrDenied.Error()) {
+		return commandcontrol.ErrDenied.Error()
+	}
 	switch raw {
+	case errManagedCommand.Error():
+		return raw
 	case text.ErrNotConnected.Error(), text.ErrNoPreviousTransactionExists.Error(),
 		text.ErrPreviousTransactionExists.Error(), text.PasswordsDoNotMatch:
 		return raw

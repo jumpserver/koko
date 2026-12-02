@@ -16,19 +16,24 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 type redisSession struct {
-	options *redis.Options
-	client  *redis.Client
-	conn    *redis.Conn
-	cluster *redis.ClusterClient
-	json    bool
-	multi   bool
-	scans   map[uint64]clusterScanState
+	control     commandExecutor
+	queued      []commandcontrol.Request
+	queuedBytes int
+	watched     bool
+	options     *redis.Options
+	client      *redis.Client
+	conn        *redis.Conn
+	cluster     *redis.ClusterClient
+	json        bool
+	multi       bool
+	scans       map[uint64]clusterScanState
 }
 
 func redisOptions(u *url.URL) (*redis.Options, bool, error) {
@@ -166,6 +171,8 @@ func (s *redisSession) connectCluster() {
 // detection cannot unwrap it back to an EOF or network timeout.
 type noRedisRetry struct{}
 
+type redisMissingReply struct{ error }
+
 func (noRedisRetry) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (noRedisRetry) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error { return withoutRedisRetry(next(ctx, cmd)) }
@@ -181,7 +188,18 @@ func withoutRedisRetry(err error) error {
 	if errors.As(err, &serverError) && (strings.HasPrefix(err.Error(), "MOVED ") || strings.HasPrefix(err.Error(), "ASK ")) {
 		return err
 	}
-	return errors.New("Redis command failed without retry: " + err.Error())
+	noRetry := errors.New("Redis command failed without retry: " + err.Error())
+	if redisReplyMissing(err) {
+		return redisMissingReply{noRetry}
+	}
+	return noRetry
+}
+
+func redisReplyMissing(err error) bool {
+	var serverError redis.Error
+	var networkError *net.OpError
+	return err != nil && !errors.As(err, &serverError) &&
+		!(errors.As(err, &networkError) && networkError.Op == "dial")
 }
 
 func (s *redisSession) connect() {
@@ -189,8 +207,17 @@ func (s *redisSession) connect() {
 	opts.MaxRetries = -1
 	s.client = redis.NewClient(&opts)
 	s.conn = s.client.Conn()
-	s.multi = false
+	s.resetTransaction()
 }
+
+func (s *redisSession) resetTransaction() {
+	s.multi, s.watched = false, false
+	s.queued, s.queuedBytes = nil, 0
+}
+
+func (s *redisSession) keepsInputOwner() bool { return s.multi || s.watched }
+
+func (s *redisSession) setCommandControl(control commandExecutor) { s.control = control }
 
 func (s *redisSession) Prompt() string {
 	state := ""
@@ -216,12 +243,70 @@ func (s *redisSession) Close() error {
 	return nil
 }
 
-func (s *redisSession) Execute(ctx context.Context, w io.Writer, line string) error {
+func (s *redisSession) Execute(ctx context.Context, w io.Writer, line string) (runErr error) {
+	defer func() {
+		if runErr != nil && s.control != nil && (s.multi || s.watched) {
+			// A denied operation must not leave a transaction staged for a later EXEC.
+			_ = s.Close()
+			s.connect()
+		}
+	}()
 	args, err := redisArgs(line)
+	if err != nil && s.control != nil {
+		return rejectedCommand(ctx, s.control, commandcontrol.KindRedis, "[invalid Redis command]", err)
+	}
 	if err != nil || len(args) == 0 {
 		return err
 	}
 	command := strings.ToUpper(args[0].(string))
+	if s.control == nil {
+		return s.execute(ctx, w, command, args, commandcontrol.Request{})
+	}
+	if redisCredentialCommand(args) != "" {
+		return s.control.Execute(ctx, commandcontrol.LocalRejection(commandcontrol.KindRedis), func(context.Context) error {
+			return errors.New("credential changes are unavailable in a managed Redis session")
+		})
+	}
+	req := commandcontrol.Request{Kind: commandcontrol.KindRedis, Command: redisCommandText(args)}
+	if req.Command != line {
+		req.Raw = line
+	}
+	queued := s.multi && command != "DISCARD" && command != "EXEC"
+	size := len(req.Command) + len(req.Raw) + 2
+	if command == "EXEC" && s.multi && len(s.queued) != 0 {
+		// Redis executes previously queued commands atomically at EXEC. Recheck
+		// the complete transaction against the current actor and permissions.
+		var actual, raw strings.Builder
+		actual.WriteString(req.Command)
+		raw.WriteString(line)
+		for _, op := range s.queued {
+			actual.WriteByte('\n')
+			actual.WriteString(op.Command)
+			raw.WriteByte('\n')
+			if op.Raw != "" {
+				raw.WriteString(op.Raw)
+			} else {
+				raw.WriteString(op.Command)
+			}
+		}
+		req.Command, req.Raw = actual.String(), raw.String()
+	}
+	if len(req.Command) > commandcontrol.MaxCommandBytes || len(req.Raw) > commandcontrol.MaxCommandBytes ||
+		queued && size > commandcontrol.MaxCommandBytes-len("EXEC")-s.queuedBytes {
+		req = commandcontrol.Request{Kind: commandcontrol.KindRedis, Oversized: true}
+	}
+	return s.control.Execute(ctx, req, func(ctx context.Context) error {
+		if req.Oversized {
+			return denyOversized(ctx)
+		}
+		return s.execute(ctx, w, command, args, req)
+	})
+}
+
+func (s *redisSession) execute(ctx context.Context, w io.Writer, command string, args []any, request commandcontrol.Request) error {
+	if err := ctx.Err(); s.control != nil && err != nil {
+		return err
+	}
 	// Changing the response protocol makes generic command decoding unsafe.
 	if command == "HELLO" || command == "RESET" || command == "SYNC" || command == "PSYNC" {
 		return fmt.Errorf("%s is not supported in the interactive Redis session", command)
@@ -257,6 +342,9 @@ func (s *redisSession) Execute(ctx context.Context, w io.Writer, line string) er
 		if !stop() || ctx.Err() != nil {
 			_ = client.Close()
 			s.connectCluster()
+			if errors.Is(err, commandcontrol.ErrOutcomeUnknown) {
+				return err
+			}
 			return errors.New("Redis Cluster operation canceled; connections reset")
 		}
 		if errors.Is(err, redis.Nil) {
@@ -269,13 +357,32 @@ func (s *redisSession) Execute(ctx context.Context, w io.Writer, line string) er
 	}
 	client := s.client
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	committing := command == "EXEC" && s.multi && len(args) == 1
 	result, err := s.conn.Do(ctx, args...).Result()
+	// An unacknowledged ordinary write may already have taken effect. Commands
+	// queued under MULTI cannot run once their connection is closed before EXEC.
+	if s.control != nil && !s.multi && redisReplyMissing(err) {
+		err = fmt.Errorf("%w: %w", commandcontrol.ErrOutcomeUnknown, err)
+	}
 	if !stop() || ctx.Err() != nil {
 		_ = s.Close()
 		s.connect()
+		if committing {
+			commandcontrol.RedisTransaction(ctx, commandcontrol.Unknown, nil)
+			return errors.New("Redis connection reset during EXEC; transaction outcome unknown")
+		}
+		if errors.Is(err, commandcontrol.ErrOutcomeUnknown) {
+			return err
+		}
 		return errors.New("Redis operation canceled; connection reset and transaction discarded")
 	}
 	if errors.Is(err, redis.Nil) {
+		if committing {
+			// Null EXEC is Redis's WATCH conflict. A null element inside a
+			// successful EXEC (e.g. GET on an absent key) is a normal reply.
+			commandcontrol.RedisTransaction(ctx, commandcontrol.Canceled, nil)
+			commandcontrol.SetSummary(ctx, "WATCH conflict")
+		}
 		result, err = nil, nil
 	}
 	if err != nil {
@@ -283,31 +390,73 @@ func (s *redisSession) Execute(ctx context.Context, w io.Writer, line string) er
 		if !errors.As(err, &serverErr) {
 			_ = s.Close()
 			s.connect()
-			return fmt.Errorf("Redis connection lost; transaction discarded (command was not retried): %w", err)
+			if committing {
+				commandcontrol.RedisTransaction(ctx, commandcontrol.Unknown, nil)
+				return fmt.Errorf("Redis connection lost during EXEC; transaction outcome unknown: %w", err)
+			}
+			return fmt.Errorf("Redis connection lost; command was not retried: %w", err)
 		}
-		if command == "EXEC" {
-			s.multi = false
+		// A malformed EXEC can leave MULTI open on the server. Drop the
+		// dedicated socket on managed errors in Execute's deferred cleanup.
+		if command == "EXEC" && s.control == nil && len(args) == 1 {
+			s.resetTransaction()
 		}
 		return err
 	}
-	if result != "QUEUED" {
-		switch command {
-		case "SELECT":
-			if len(args) == 2 {
-				s.options.DB, _ = strconv.Atoi(args[1].(string))
-			}
-		case "AUTH":
-			if len(args) == 2 {
-				s.options.Username, s.options.Password = "", args[1].(string)
-			}
-			if len(args) == 3 {
-				s.options.Username, s.options.Password = args[1].(string), args[2].(string)
-			}
-		case "MULTI":
-			s.multi = true
-		case "EXEC", "DISCARD":
-			s.multi = false
+	if result == "QUEUED" && s.multi {
+		if err := s.write(w, result); err != nil {
+			commandcontrol.RedisTransaction(ctx, commandcontrol.Canceled, nil)
+			return err
 		}
+		if s.control != nil {
+			s.queued = append(s.queued, request)
+			s.queuedBytes += len(request.Command) + len(request.Raw) + 2
+			commandcontrol.RedisTransaction(ctx, commandcontrol.Queued, nil)
+		}
+		return nil
+	}
+	if committing && s.control != nil && result != nil {
+		replies, ok := result.([]any)
+		if !ok || len(replies) != len(s.queued) {
+			commandcontrol.RedisTransaction(ctx, commandcontrol.Unknown, nil)
+			return errors.New("unexpected Redis EXEC reply; transaction outcome unknown")
+		}
+		items := make([]commandcontrol.ExecutionStatus, len(replies))
+		failures := 0
+		for i, reply := range replies {
+			items[i] = commandcontrol.Succeeded
+			if _, failed := reply.(error); failed {
+				items[i] = commandcontrol.Failed
+				failures++
+			}
+		}
+		status := commandcontrol.Succeeded
+		if failures != 0 {
+			status = commandcontrol.Failed
+		}
+		commandcontrol.RedisTransaction(ctx, status, items)
+		commandcontrol.SetSummary(ctx, fmt.Sprintf("succeeded=%d failed=%d", len(items)-failures, failures))
+	}
+	switch command {
+	case "SELECT":
+		if len(args) == 2 {
+			s.options.DB, _ = strconv.Atoi(args[1].(string))
+		}
+	case "AUTH":
+		if len(args) == 2 {
+			s.options.Username, s.options.Password = "", args[1].(string)
+		}
+		if len(args) == 3 {
+			s.options.Username, s.options.Password = args[1].(string), args[2].(string)
+		}
+	case "MULTI":
+		s.multi = true
+	case "WATCH":
+		s.watched = true
+	case "UNWATCH":
+		s.watched = false
+	case "EXEC", "DISCARD":
+		s.resetTransaction()
 	}
 	return s.write(w, result)
 }
