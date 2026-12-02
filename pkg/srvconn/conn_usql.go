@@ -3,6 +3,7 @@ package srvconn
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -97,26 +98,28 @@ func (o *sqlOption) tlsMaterial() usqltls.Material {
 }
 
 func newUSQLWorkDir(cred *syscall.Credential) (string, func(), error) {
-	// Keep the top-level entry owned by KoKo in the sticky /tmp directory.
-	// With a separate child UID, only the work subdirectory changes owner.
-	root, err := os.MkdirTemp("/tmp", "koko-usql-session-")
+	// Create and remove the directory as the client, including when KoKo is root.
+	// The system utilities live in different locations on Debian, Alpine and macOS.
+	command := func(args ...string) *exec.Cmd {
+		cmd := exec.Command("/usr/bin/env", args...)
+		cmd.Dir = "/"
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+		return cmd
+	}
+	const prefix = "/tmp/koko-usql-session-"
+	out, err := command("mktemp", "-d", prefix+"XXXXXX").Output()
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("create usql working directory: %w", err)
+	}
+	dir := strings.TrimSuffix(string(out), "\n")
+	if ok, _ := filepath.Match(prefix+"??????", dir); !ok {
+		return "", nil, errors.New("unexpected usql working directory from mktemp")
 	}
 	cleanup := func() {
-		if err := os.RemoveAll(root); err != nil {
-			logger.Warnf("Remove usql session directory %s: %s", root, err)
+		if err := command("rm", "-rf", dir).Run(); err != nil {
+			logger.Warnf("Remove usql session directory %s: %s", dir, err)
 		}
-	}
-	dir := filepath.Join(root, "work")
-	if err = os.Mkdir(dir, 0700); err == nil && cred != nil {
-		if err = os.Chown(dir, int(cred.Uid), int(cred.Gid)); err == nil {
-			err = os.Chmod(root, 0711)
-		}
-	}
-	if err != nil {
-		cleanup()
-		return "", nil, err
 	}
 	return dir, cleanup, nil
 }

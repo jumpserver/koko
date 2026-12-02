@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -66,8 +67,15 @@ read -r line
 		}
 		dir := strings.TrimSpace(line)
 		fi, err := os.Stat(dir)
-		if err != nil || fi.Mode().Perm() != 0700 {
+		if err != nil || fi.Mode().Perm() != 0700 || filepath.Dir(dir) != "/tmp" {
 			t.Fatalf("invalid session workdir %q: %v", dir, err)
+		}
+		uid := uint32(os.Geteuid())
+		if cred != nil {
+			uid = cred.Uid
+		}
+		if fi.Sys().(*syscall.Stat_t).Uid != uid {
+			t.Fatal("session workdir is not owned by the client")
 		}
 		return cmd, dir
 	}
@@ -80,7 +88,7 @@ read -r line
 		t.Fatal(err)
 	}
 	for deadline := time.Now().Add(3 * time.Second); ; {
-		if _, err := os.Lstat(filepath.Dir(a)); os.IsNotExist(err) {
+		if _, err := os.Lstat(a); os.IsNotExist(err) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -88,13 +96,13 @@ read -r line
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err := os.Stat(filepath.Join(b, "marker")); err != nil {
+	if _, err := os.Stat(b); err != nil {
 		t.Fatal(err)
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Dir(b)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(b); !os.IsNotExist(err) {
 		t.Fatal("Close returned before cleaning up the session directory", err)
 	}
 }
