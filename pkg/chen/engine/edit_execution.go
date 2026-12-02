@@ -102,7 +102,10 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		}
 		v.update(s, e, func(x *ExecutionView) { x.Status = status; x.Error = api })
 	}
-	if err := core.StartReplay(v.provider, s.grant, &audit); err != nil {
+	startAudit := audit
+	// Show the masked SQL on the start frame only, before execution or policy rejection.
+	startAudit.ReplayOutput = e.edit.replaySQL
+	if err := core.StartReplay(v.provider, s.grant, &startAudit); err != nil {
 		failEdit(editError("audit_persistence_failed", "Save intent could not be recorded; no changes were sent"))
 		return
 	}

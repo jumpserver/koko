@@ -76,7 +76,7 @@ type editCommand struct {
 }
 type editPlan struct {
 	id, consoleID, resultID, source, previewSQL string
-	target                                      string
+	target, replaySQL                           string
 	schemaFingerprint                           string
 	commands                                    []editCommand
 	count, updates, inserts, deletes            int
@@ -406,7 +406,7 @@ func (v *Server) previewEdits(w http.ResponseWriter, r *http.Request) {
 		editFail(w, err)
 		return
 	}
-	p, err := buildEditPlan(s.grant.Dialect(), c.id, result, x, req)
+	p, err := v.buildEditPlan(s.grant, c.id, result, x, req)
 	if err != nil {
 		fail(w, 400, "invalid_changes", err.Error())
 		return

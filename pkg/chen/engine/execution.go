@@ -238,6 +238,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if runErr != nil {
 			if view.Error != nil {
 				audit.Error = audit.Output + "; " + view.Error.Message
+				// Driver diagnostics can echo bound values or a handwritten WHERE.
+				if e.browse != nil && !view.maskedDiagnostic && view.Status == "failed" && isServerError(runErr) {
+					view.Error = &APIError{view.Error.Code, maskedDatabaseMessage(view.Error.Code, view.Error.Message)}
+				}
 				audit.Replay.Failure = replayFailure(view)
 			} else {
 				audit.Error = audit.Output + "; " + runErr.Error()
@@ -254,7 +258,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			warning.StartedAt, warning.FinishedAt = audit.StartedAt, audit.FinishedAt
 			warning.Output = audit.Output + "; policy_warning"
 			warning.Error = audit.Error
-			warning.Replay = &core.ReplayEvent{Kind: "warning", Title: "Command policy warning · " + warning.SQL, Failure: audit.Replay.Failure, Important: true}
+			title := warning.SQL
+			if e.browse != nil {
+				title = audit.Replay.Title
+			}
+			warning.Replay = &core.ReplayEvent{Kind: "warning", Title: "Command policy warning · " + title, Failure: audit.Replay.Failure, Important: true}
 			if err := v.provider.Record(ctx, s.grant, warning); err != nil {
 				recordErr = errors.Join(recordErr, err)
 			}
@@ -1053,6 +1061,7 @@ func (v *Server) collectResults(s *session, e *execution, rows *sql.Rows, starSo
 			s.mu.Unlock()
 			return
 		}
+		recordResultReplay(e, collected, s.grant)
 		for _, result := range collected {
 			s.mu.Lock()
 			s.results[result.ID] = result
@@ -1107,7 +1116,6 @@ func (v *Server) collectResults(s *session, e *execution, rows *sql.Rows, starSo
 			view := result.querySource.view
 			result.QueryPage = &view
 		}
-		appendResultReplay(e, result, s.grant)
 		collected = append(collected, result)
 		if !rows.NextResultSet() {
 			return rows.Err()

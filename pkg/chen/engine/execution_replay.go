@@ -10,40 +10,90 @@ import (
 )
 
 const (
-	replayTableWidth  = 100
-	replayMaxColumns  = 6
-	replayMaxRows     = 8
-	replayMaxSets     = 3
-	replayColumnWidth = 48
+	replayTableWidth     = 100
+	replayColumnWidth    = 48
+	replayBlockRows      = 32
+	replayBlockColumns   = 8
+	replayStatementBytes = 256 << 10
+	replayLimitNotice    = "\nStatement replay byte limit reached. Remaining result data omitted."
 )
 
-// Use the published, masked cells only. The original values retained for edits
-// are deliberately unavailable to this formatter.
-func appendResultReplay(e *execution, result *Result, grant *core.Grant) {
-	e.auditRows += len(result.Rows)
-	e.replayResultSets++
-	if e.replayResultSets > replayMaxSets {
-		if e.replayResultSets == replayMaxSets+1 {
-			e.replayOutput += "\n\nAdditional result sets omitted from replay."
+type replayBuffer struct {
+	strings.Builder
+	limited bool
+}
+
+// Append whole lines, keeping room for the notice even when the next row
+// cannot fit. The buffer belongs to one statement and grows amortized linearly.
+func (b *replayBuffer) add(text string) bool {
+	if b.Len()+len(text) > replayStatementBytes-len(replayLimitNotice) {
+		b.WriteString(replayLimitNotice)
+		b.limited = true
+		return false
+	}
+	b.WriteString(text)
+	return true
+}
+
+// Format only published, masked cells. Blocks bound the width-sampling work
+// and keep wide result sets readable without dropping their later columns.
+func recordResultReplay(e *execution, results []*Result, grant *core.Grant) {
+	var out replayBuffer
+	rows := 0
+	for i, result := range results {
+		rows += len(result.Rows)
+		if !out.limited {
+			appendResultReplay(&out, i+1, result, grant)
 		}
+	}
+	e.replayOutput, e.auditRows, e.replayResultSets = out.String(), rows, len(results)
+}
+
+func appendResultReplay(out *replayBuffer, set int, result *Result, grant *core.Grant) {
+	heading := fmt.Sprintf("Result set %d\nRows: %d  Columns: %d", set, len(result.Rows), len(result.Columns))
+	if set > 1 {
+		heading = "\n\n" + heading
+	}
+	if result.Truncated {
+		heading += "\nResult limited by the query row or byte limit."
+	}
+	if !out.add(heading) || len(result.Columns) == 0 {
 		return
 	}
+	for firstRow := 0; firstRow < max(1, len(result.Rows)); firstRow += replayBlockRows {
+		lastRow := min(firstRow+replayBlockRows, len(result.Rows))
+		for firstCol := 0; firstCol < len(result.Columns); firstCol += replayBlockColumns {
+			lastCol := min(firstCol+replayBlockColumns, len(result.Columns))
+			if len(result.Columns) > replayBlockColumns || len(result.Rows) > replayBlockRows {
+				label := fmt.Sprintf("\nColumns %d–%d", firstCol+1, lastCol)
+				if lastRow > firstRow {
+					label += fmt.Sprintf("  Rows %d–%d", firstRow+1, lastRow)
+				}
+				if !out.add(label) {
+					return
+				}
+			}
+			if !appendReplayBlock(out, result, grant, firstRow, lastRow, firstCol, lastCol) {
+				return
+			}
+		}
+	}
+}
 
-	var table strings.Builder
-	fmt.Fprintf(&table, "Result set %d\n", e.replayResultSets)
-	cols := min(len(result.Columns), replayMaxColumns)
-	rows := min(len(result.Rows), replayMaxRows)
+func appendReplayBlock(out *replayBuffer, result *Result, grant *core.Grant, firstRow, lastRow, firstCol, lastCol int) bool {
+	cols := lastCol - firstCol
 	widths := make([]int, cols)
-	cells := make([][]string, rows+1)
+	cells := make([][]string, lastRow-firstRow+1)
 	shortened := false
 	for r := range cells {
 		cells[r] = make([]string, cols)
 		for c := range widths {
+			col := firstCol + c
 			var value any
 			if r == 0 {
-				value = result.Columns[c].Name
-			} else if c < len(result.Rows[r-1]) {
-				value = result.Rows[r-1][c]
+				value = result.Columns[col].Name
+			} else if row := result.Rows[firstRow+r-1]; col < len(row) {
+				value = row[col]
 			}
 			text, abbreviated := replayCell(value, grant)
 			cells[r][c] = text
@@ -51,8 +101,8 @@ func appendResultReplay(e *execution, result *Result, grant *core.Grant) {
 			widths[c] = max(widths[c], min(replayColumnWidth, runewidth.StringWidth(text)))
 		}
 	}
-	// Leave compact columns at their natural width, sharing the remaining
-	// space among the widest ones. Borders and padding occupy 3*n+1 cells.
+	// Borders and padding occupy 3*n+1 cells. Leave compact columns at their
+	// natural width and share the remaining space among the widest columns.
 	total := 3*cols + 1
 	for _, width := range widths {
 		total += width
@@ -67,55 +117,53 @@ func appendResultReplay(e *execution, result *Result, grant *core.Grant) {
 		widths[widest]--
 		total--
 	}
-	if cols > 0 {
-		var rule strings.Builder
-		rule.WriteByte('+')
-		for _, width := range widths {
-			rule.WriteString(strings.Repeat("-", width+2))
-			rule.WriteByte('+')
-		}
-		rule.WriteByte('\n')
-		table.WriteString(rule.String())
-		for r, row := range cells {
-			table.WriteByte('|')
+	var border strings.Builder
+	border.WriteString("\n+")
+	for _, width := range widths {
+		border.WriteString(strings.Repeat("-", width+2))
+		border.WriteByte('+')
+	}
+	rule := border.String()
+	if !out.add(rule) {
+		return false
+	}
+	for r, row := range cells {
+		wrapped := false
+		for {
+			var line strings.Builder
+			line.WriteString("\n|")
+			more := false
 			for c, text := range row {
-				fit := runewidth.Truncate(text, widths[c], "…")
-				shortened = shortened || fit != text
-				table.WriteByte(' ')
-				table.WriteString(fit)
-				table.WriteString(strings.Repeat(" ", widths[c]-runewidth.StringWidth(fit)))
-				table.WriteString(" |")
+				// Truncate at a grapheme boundary, then continue that same cell
+				// on the next line; terminal width alone never discards a value.
+				fit := runewidth.Truncate(text, widths[c], "")
+				line.WriteByte(' ')
+				line.WriteString(fit)
+				line.WriteString(strings.Repeat(" ", widths[c]-runewidth.StringWidth(fit)))
+				line.WriteString(" |")
+				row[c] = text[len(fit):]
+				more = more || row[c] != ""
 			}
-			table.WriteByte('\n')
-			if r == 0 || r == len(cells)-1 {
-				table.WriteString(rule.String())
+			if !out.add(line.String()) {
+				return false
 			}
+			if !more {
+				break
+			}
+			wrapped = true
+		}
+		if (wrapped || r == 0 || r == len(cells)-1) && !out.add(rule) {
+			return false
 		}
 	}
-	fmt.Fprintf(&table, "Rows: %d", len(result.Rows))
-	if rows < len(result.Rows) {
-		fmt.Fprintf(&table, " (%d omitted)", len(result.Rows)-rows)
-	}
-	if cols < len(result.Columns) {
-		fmt.Fprintf(&table, "  Columns: %d (%d omitted)", len(result.Columns), len(result.Columns)-cols)
-	}
-	if shortened {
-		table.WriteString("\nSome fields were shortened or omitted.")
-	}
-	if result.Truncated {
-		table.WriteString("\nResult limited by the query row or byte limit.")
-	}
-	if e.replayOutput != "" {
-		e.replayOutput += "\n\n"
-	}
-	e.replayOutput += table.String()
+	return !shortened || out.add("\nSome fields were shortened or omitted.")
 }
 
 // Bound work before formatting a potentially large driver value. Redacting the
 // complete displayed field before shortening avoids exposing part of a secret.
 func replayCell(value any, grant *core.Grant) (string, bool) {
 	const maxSourceBytes = 4096
-	const maxDisplayBytes = 192 // display width alone does not bound combining marks
+	const maxDisplayBytes = 1024 // display width alone does not bound combining marks
 	var text string
 	switch v := value.(type) {
 	case nil:
@@ -141,7 +189,7 @@ func replayCell(value any, grant *core.Grant) (string, bool) {
 	if len(text) <= maxDisplayBytes {
 		return text, false
 	}
-	end := maxDisplayBytes
+	end := maxDisplayBytes - len("…")
 	for !utf8.RuneStart(text[end]) {
 		end--
 	}

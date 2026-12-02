@@ -22,16 +22,24 @@ func (e *execution) replayOperation(database, sql string) *core.ReplayEvent {
 		case "rollback":
 			event.Title = "Roll back transaction"
 		}
-	case e.export != nil:
-		event.Kind = "sql"
-		event.Title = "Export " + strings.ToUpper(e.export.format) + "\n" + sql
 	case e.browse != nil && e.browse.plan != nil:
 		p := e.browse.plan
 		target := strings.TrimPrefix(p.view.Schema+"."+p.view.Table, ".")
 		event.Title = fmt.Sprintf("Browse %s · %s (offset %d, page size %d)", target, p.action, p.view.Offset, p.view.PageSize)
-		if p.view.Filter != nil || p.view.Where != "" {
-			event.Title += " · filtered"
+		if e.export != nil {
+			event.Title = "Export " + target + " to " + strings.ToUpper(e.export.format)
 		}
+		if p.replayPredicate != "" {
+			event.Title += " · WHERE " + p.replayPredicate
+		} else if p.view.Where != "" {
+			event.Title += " · custom WHERE (expression omitted)"
+		}
+		if p.orderSQL != "" && p.action != "count" {
+			event.Title += " · ORDER BY " + p.orderSQL
+		}
+	case e.export != nil:
+		event.Kind = "sql"
+		event.Title = "Export " + strings.ToUpper(e.export.format) + "\n" + sql
 	case e.queryPage != nil:
 		p := e.queryPage
 		event.Kind = "sql"

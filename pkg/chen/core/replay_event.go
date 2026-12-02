@@ -89,7 +89,9 @@ func replayFrame(g *Grant, r AuditRecord, at time.Time, ref uint64, begin bool) 
 			marker = title
 			heading = "\n" + heading
 		}
-		if e.Inline && !strings.Contains(title, "\n") && ansi.StringWidth(heading) < replayWidth {
+		if r.ReplayOutput != "" {
+			heading += "\n\x1b[" + replayTitleColor("sql") + "m" + g.replayText(r.ReplayOutput) + "\x1b[0m"
+		} else if e.Inline && !strings.Contains(title, "\n") && ansi.StringWidth(heading) < replayWidth {
 			inline = ref
 		}
 		return heading, marker, inline
