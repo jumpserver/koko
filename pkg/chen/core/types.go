@@ -92,6 +92,7 @@ type Grant struct {
 	controlUnavailable bool
 	closed             bool
 	connected          bool
+	connectionRecorded bool // protected by mu alongside connected
 	closeReason        string
 	permission         session.PermissionGrace
 	watchers           map[uint64]chan Control
@@ -100,6 +101,13 @@ type Grant struct {
 	closePersisted     bool
 	opening            bool // Open still owns cleanup if termination races initialization.
 	terminationOwned   bool // engine must stop database work before remote cleanup
+
+	// Serialized with the cast writes by replayStore.mu.
+	replayOpen     bool
+	replayEpoch    time.Time
+	replaySequence uint64
+	replayElapsed  time.Duration
+	replayInline   uint64 // preceding frame is one replaceable catalog line
 }
 
 var (
@@ -194,6 +202,7 @@ type AuditRecord struct {
 	ID     string
 	SQL    string
 	Output string
+	Replay *ReplayEvent // presentation only; never sent to command storage
 	// ReplayOutput contains only the result values already masked for display.
 	// Command audit keeps its summary while session replay retains the result.
 	ReplayOutput string

@@ -168,7 +168,7 @@ func (j *exportJob) finishExecution() {
 	}
 	j.emit()
 }
-func (j *exportJob) fail(err error) {
+func exportFailure(err error) *APIError {
 	api := &APIError{"export_failed", "Export could not be completed"}
 	var explicit *APIError
 	if errors.As(err, &explicit) {
@@ -179,6 +179,11 @@ func (j *exportJob) fail(err error) {
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		api = &APIError{"export_timeout", "Export time limit exceeded"}
 	}
+	return api
+}
+
+func (j *exportJob) fail(err error) {
+	api := exportFailure(err)
 	j.mu.Lock()
 	j.err = api
 	j.status = "failed"
@@ -490,18 +495,37 @@ func (v *Server) createCachedExport(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel = context.WithTimeout(ctx, v.opts.QueryTimeout)
 			defer cancel()
 		}
+		event := &core.ReplayEvent{Kind: "operation", Important: true, Title: "Export cached result to " + strings.ToUpper(j.format), Detail: j.filename}
+		audit := core.AuditRecord{ID: j.id, RiskClassified: true, SQL: "/* Chen cached result export */", StartedAt: time.Now(), Replay: event}
 		i := 0
-		err := j.produce(ctx, result.Columns, func() ([]any, bool, error) {
-			if i >= count {
-				return nil, false, nil
-			}
-			row := result.Rows[i]
-			i++
-			return row, true, nil
-		})
-		now := time.Now()
+		err := core.StartReplay(v.provider, s.grant, &audit)
+		if err != nil {
+			err = &APIError{"audit_persistence_failed", "Export could not be audited"}
+		} else {
+			err = j.produce(ctx, result.Columns, func() ([]any, bool, error) {
+				if i >= count {
+					return nil, false, nil
+				}
+				row := result.Rows[i]
+				i++
+				return row, true, nil
+			})
+		}
+		view := j.snapshot()
+		audit.FinishedAt = time.Now()
+		// Cached exports have always been indexed in command history at completion.
+		// The replay's independently recorded start still measures the full export.
+		audit.StartedAt = audit.FinishedAt
+		audit.Output = fmt.Sprintf("export_id=%s result_id=%s format=%s rows=%d cached_truncated=%v complete=%v", j.id, j.resultID, j.format, view.Rows, j.truncated, err == nil)
+		event.Detail = fmt.Sprintf("%s · rows: %d", j.filename, view.Rows)
+		if j.truncated {
+			event.Detail += " · source result truncated"
+		}
+		if err != nil {
+			event.Failure = exportFailure(err).Message
+		}
 		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		auditErr := v.provider.Record(auditCtx, s.grant, core.AuditRecord{ID: j.id, RiskClassified: true, SQL: "/* Chen cached result export */", Output: fmt.Sprintf("export_id=%s result_id=%s format=%s rows=%d cached_truncated=%v complete=%v", j.id, j.resultID, j.format, j.snapshot().Rows, j.truncated, err == nil), StartedAt: now, FinishedAt: now})
+		auditErr := v.provider.Record(auditCtx, s.grant, audit)
 		auditCancel()
 		if err == nil && auditErr != nil {
 			err = &APIError{"audit_persistence_failed", "Export could not be audited"}

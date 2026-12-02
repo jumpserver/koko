@@ -1,9 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,30 +53,104 @@ func (r *replayStore) start(g *Grant) error {
 	if err != nil {
 		return err
 	}
-	writer := asciinema.NewWriter(f, asciinema.WithTimestamp(g.created), asciinema.WithWidth(160),
-		asciinema.WithTitle("Chen SQL session"), asciinema.WithEnvShell("sql"))
+	// The SDK serializes Core's session start at whole-second precision. Use
+	// the same epoch for the header, cast markers and command history seeks.
+	g.replayEpoch = g.created.Truncate(time.Second)
+	if g.session != nil && !g.session.DateStart.IsZero() {
+		g.replayEpoch = g.session.DateStart.Time.Truncate(time.Second)
+	}
+	var frame bytes.Buffer
+	writer := asciinema.NewWriter(&frame, asciinema.WithTimestamp(g.replayEpoch), asciinema.WithWidth(replayWidth),
+		asciinema.WithHeight(32), asciinema.WithTitle("Chen session"), asciinema.WithEnvShell("chen"))
 	err = writer.WriteHeader()
-	return errors.Join(err, f.Sync(), f.Close(), syncDirectory(r.dir))
+	if err == nil {
+		err = writer.WriteStdout(0, []byte(replayLine(g.replayEpoch, 0, "1", "Session opened  ·  UTC")+"\r\n"))
+	}
+	if err == nil {
+		err = writer.WriteMarker(0, "Session opened")
+	}
+	if err == nil {
+		_, err = f.Write(frame.Bytes())
+	}
+	err = errors.Join(err, f.Sync(), f.Close(), syncDirectory(r.dir))
+	g.replayOpen = err == nil
+	return err
 }
 
-func (r *replayStore) record(g *Grant, input, output string, at time.Time) error {
+func (r *replayStore) event(g *Grant, record AuditRecord, begin bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !replaySessionID.MatchString(g.ID) {
-		return errors.New("invalid_replay_session_id")
+	if !g.replayOpen {
+		return errors.Join(ErrAuditDisk, errors.New("replay_not_open"))
+	}
+	e := record.Replay
+	when := record.FinishedAt
+	if when.IsZero() || begin {
+		when = time.Now()
+	}
+	record.FinishedAt = when
+	// Concurrent workers can complete in a different order from lock acquisition.
+	// Never backdate a frame past text already visible in the terminal.
+	elapsed := max(g.replayElapsed, when.Sub(g.replayEpoch))
+	at := g.replayEpoch.Add(elapsed)
+	ref := e.sequence
+	if begin {
+		ref = g.replaySequence + 1
+	}
+	text, marker, inline := replayFrame(g, record, at, ref, begin)
+	marker = replayExcerpt(strings.Join(strings.Fields(marker), " "), 144, "…")
+	if err := r.appendFrame(g, elapsed, text, marker); err != nil {
+		return errors.Join(ErrAuditDisk, err)
+	}
+	g.replayInline = inline
+	if begin {
+		g.replaySequence, e.sequence, e.started = ref, ref, when
+	}
+	return nil
+}
+
+// Caller holds r.mu. One append writes the text and its optional seek marker
+// together. Both have the same session-relative timestamp.
+func (r *replayStore) appendFrame(g *Grant, elapsed time.Duration, text, marker string) error {
+	var frame bytes.Buffer
+	writer := asciinema.NewWriter(&frame)
+	text = strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\r\n") + "\r\n"
+	if err := writer.WriteStdout(elapsed.Seconds(), []byte(text)); err != nil {
+		return err
+	}
+	if marker != "" {
+		if err := writer.WriteMarker(elapsed.Seconds(), marker); err != nil {
+			return err
+		}
 	}
 	f, err := os.OpenFile(filepath.Join(r.dir, g.ID+".cast"), os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	elapsed := at.Sub(g.created).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
+	_, err = f.Write(frame.Bytes())
+	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
+		g.replayElapsed = elapsed
 	}
-	text := fmt.Sprintf("[Input]\r\n%s\r\n[Output]\r\n%s\r\n", input, output)
-	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
-	err = asciinema.NewWriter(f).WriteStdout(elapsed, []byte(text))
-	return errors.Join(err, f.Sync(), f.Close())
+	return err
+}
+
+// The close path may retry after compression or outbox persistence fails.
+func (r *replayStore) disconnect(g *Grant, connected bool, reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !g.replayOpen {
+		return nil // Initialization can also fail before a cast exists.
+	}
+	label := "Disconnected"
+	if !connected {
+		label = "Session closed before database connection"
+	}
+	elapsed := max(g.replayElapsed, time.Since(g.replayEpoch))
+	if err := r.appendFrame(g, elapsed, replayLine(g.replayEpoch.Add(elapsed), 0, "1", label+"  "+g.replayText(reason)), ""); err != nil {
+		return err
+	}
+	g.replayOpen = false
+	return nil
 }
 
 func (r *replayStore) finish(id string) (*replayRequest, error) {

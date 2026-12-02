@@ -177,6 +177,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	}
 	start := time.Now()
 	audit := core.AuditRecord{ID: e.view.ID, SQL: e.sql, StartedAt: start, RiskClassified: true}
+	ensureReplay := func() {
+		if audit.Replay == nil {
+			audit.Replay = e.replayOperation(c.currentContext().Database, audit.SQL)
+		}
+	}
 	var runErr error
 	currentInFlight := false
 	completedStatements := 0
@@ -189,7 +194,8 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			return nil
 		}
 		auditPending = false
-		defer func() { e.replayOutput, e.auditRows = "", 0 }()
+		ensureReplay()
+		defer func() { e.replayOutput, e.auditRows, e.replayResultSets = "", 0, 0 }()
 		audit.FinishedAt = time.Now()
 		view := e.snapshot()
 		state := view.Status
@@ -199,6 +205,14 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if audit.Output == "" && e.replayOutput != "" {
 			audit.Output = fmt.Sprintf("Query OK, %d rows discovered", e.auditRows)
 		}
+		if e.replayResultSets > 0 {
+			audit.Replay.Detail = replayRows(int64(e.auditRows)) + " returned"
+		}
+		if view.BrowseCount != nil {
+			audit.Replay.Detail = view.BrowseCount.Total + " rows"
+		} else if view.QueryCount != nil {
+			audit.Replay.Detail = view.QueryCount.Total + " rows"
+		}
 		audit.ReplayOutput = e.replayOutput
 		audit.Output += fmt.Sprintf(" execution_id=%s state=%s completed_statements=%d", view.ID, state, completedStatements)
 		if view.CancelReason != "" {
@@ -206,6 +220,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		if view.Transaction != nil {
 			audit.Output += fmt.Sprintf(" transaction_mode=%t transaction_state=%s transaction_outcome=%s prior_committed=%t", view.Transaction.Manual, view.Transaction.State, view.Transaction.Outcome, view.Transaction.PriorCommitted)
+			if view.Transaction.Manual || e.transactionAction != "" || view.Transaction.PriorCommitted {
+				audit.Replay.Detail = strings.TrimSpace(audit.Replay.Detail + "  " + replayTransaction(view.Transaction))
+			}
 		}
 		if e.queryPage != nil {
 			audit.Output += queryPageAudit(e.queryPage)
@@ -216,12 +233,19 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if e.export != nil {
 			out := e.export.snapshot()
 			audit.Output += fmt.Sprintf(" export_id=%s format=%s rows=%d bytes=%d", out.ID, out.Format, out.Rows, out.Bytes)
+			audit.Replay.Detail = replayRows(out.Rows) + " exported"
 		}
 		if runErr != nil {
 			if view.Error != nil {
 				audit.Error = audit.Output + "; " + view.Error.Message
+				// Driver diagnostics can echo bound values or a handwritten WHERE.
+				if e.browse != nil && !view.maskedDiagnostic && view.Status == "failed" && isServerError(runErr) {
+					view.Error = &APIError{view.Error.Code, maskedDatabaseMessage(view.Error.Code, view.Error.Message)}
+				}
+				audit.Replay.Failure = replayFailure(view)
 			} else {
 				audit.Error = audit.Output + "; " + runErr.Error()
+				audit.Replay.Failure = state
 			}
 		}
 		ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -234,6 +258,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			warning.StartedAt, warning.FinishedAt = audit.StartedAt, audit.FinishedAt
 			warning.Output = audit.Output + "; policy_warning"
 			warning.Error = audit.Error
+			title := warning.SQL
+			if e.browse != nil {
+				title = audit.Replay.Title
+			}
+			warning.Replay = &core.ReplayEvent{Kind: "warning", Title: "Command policy warning · " + title, Failure: audit.Replay.Failure, Important: true}
 			if err := v.provider.Record(ctx, s.grant, warning); err != nil {
 				recordErr = errors.Join(recordErr, err)
 			}
@@ -355,7 +384,18 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		failure(err, &APIError{"audit_persistence_failed", "Execution intent could not be recorded; SQL was not sent"})
 		return
 	}
+	beginReplay := func() bool {
+		ensureReplay()
+		if err := core.StartReplay(v.provider, s.grant, &audit); err != nil {
+			failure(err, &APIError{"audit_persistence_failed", "Could not record the operation start"})
+			return false
+		}
+		return true
+	}
 	if e.transactionAction != "" {
+		if !beginReplay() {
+			return
+		}
 		if current := c.transaction.Load(); current == nil || current.Revision != e.transactionRevision {
 			failure(errors.New("transaction_changed"), &APIError{"transaction_changed", "Transaction state changed; review it before retrying"})
 			return
@@ -599,9 +639,17 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if e.browse != nil || e.queryPage != nil || e.planMode != "" {
 			audit.SQL = e.sql
 		}
+		ensureReplay()
+		switch statement.Kind {
+		case "transaction", "begin", "commit", "rollback", "savepoint", "release":
+			audit.Replay.Kind = "transaction"
+		}
 		auditPending = true
-		e.replayOutput, e.auditRows = "", 0
+		e.replayOutput, e.auditRows, e.replayResultSets = "", 0, 0
 		triggeredWarnings = map[string]core.AuditRecord{}
+		if !beginReplay() {
+			return
+		}
 		if err := e.ctx.Err(); err != nil {
 			failure(err, safeDatabaseError(err))
 			return
@@ -830,7 +878,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				failure(err, safeDatabaseError(err))
 				return
 			}
-			affected, _ := result.RowsAffected()
+			affected, countErr := result.RowsAffected()
+			if countErr == nil && affected >= 0 && audit.Replay.Kind != "transaction" {
+				audit.Replay.Detail = replayRows(affected) + " affected"
+			}
 			audit.Output = fmt.Sprintf("Query OK, %d rows affected", affected)
 			v.update(s, e, func(x *ExecutionView) {
 				x.StatementResults = append(x.StatementResults, StatementResult{RowsAffected: strconv.FormatInt(affected, 10)})
@@ -864,6 +915,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			if err != nil {
 				failure(err, safeDatabaseError(err))
 				return
+			}
+			if c.currentContext() != scope {
+				audit.Replay.Detail = "Current database/schema: " + strings.Trim(strings.Join([]string{scope.Database, scope.Schema}, " / "), " /")
 			}
 			c.publishContext(s, scope)
 		}
@@ -1007,6 +1061,7 @@ func (v *Server) collectResults(s *session, e *execution, rows *sql.Rows, starSo
 			s.mu.Unlock()
 			return
 		}
+		recordResultReplay(e, collected, s.grant)
 		for _, result := range collected {
 			s.mu.Lock()
 			s.results[result.ID] = result
@@ -1061,7 +1116,6 @@ func (v *Server) collectResults(s *session, e *execution, rows *sql.Rows, starSo
 			view := result.querySource.view
 			result.QueryPage = &view
 		}
-		appendResultReplay(e, result)
 		collected = append(collected, result)
 		if !rows.NextResultSet() {
 			return rows.Err()

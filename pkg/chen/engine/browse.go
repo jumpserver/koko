@@ -80,6 +80,7 @@ type browsePlan struct {
 	options                                                          sqlservice.AnalyzeOptions
 	sql, policySQL, fullSQL, fullPolicySQL, countSQL, countPolicySQL string
 	pageBaseSQL, pageBasePolicySQL, orderSQL                         string
+	replayPredicate                                                  string // Only validated identifiers, operators and placeholders.
 	args                                                             []any
 	fingerprint, action, sourceResultID                              string
 }
@@ -278,7 +279,9 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			if err != nil {
 				return nil, err
 			}
+			p.replayPredicate = predicate
 		} else if p.view.Where != "" {
+			p.replayPredicate = sqlservice.BrowseWhereReplay(d, p.view.Where, p.options, p.table.Columns)
 			predicate = "(\n" + p.view.Where + "\n)"
 			policy = predicate
 		}
@@ -510,7 +513,6 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 	if err != nil {
 		return err
 	}
-	appendResultReplay(e, batch)
 	published := false
 	defer func() {
 		if !published {
@@ -537,6 +539,7 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 	if err := e.restoreSourceReadContext(); err != nil {
 		return err
 	}
+	recordResultReplay(e, []*Result{batch}, s.grant)
 	// Publish a new snapshot under the same ID. Existing readers and cached
 	// exports keep immutable prefix slices; cells and opaque row refs never move.
 	merged := *previous

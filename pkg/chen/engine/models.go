@@ -138,6 +138,7 @@ type execution struct {
 	replayOutput          string          // worker-owned, contains displayed masked values only
 	auditRows             int             // worker-owned current statement result count
 	transactionAction     string
+	replayResultSets      int // worker-owned current statement result-set count
 	transactionOnPending  string
 	transactionRevision   uint64
 	confirmImplicitCommit bool
