@@ -26,13 +26,14 @@ func TestWebProxyClientAddress(t *testing.T) {
 		{"other peer direct", "192.0.2.1/32", "", "127.0.0.1"},
 		{"trusted TCP4", "127.0.0.1/32", ipv4, "192.0.2.11"},
 		{"trusted TCP6", "::1/128, 127.0.0.1/32", "PROXY TCP6 2001:db8::11 2001:db8::1 41000 5001\r\n", "2001:db8::11"},
-		{"trusted requires header", "127.0.0.1/32", "", ""},
+		{"trusted direct", "127.0.0.1/32", "", "127.0.0.1"},
 		{"trusted requires v1", "127.0.0.1/32", string(v2), ""},
 		{"trusted requires address", "127.0.0.1/32", "PROXY UNKNOWN\r\n", ""},
 		{"other peer cannot supply header", "192.0.2.1/32", ipv4, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s, err := NewServer("127.0.0.1", "0", tt.cidrs, "", "", nil)
+			t.Setenv("TRUSTED_PROXY_CIDRS", tt.cidrs)
+			s, err := NewServer("127.0.0.1", "0", "", "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +87,8 @@ func checkWebProxyResponse(t *testing.T, conn net.Conn, wantAccepted bool) {
 
 func TestInvalidWebProxyTrustedCIDRs(t *testing.T) {
 	for _, value := range []string{"127.0.0.1/32,bad", "0.0.0.0/0", "::/0", "::ffff:127.0.0.1/128"} {
-		if _, err := NewServer("127.0.0.1", "0", value, "", "", nil); err == nil {
+		t.Setenv("TRUSTED_PROXY_CIDRS", value)
+		if _, err := NewServer("127.0.0.1", "0", "", "", nil); err == nil {
 			t.Errorf("accepted invalid proxy configuration %q", value)
 		}
 	}

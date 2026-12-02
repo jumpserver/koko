@@ -17,6 +17,7 @@ RUN GOPROXY=off GOMAXPROCS=2 GOFLAGS=-p=2 make build -s VERSION="$VERSION" \
     && ./build/usql --drivers | grep -qx redis
 
 FROM jumpserver/guacd:1.5.5-trixie
+LABEL io.jumpserver.proxy-protocol.v1="5001"
 ARG TARGETARCH
 ENV LANG=C.UTF-8
 

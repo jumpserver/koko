@@ -81,7 +81,6 @@ func RunForever(confPath string) {
 		webProxySrv, err = webproxy.NewServer(
 			conf.WebProxyBindHost,
 			conf.WebProxyPort,
-			conf.WebProxyTrustedCIDRs,
 			recordingRoot,
 			conf.WebProxyFFmpegPath,
 			webproxy.NewCoreService(jmsService),

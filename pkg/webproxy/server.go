@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -26,8 +27,8 @@ type Server struct {
 	coreService webProxyService
 }
 
-func NewServer(bindHost, port, trustedProxyCIDRs, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
-	policy, err := webProxyPolicy(trustedProxyCIDRs)
+func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
+	policy, err := webProxyPolicy(os.Getenv("TRUSTED_PROXY_CIDRS"))
 	if err != nil {
 		return nil, err
 	}
