@@ -76,6 +76,7 @@ type editCommand struct {
 }
 type editPlan struct {
 	id, consoleID, resultID, source, previewSQL string
+	target                                      string
 	schemaFingerprint                           string
 	commands                                    []editCommand
 	count, updates, inserts, deletes            int

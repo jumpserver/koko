@@ -510,7 +510,7 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 	if err != nil {
 		return err
 	}
-	appendResultReplay(e, batch)
+	appendResultReplay(e, batch, s.grant)
 	published := false
 	defer func() {
 		if !published {

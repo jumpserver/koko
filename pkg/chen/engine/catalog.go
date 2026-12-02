@@ -67,6 +67,8 @@ type catalogScope struct {
 type catalogRequest struct {
 	session  *session
 	resource *catalogResource
+	replay   core.ReplayEvent
+	unit     string
 	conn     *sql.Conn
 	ctx      context.Context
 	database string
@@ -359,6 +361,7 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		}
 	}
 	request := &catalogRequest{session: s, resource: resource, conn: conn, ctx: ctx, database: database, schema: current.Schema, scope: scope, done: finish}
+	request.describeCatalogOperation()
 	if scope.cursor != "" {
 		after, err := resource.decodeCursor(scope.cursor, s.id, database, scope)
 		if err != nil {
@@ -394,7 +397,8 @@ func (v *Server) catalogAudit(req *catalogRequest, outcome string, count int) er
 	if req.scope.operation == "overview" {
 		output += fmt.Sprintf(" section=%s sort=%s", req.scope.section, req.scope.sort)
 	}
-	return v.provider.Record(ctx, req.session.grant, core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen catalog " + req.scope.operation + " */", Output: output, StartedAt: now, FinishedAt: now})
+	record := core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen catalog " + req.scope.operation + " */", Output: output, StartedAt: now, FinishedAt: now}
+	return v.recordCatalogReplay(ctx, req, record, outcome, count)
 }
 func (v *Server) finishCatalog(w http.ResponseWriter, r *http.Request, req *catalogRequest, count int, err error) bool {
 	if req.ctx.Err() != nil {
@@ -404,28 +408,56 @@ func (v *Server) finishCatalog(w http.ResponseWriter, r *http.Request, req *cata
 	if err != nil {
 		outcome = "failed"
 	}
+	httpStatus, api := req.catalogResponse(r, err)
+	if httpStatus != 0 {
+		req.replay.Failure = api.Message
+	}
 	if auditErr := v.catalogAudit(req, outcome, count); auditErr != nil {
 		fail(w, 503, "audit_persistence_failed", "Catalog result could not be audited")
 		return false
 	}
-	if err != nil {
-		catalogError(w, r, req.session, err)
+	if httpStatus != 0 {
+		fail(w, httpStatus, api.Code, api.Message)
 		return false
 	}
-	req.session.mu.Lock()
-	closed := req.session.closed
-	req.session.mu.Unlock()
-	if closed || req.session.ctx.Err() != nil {
-		fail(w, 410, "session_closed", "Session is closed")
-		return false
-	}
-	if err := req.session.grant.Check(); err != nil {
-		fail(w, 403, "session_unavailable", err.Error())
+	// Access can change while the result audit is being persisted.
+	if httpStatus, api = req.deliveryFailure(); httpStatus != 0 {
+		failure := &core.ReplayEvent{Kind: "operation", Title: req.replay.Title, Failure: api.Message}
+		if core.FinishReplay(v.provider, req.session.grant, core.AuditRecord{Replay: failure, FinishedAt: time.Now()}) != nil {
+			fail(w, 503, "audit_persistence_failed", "Catalog result could not be audited")
+			return false
+		}
+		fail(w, httpStatus, api.Code, api.Message)
 		return false
 	}
 	return true
 }
+
+func (req *catalogRequest) catalogResponse(r *http.Request, err error) (int, APIError) {
+	if err != nil {
+		return catalogFailure(r, req.session, err)
+	}
+	return req.deliveryFailure()
+}
+
+func (req *catalogRequest) deliveryFailure() (int, APIError) {
+	req.session.mu.Lock()
+	closed := req.session.closed
+	req.session.mu.Unlock()
+	if closed || req.session.ctx.Err() != nil {
+		return 410, APIError{"session_closed", "Session is closed"}
+	}
+	if err := req.session.grant.Check(); err != nil {
+		return 403, APIError{"session_unavailable", err.Error()}
+	}
+	return 0, APIError{}
+}
 func catalogError(w http.ResponseWriter, r *http.Request, s *session, err error) {
+	status, api := catalogFailure(r, s, err)
+	fail(w, status, api.Code, api.Message)
+}
+
+func catalogFailure(r *http.Request, s *session, err error) (int, APIError) {
 	if diagnostic := safeDatabaseError(err); diagnostic != nil {
 		switch diagnostic.Code {
 		case "42501", "MSSQL_229", "MSSQL_916", "MSSQL_4060", "CLICKHOUSE_497":
@@ -434,21 +466,21 @@ func catalogError(w http.ResponseWriter, r *http.Request, s *session, err error)
 	}
 	switch {
 	case s.ctx.Err() != nil:
-		fail(w, 410, "session_closed", "Session is closed")
+		return 410, APIError{"session_closed", "Session is closed"}
 	case errors.Is(err, sqlservice.ErrCatalogForbidden):
-		fail(w, 403, "catalog_forbidden", "Catalog access is denied")
+		return 403, APIError{"catalog_forbidden", "Catalog access is denied"}
 	case errors.Is(err, sqlservice.ErrDiagramContractChanged):
-		fail(w, 409, "diagram_contract_changed", "Catalog product, version or fields changed; refresh the diagram")
+		return 409, APIError{"diagram_contract_changed", "Catalog product, version or fields changed; refresh the diagram"}
 	case errors.Is(err, sqlservice.ErrOverviewContractChanged):
-		fail(w, 409, "overview_contract_changed", "Catalog product, version or fields changed; refresh the overview")
+		return 409, APIError{"overview_contract_changed", "Catalog product, version or fields changed; refresh the overview"}
 	case errors.Is(err, sqlservice.ErrCatalogNotFound):
-		fail(w, 404, "catalog_not_found", "Object is unavailable or does not exist")
+		return 404, APIError{"catalog_not_found", "Object is unavailable or does not exist"}
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		fail(w, 504, "catalog_timeout", "Catalog request timed out")
+		return 504, APIError{"catalog_timeout", "Catalog request timed out"}
 	case r.Context().Err() != nil:
-		fail(w, 408, "request_canceled", "Catalog request was canceled")
+		return 408, APIError{"request_canceled", "Catalog request was canceled"}
 	default:
-		fail(w, 502, "catalog_failed", "Unable to read the authorized catalog")
+		return 502, APIError{"catalog_failed", "Unable to read the authorized catalog"}
 	}
 }
 

@@ -37,6 +37,7 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 	}
 	seenRows := map[string]bool{}
 	target := editQualifiedTable(x.table, d)
+	p.target = target
 	// Preserve Java's operation order. Deletions can free a primary/unique
 	// key that an insertion in the same save reuses.
 	changes := slices.Clone(req.Changes)

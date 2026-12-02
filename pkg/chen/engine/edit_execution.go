@@ -28,7 +28,13 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		c.mu.Unlock()
 	}()
 	start := time.Now()
-	audit := core.AuditRecord{ID: e.view.ID, SQL: e.sql, StartedAt: start, RiskClassified: true}
+	title := "Save grid edits"
+	if e.edit.source == "csv" {
+		title = "Import CSV rows"
+	}
+	event := &core.ReplayEvent{Kind: "operation", Important: true, Title: title + " · " + e.edit.target,
+		Detail: fmt.Sprintf("Requested: %d inserts, %d updates, %d deletes", e.edit.inserts, e.edit.updates, e.edit.deletes)}
+	audit := core.AuditRecord{ID: e.view.ID, SQL: e.sql, StartedAt: start, RiskClassified: true, Replay: event}
 	triggeredWarnings := map[string]core.AuditRecord{}
 	defer func() {
 		audit.FinishedAt = time.Now()
@@ -36,6 +42,7 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		outcome := "pending"
 		if view.Edit != nil {
 			outcome = view.Edit.Outcome
+			event.Detail += fmt.Sprintf("\nOutcome: %s · affected rows: %d", outcome, view.Edit.AffectedRows)
 		}
 		audit.Output = fmt.Sprintf("execution_id=%s edit_plan=%s state=%s outcome=%s", view.ID, e.edit.id, view.Status, outcome)
 		if view.CancelReason != "" {
@@ -46,6 +53,10 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		}
 		if view.Error != nil {
 			audit.Error = audit.Output + "; " + view.Error.Message
+			event.Failure = replayFailure(view)
+			if outcome == "rolled_back" || outcome == "unknown" {
+				event.Failure += " (edit outcome: " + outcome + ")"
+			}
 		}
 		ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
@@ -59,6 +70,7 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 			}
 			warning.StartedAt, warning.FinishedAt = audit.StartedAt, audit.FinishedAt
 			warning.Output, warning.Error = audit.Output+"; policy_warning", audit.Error
+			warning.Replay = &core.ReplayEvent{Kind: "warning", Title: "Edit policy warning", Detail: e.edit.target, Failure: event.Failure, Important: true}
 			if v.provider.Record(ctx, s.grant, warning) != nil {
 				status = "failed"
 			}
@@ -89,6 +101,10 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 			api = safeDatabaseError(context.DeadlineExceeded)
 		}
 		v.update(s, e, func(x *ExecutionView) { x.Status = status; x.Error = api })
+	}
+	if err := core.StartReplay(v.provider, s.grant, &audit); err != nil {
+		failEdit(editError("audit_persistence_failed", "Save intent could not be recorded; no changes were sent"))
+		return
 	}
 	if err := e.ctx.Err(); err != nil {
 		failEdit(editError("edit_canceled", "Save was canceled before execution"))
