@@ -106,7 +106,7 @@ func (o *sqlOption) USQLCommandArgs() ([]string, error) {
 		params.Set("tls", "false")
 	}
 	if o.UseSSL {
-		if (o.Schema == "postgres" || o.Schema == "mysql" || o.Schema == "maria" || o.Schema == "mariadb") &&
+		if (o.Schema == "clickhouse" || o.Schema == "postgres" || o.Schema == "mysql" || o.Schema == "maria" || o.Schema == "mariadb") &&
 			(o.ClientCert == "") != (o.CertKey == "") {
 			return nil, errors.New("database client certificate and key must be configured together")
 		}
@@ -128,6 +128,21 @@ func (o *sqlOption) USQLCommandArgs() ([]string, error) {
 		caCertPath, clientCertPath, clientCertKeyPath := paths[0], paths[1], paths[2]
 
 		switch o.Schema {
+		case "clickhouse":
+			params.Set("secure", "true")
+			if o.ServerName != "" {
+				params.Set("tls_server_name", o.ServerName)
+			}
+			if o.AllowInvalidCert {
+				params.Set("skip_verify", "true")
+			}
+			if caCertPath != "" {
+				params.Set("ssl-ca", caCertPath)
+			}
+			if clientCertPath != "" {
+				params.Set("ssl-cert", clientCertPath)
+				params.Set("ssl-key", clientCertKeyPath)
+			}
 		case "db2":
 			params.Set("ssl", "true")
 			if o.ServerName != "" {
