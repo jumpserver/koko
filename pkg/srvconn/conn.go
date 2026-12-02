@@ -6,15 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/localcommand"
 	"github.com/jumpserver/koko/pkg/logger"
 )
@@ -191,7 +188,7 @@ func ensureUSQLSupported() {
 	once.Do(func() {
 		for _, args := range [][]string{{"--drivers"}, {"-c", `\drivers`}} {
 			cmd := exec.Command("usql", args...)
-			out, err := cmd.CombinedOutput()
+			out, err := (&sqlOption{}).usqlOutput(cmd)
 			if err == nil {
 				usqlSupportedProtocols = string(bytes.TrimSpace(out))
 				return
@@ -244,54 +241,4 @@ func MatchLoginPrefix(prefix string, dbType string, lcmd *localcommand.LocalComm
 		}
 	}
 	return lcmd, nil
-}
-
-func StoreCAFileToLocal(caCert string) (string, error) {
-	return createTmpFileToLocal(caCert, 0666)
-}
-
-func StorePrivateKeyFileToLocal(caCert string) (string, error) {
-	return createTmpFileToLocal(caCert, 0600)
-}
-
-func createTmpFileToLocal(content string, perm os.FileMode) (string, error) {
-
-	if content == "" {
-		return "", nil
-	}
-
-	baseDir := filepath.Join(os.TempDir(), ".ca_temp")
-	_, err := os.Stat(baseDir)
-	if os.IsNotExist(err) {
-		err = os.Mkdir(baseDir, os.ModePerm)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	filename := fmt.Sprintf("%s.pem", common.UUID())
-	path := filepath.Join(baseDir, filename)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, perm)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	_, _ = file.WriteString(content)
-
-	return path, err
-}
-
-func ClearTempFileDelay(sleepTime time.Duration, filepath ...string) {
-	go func() {
-		time.Sleep(sleepTime)
-		for _, file := range filepath {
-			_, err := os.Stat(file)
-			if err == nil {
-				logger.Debugf("Clean up file: %s", file)
-				if err = os.Remove(file); err != nil {
-					logger.Errorf("Clean up file err: %s", err)
-				}
-			}
-		}
-	}()
 }

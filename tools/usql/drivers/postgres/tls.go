@@ -9,11 +9,12 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/lib/pq"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 func caOnlyMode(q url.Values) bool {
@@ -21,7 +22,7 @@ func caOnlyMode(q url.Values) bool {
 	return mode == "verify-ca" || (mode == "require" && q.Get("sslrootcert") != "")
 }
 
-func certificateAuthorityTLS(q url.Values, host string) (*tls.Config, error) {
+func connectionTLS(q url.Values, host string) (*tls.Config, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, InsecureSkipVerify: true}
 	if sni := q.Get("sslsni"); sni != "" && !strings.HasPrefix(sni, "1") {
 		cfg.ServerName = ""
@@ -31,7 +32,7 @@ func certificateAuthorityTLS(q url.Values, host string) (*tls.Config, error) {
 		if q.Get("sslinline") == "true" {
 			return []byte(value), nil
 		}
-		data, err := os.ReadFile(value)
+		data, err := usqltls.ReadFile(value)
 		if err != nil {
 			return nil, errors.New("cannot read PostgreSQL TLS certificate/key file")
 		}
@@ -64,6 +65,18 @@ func certificateAuthorityTLS(q url.Values, host string) (*tls.Config, error) {
 			return nil, errors.New("invalid PostgreSQL client certificate/key")
 		}
 		cfg.Certificates = []tls.Certificate{pair}
+	}
+	if !caOnlyMode(q) {
+		switch q.Get("sslmode") {
+		case "verify-full":
+			cfg.InsecureSkipVerify = false
+			cfg.ServerName = host
+		case "require":
+			// Without a CA, libpq require requests transport encryption only.
+		default:
+			return nil, errors.New("unsupported PostgreSQL TLS mode")
+		}
+		return cfg, nil
 	}
 	cfg.VerifyConnection = func(state tls.ConnectionState) error {
 		if len(state.PeerCertificates) == 0 {

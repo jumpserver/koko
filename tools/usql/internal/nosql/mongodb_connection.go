@@ -12,7 +12,6 @@ import (
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func (s *mongoSession) activeDatabase() *mongoHandle {
@@ -177,20 +176,25 @@ func (h *mongoHandle) connectionCall(method string, call goja.FunctionCall) goja
 		proxy := query.Get("proxy")
 		query.Del("proxy")
 		clean.RawQuery = query.Encode()
-		opts := options.Client().ApplyURI(clean.String()).SetAppName("jumpserver-usql")
+		config, err := owner.material.MongoOptions(&clean)
+		s.must(err)
+		config.SetAppName("jumpserver-usql")
 		if proxy != "" {
 			dialer, err := newMongoProxy(proxy)
 			s.must(err)
-			opts.SetDialer(dialer)
+			config.SetDialer(dialer)
 		}
-		replacement, err = mongo.Connect(opts)
+		replacement, err = mongo.Connect(config)
 		s.must(err)
+		owner.readPreference, owner.readConcern, owner.writeConcern = config.ReadPreference, config.ReadConcern, config.WriteConcern
 	} else {
 		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()
-		backend, err := openMongo(ctx, u, s.json)
+		backend, err := openMongoWithTLS(ctx, u, s.json, owner.material)
 		s.must(err)
-		replacement = backend.(*mongoSession).client
+		next := backend.(*mongoSession)
+		replacement = next.client
+		owner.readPreference, owner.readConcern, owner.writeConcern = next.readPreference, next.readConcern, next.writeConcern
 	}
 	// Authentication and read/write concern changes invalidate the old logical
 	// sessions and cursors, matching mongosh's connection-reset behavior.
@@ -209,8 +213,6 @@ func (h *mongoHandle) connectionCall(method string, call goja.FunctionCall) goja
 		}
 	}
 	owner.client, owner.shell, owner.uri = replacement, gomongo.NewClient(replacement), u.String()
-	parsed := options.Client().ApplyURI(u.String())
-	owner.readPreference, owner.readConcern, owner.writeConcern = parsed.ReadPreference, parsed.ReadConcern, parsed.WriteConcern
 	_ = previous.Disconnect(ctx)
 	if method == "auth" {
 		return s.vm.ToValue(1)

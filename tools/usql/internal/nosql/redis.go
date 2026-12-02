@@ -11,13 +11,14 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/jumpserver/koko/internal/usqltls"
 )
 
 type redisSession struct {
@@ -86,7 +87,7 @@ func redisOptions(u *url.URL) (*redis.Options, bool, error) {
 			}
 		}
 		if path := tlsValues["tls-ca"]; path != "" {
-			pem, err := os.ReadFile(path)
+			pem, err := usqltls.ReadFile(path)
 			if err != nil {
 				return nil, false, fmt.Errorf("read Redis CA: %w", err)
 			}
@@ -101,7 +102,7 @@ func redisOptions(u *url.URL) (*redis.Options, bool, error) {
 			return nil, false, errors.New("Redis tls-cert and tls-key must be supplied together")
 		}
 		if cert != "" {
-			pair, err := tls.LoadX509KeyPair(cert, key)
+			pair, err := usqltls.LoadKeyPair(cert, key)
 			if err != nil {
 				return nil, false, fmt.Errorf("load Redis client certificate: %w", err)
 			}

@@ -2,9 +2,6 @@ package srvconn
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -12,8 +9,9 @@ import (
 	"time"
 
 	"github.com/go-redis/redis/v8"
+
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/localcommand"
-	"github.com/jumpserver/koko/pkg/logger"
 )
 
 const (
@@ -48,25 +46,6 @@ func NewRedisConnection(ops ...SqlOption) (*RedisConn, error) {
 		setter(args)
 	}
 
-	if args.UseSSL {
-		caCertPath, err := StoreCAFileToLocal(args.CaCert)
-		if err != nil {
-			return nil, err
-		}
-		certKeyPath, err := StoreCAFileToLocal(args.CertKey)
-		if err != nil {
-			return nil, err
-		}
-		clientCertPath, err := StoreCAFileToLocal(args.ClientCert)
-		if err != nil {
-			return nil, err
-		}
-		args.CaCertPath = caCertPath
-		args.CertKeyPath = certKeyPath
-		args.ClientCertPath = clientCertPath
-		defer ClearTempFileDelay(time.Minute, caCertPath, certKeyPath, clientCertPath)
-	}
-
 	if err := checkRedisAccount(args); err != nil {
 		return nil, err
 	}
@@ -80,11 +59,10 @@ func NewRedisConnection(ops ...SqlOption) (*RedisConn, error) {
 		_ = lCmd.Close()
 		return nil, err
 	}
-	return &RedisConn{options: args, LocalCommand: lCmd}, nil
+	return &RedisConn{LocalCommand: lCmd}, nil
 }
 
 type RedisConn struct {
-	options *sqlOption
 	*localcommand.LocalCommand
 }
 
@@ -98,16 +76,7 @@ func (conn *RedisConn) Close() error {
 
 func startRedisCommand(opt *sqlOption) (lcmd *localcommand.LocalCommand, err error) {
 	cmd := opt.RedisCommandArgs()
-	envs := []string{"USQL_HISTORY=/dev/null"}
-	ptyOpt := localcommand.WithPtyWin(opt.win.Width, opt.win.Height)
-	envOpt := localcommand.WithEnv(envs)
-	opts, err := BuildNobodyWithOpts(ptyOpt, envOpt)
-	if err != nil {
-		logger.Errorf("build nobody with opts error: %s", err)
-		return nil, err
-	}
-	opts = append(opts, envOpt)
-	lcmd, err = localcommand.New("usql", cmd, opts...)
+	lcmd, err = opt.launchUSQL(cmd, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -132,12 +101,13 @@ func (opt *sqlOption) RedisCommandArgs() []string {
 	}
 	if opt.UseSSL {
 		u.Scheme = "rediss"
-		if opt.CaCertPath != "" {
-			params.Set("tls-ca", opt.CaCertPath)
+		ca, cert, key := opt.tlsReferences()
+		if ca != "" {
+			params.Set("tls-ca", ca)
 		}
-		if opt.ClientCertPath != "" && opt.CertKeyPath != "" {
-			params.Set("tls-cert", opt.ClientCertPath)
-			params.Set("tls-key", opt.CertKeyPath)
+		if cert != "" && key != "" {
+			params.Set("tls-cert", cert)
+			params.Set("tls-key", key)
 		}
 		if opt.ServerName != "" {
 			params.Set("tls-server-name", opt.ServerName)
@@ -151,29 +121,16 @@ func (opt *sqlOption) RedisCommandArgs() []string {
 }
 
 func checkRedisAccount(args *sqlOption) error {
-	addr := fmt.Sprintf("%s:%s", args.Host, strconv.Itoa(args.Port))
-	var tlsConfig *tls.Config
-	if args.UseSSL {
-		config := tls.Config{}
-		// 连接使用的是内部地址或者localhost时，跳过证书验证
-		if args.Host == "127.0.0.1" || args.Host == "localhost" {
-			config.InsecureSkipVerify = true
-		}
-		if args.CaCert != "" {
-			rootCAs := x509.NewCertPool()
-			rootCAs.AppendCertsFromPEM([]byte(args.CaCert))
-			config.RootCAs = rootCAs
-			config.InsecureSkipVerify = true
-		}
-		if args.CertKey != "" && args.ClientCert != "" {
-			var err error
-			config.Certificates = make([]tls.Certificate, 1)
-			config.Certificates[0], err = tls.X509KeyPair([]byte(args.ClientCert), []byte(args.CertKey))
-			if err != nil {
-				return err
-			}
-		}
-		tlsConfig = &config
+	addr := net.JoinHostPort(args.Host, strconv.Itoa(args.Port))
+	tlsConfig, err := dbconn.MakeTLS(dbconn.Config{
+		Host: args.Host,
+		TLS: dbconn.TLSConfig{
+			Enabled: args.UseSSL, ServerName: args.ServerName, InsecureSkipVerify: args.AllowInvalidCert,
+			CACert: args.CaCert, ClientCert: args.ClientCert, ClientKey: args.CertKey,
+		},
+	}, false)
+	if err != nil {
+		return err
 	}
 
 	client := redis.NewClient(&redis.Options{
