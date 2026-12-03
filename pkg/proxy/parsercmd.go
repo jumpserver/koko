@@ -302,7 +302,8 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 	}
 	if s.state == OutputState {
 		s.state = InputState
-		s.Ps1sStr = s.GetPs1()
+		// The key just typed has not been echoed yet, so the cursor row is the prompt.
+		s.Ps1sStr = s.GetCursorRow()
 	}
 	return "", false
 }

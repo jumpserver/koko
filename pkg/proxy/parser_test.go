@@ -3,6 +3,7 @@ package proxy
 import (
 	"testing"
 
+	"github.com/LeeEirc/terminalparser"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/zmodem"
 )
@@ -98,5 +99,36 @@ func TestSSHShellACLAtEnter(t *testing.T) {
 		if command == "sudo passwd" && (len(got) != 0 || len(p.userOutputChan) != 1) {
 			t.Fatalf("passwd command was not interrupted: %q", got)
 		}
+	}
+}
+
+func TestPasswordInputIsIgnored(t *testing.T) {
+	for _, tt := range []struct{ name, prompt, password string }{
+		{"sudo", "[sudo] password for user: ", "secret"},
+		{"sudo_leading_colon", "[sudo] password for user: ", ":secret"},
+		{"password_leading_colon", "Password: ", ":secret"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vt, err := terminalparser.New(terminalparser.WithSize(80, 24), terminalparser.WithMaxScrollback(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tp := &TerminalParser{IsEnter: DefaultEnterKeyPressHandler, Terminal: vt, width: 80, height: 24}
+			defer tp.Close()
+			tp.Feed([]byte("$ "))
+			for _, c := range []byte("sudo -i") {
+				tp.WriteInput([]byte{c})
+				tp.Feed([]byte{c})
+			}
+			tp.WriteInput([]byte("\r"))
+			tp.Feed([]byte("\r\n" + tt.prompt))
+			// A password is not echoed back by the server.
+			for _, c := range []byte(tt.password) {
+				tp.WriteInput([]byte{c})
+			}
+			if cmd, _ := tp.WriteInput([]byte("\r")); cmd != "" {
+				t.Fatalf("password input was recorded as a command (%d bytes)", len(cmd))
+			}
+		})
 	}
 }
