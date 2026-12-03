@@ -1371,3 +1371,27 @@ msgstr "Заявка на согласование команды закрыта
 
 msgid "Command approval timed out. The command was not executed."
 msgstr "Истекло время ожидания согласования команды. Команда не выполнена."
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"[sudo] пароль для %s:\n"
+"Введите PIN:\n"
+"Введите новый пароль ещё раз:\n"
+"Второй фактор (необязательно):\n"
+"Второй фактор:\n"
+"Новый пароль %s:\n"
+"Новый пароль:\n"
+"пароль %s:\n"
+"Пароль пользователя %s:\n"
+"Пароль:\n"
+"Первый фактор (текущий пароль):\n"
+"Первый фактор:\n"
+"Повторите ввод нового пароля %s:\n"
+"Повторите ввод нового пароля:\n"
+"Повторите новый пароль:\n"
+"Старый пароль:\n"
+"Текущий пароль %s:\n"
+"Текущий пароль:"

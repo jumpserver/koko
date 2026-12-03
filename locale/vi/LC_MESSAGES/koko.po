@@ -1340,3 +1340,17 @@ msgstr "Yêu cầu phê duyệt lệnh đã đóng. Lệnh chưa được thực
 
 msgid "Command approval timed out. The command was not executed."
 msgstr "Đã hết thời gian chờ phê duyệt lệnh. Lệnh chưa được thực thi."
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"[sudo] mật khẩu dành cho %s:\n"
+"Mật khẩu %s mới:\n"
+"Mật khẩu cũ:\n"
+"Mật khẩu của %s:\n"
+"Mật khẩu mới:\n"
+"Mật khẩu:\n"
+"Nhập lại mật khẩu %s mới:\n"
+"Nhập lại mật khẩu mới:"
