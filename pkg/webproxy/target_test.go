@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/auth"
@@ -175,6 +177,7 @@ func TestInternalTargetBlocker(t *testing.T) {
 		"http://10.99.0.10:8080",
 		"redis-a.internal:6379,10.99.0.11:6379",
 		"http://video-worker:9000",
+		"10.99.0.12",
 	})
 	blocker.lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
 		switch host {
@@ -204,14 +207,78 @@ func TestInternalTargetBlocker(t *testing.T) {
 		}
 	}
 
-	for _, ip := range []string{"10.99.0.10", "10.99.0.11", "10.99.0.20", "10.99.0.21", "10.99.0.30", "::ffff:10.99.0.20"} {
-		if !blocker.blocksAddr(netip.MustParseAddr(ip)) {
-			t.Errorf("addr %s should be blocked as internal", ip)
+	// Endpoints with a port block only that port; bare addresses and Koko's own
+	// interface addresses block every port.
+	for _, target := range []string{
+		"10.99.0.10:8080", "10.99.0.11:6379", "10.99.0.12:80", "10.99.0.12:3306",
+		"10.99.0.20:8080", "10.99.0.21:6379", "10.99.0.30:80", "10.99.0.30:2222", "[::ffff:10.99.0.20]:8080",
+	} {
+		if !blocker.blocksAddrPort(netip.MustParseAddrPort(target)) {
+			t.Errorf("%s should be blocked as internal", target)
 		}
 	}
-	for _, ip := range []string{"10.99.0.99", "192.168.1.50"} {
-		if blocker.blocksAddr(netip.MustParseAddr(ip)) {
-			t.Errorf("addr %s should not be blocked as internal", ip)
+	for _, target := range []string{
+		"10.99.0.10:80", "10.99.0.11:80", "10.99.0.20:443", "10.99.0.21:80", "10.99.0.99:8080", "192.168.1.50:80",
+	} {
+		if blocker.blocksAddrPort(netip.MustParseAddrPort(target)) {
+			t.Errorf("%s should not be blocked as internal", target)
+		}
+	}
+}
+
+func TestInternalTargetBlockerKeepsAddrsWhenLookupFails(t *testing.T) {
+	core := netip.MustParseAddrPort("10.99.0.20:8080")
+	addrs, lookupErr := []netip.Addr{core.Addr()}, error(nil)
+	blocker := newInternalTargetBlocker([]string{"http://core-svc.internal:8080"})
+	blocker.localInterfaces = nil
+	blocker.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return addrs, lookupErr
+	}
+	expire := func() {
+		blocker.mu.Lock()
+		blocker.resolvedAt = time.Time{}
+		blocker.mu.Unlock()
+	}
+
+	if !blocker.blocksAddrPort(core) {
+		t.Fatal("resolved Core address should be blocked")
+	}
+	addrs, lookupErr = nil, errors.New("dns timeout")
+	expire()
+	if !blocker.blocksAddrPort(core) {
+		t.Fatal("a failed lookup must keep the last known Core address blocked")
+	}
+	moved := netip.MustParseAddrPort("10.99.0.21:8080")
+	addrs, lookupErr = []netip.Addr{moved.Addr()}, nil
+	expire()
+	if blocker.blocksAddrPort(core) || !blocker.blocksAddrPort(moved) {
+		t.Fatal("a successful lookup should replace the previous addresses")
+	}
+}
+
+func TestParseInternalEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		host string
+		port uint16
+	}{
+		{"http://core:8080", "core", 8080},
+		{"https://JMS.Example.com.", "jms.example.com", 443},
+		{"http://video-worker", "video-worker", 80},
+		{"redis://redis", "redis", 0},
+		{"redis:6379", "redis", 6379},
+		{"10.1.2.3:26379", "10.1.2.3", 26379},
+		{"[fd00::5]:6379", "fd00::5", 6379},
+		{"10.1.2.3", "10.1.2.3", 0},
+		{"::ffff:10.1.2.3", "10.1.2.3", 0},
+		{"[fd00::5]", "fd00::5", 0},
+		{"redis", "redis", 0},
+		{"redis:", "redis", 0},
+		{":6379", "", 6379},
+	} {
+		host, port := parseInternalEndpoint(tc.raw)
+		if host != tc.host || port != tc.port {
+			t.Errorf("parseInternalEndpoint(%q) = %q, %d; want %q, %d", tc.raw, host, port, tc.host, tc.port)
 		}
 	}
 }
@@ -404,6 +471,25 @@ func TestProxyRefusesInternalTargets(t *testing.T) {
 	} {
 		if got := proxyRequest(t, proxyURL, tc.method, tc.target); got != http.StatusForbidden {
 			t.Errorf("%s %s: got %d, want 403", tc.method, tc.target, got)
+		}
+	}
+}
+
+func TestProxyAllowsWebAssetOnInternalComponentHost(t *testing.T) {
+	siteURL, siteHost := newTargetTestSite(t)
+	// An internal component (e.g. external Redis) on the same address as the
+	// Web asset, but on another port. Allowlisting it does not unblock it.
+	proxyURL := startTargetTestProxy(t, targetTestCore{assetURL: siteURL, allowedURLs: []string{"127.0.0.1:6379"}}, true, "127.0.0.1:6379")
+	for _, tc := range []struct {
+		method, target string
+		want           int
+	}{
+		{http.MethodGet, siteURL + "/", http.StatusOK},
+		{http.MethodConnect, siteHost, http.StatusOK},
+		{http.MethodConnect, "127.0.0.1:6379", http.StatusForbidden},
+	} {
+		if got := proxyRequest(t, proxyURL, tc.method, tc.target); got != tc.want {
+			t.Errorf("%s %s: got %d, want %d", tc.method, tc.target, got, tc.want)
 		}
 	}
 }

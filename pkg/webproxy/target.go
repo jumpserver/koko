@@ -71,14 +71,24 @@ func forbiddenTargetAddr(addr netip.Addr) bool {
 	return false
 }
 
+// internalEndpoint is a configured internal component host name. Port 0
+// means the endpoint has no port, so every port of its addresses is blocked.
+type internalEndpoint struct {
+	host string
+	port uint16
+}
+
 // internalTargetBlocker blocks JumpServer Core, configured internal components,
 // well-known internal service names, and Koko's own local interface addresses.
+// Configured endpoints with a port only block that port of their addresses, so
+// Web assets on the same host as an external component stay reachable.
 type internalTargetBlocker struct {
 	mu              sync.RWMutex
 	hosts           map[string]bool
-	resolveHosts    []string
-	staticAddrs     map[netip.Addr]bool
-	resolvedAddrs   map[netip.Addr]bool
+	endpoints       []internalEndpoint
+	staticAddrs     map[netip.AddrPort]bool
+	resolvedHosts   map[string][]netip.Addr
+	resolvedAddrs   map[netip.AddrPort]bool
 	resolvedAt      time.Time
 	localCached     map[netip.Addr]bool
 	localCachedAt   time.Time
@@ -89,7 +99,7 @@ type internalTargetBlocker struct {
 func newInternalTargetBlocker(endpoints []string) *internalTargetBlocker {
 	b := &internalTargetBlocker{
 		hosts:       make(map[string]bool),
-		staticAddrs: make(map[netip.Addr]bool),
+		staticAddrs: make(map[netip.AddrPort]bool),
 		lookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -107,27 +117,22 @@ func newInternalTargetBlocker(endpoints []string) *internalTargetBlocker {
 func (b *internalTargetBlocker) addEndpoints(endpoints []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	seenResolve := make(map[string]bool, len(b.resolveHosts))
-	for _, host := range b.resolveHosts {
-		seenResolve[host] = true
-	}
 	for _, raw := range endpoints {
 		for _, item := range splitEndpointList(raw) {
-			host := extractEndpointHost(item)
+			host, port := parseInternalEndpoint(item)
 			if host == "" || host == "*" {
 				continue
 			}
 			if addr, err := netip.ParseAddr(host); err == nil {
 				addr = addr.Unmap().WithZone("")
 				if addr.IsValid() && !addr.IsUnspecified() {
-					b.staticAddrs[addr] = true
+					b.staticAddrs[netip.AddrPortFrom(addr, port)] = true
 				}
 				continue
 			}
 			b.hosts[host] = true
-			if !seenResolve[host] {
-				b.resolveHosts = append(b.resolveHosts, host)
-				seenResolve[host] = true
+			if endpoint := (internalEndpoint{host: host, port: port}); !slices.Contains(b.endpoints, endpoint) {
+				b.endpoints = append(b.endpoints, endpoint)
 			}
 		}
 	}
@@ -152,28 +157,33 @@ func (b *internalTargetBlocker) blocksHost(host string) bool {
 	return blocked
 }
 
-func (b *internalTargetBlocker) blocksAddr(addr netip.Addr) bool {
+// blocksAddrPort reports whether target is an internal component address:
+// one of Koko's own interface addresses (any port), or a configured endpoint
+// address on its configured port (any port when the endpoint has none).
+func (b *internalTargetBlocker) blocksAddrPort(target netip.AddrPort) bool {
 	if b == nil {
 		return false
 	}
-	addr = addr.Unmap().WithZone("")
+	addr := target.Addr().Unmap().WithZone("")
 	if !addr.IsValid() {
 		return true
 	}
+	target = netip.AddrPortFrom(addr, target.Port())
 	b.mu.RLock()
-	if b.staticAddrs[addr] {
+	if blockedAddrPort(b.staticAddrs, target) {
 		b.mu.RUnlock()
 		return true
 	}
 	now := time.Now()
 	needLocal := b.localInterfaces != nil && (b.localCached == nil || now.Sub(b.localCachedAt) >= internalCacheTTL)
-	needResolve := len(b.resolveHosts) > 0 && b.lookupIP != nil && (b.resolvedAddrs == nil || now.Sub(b.resolvedAt) >= internalCacheTTL)
+	needResolve := len(b.endpoints) > 0 && b.lookupIP != nil && (b.resolvedAddrs == nil || now.Sub(b.resolvedAt) >= internalCacheTTL)
 	if !needLocal && !needResolve {
-		blocked := b.localCached[addr] || b.resolvedAddrs[addr]
+		blocked := b.localCached[addr] || blockedAddrPort(b.resolvedAddrs, target)
 		b.mu.RUnlock()
 		return blocked
 	}
-	resolveHosts := slices.Clone(b.resolveHosts)
+	endpoints := slices.Clone(b.endpoints)
+	previousHosts := b.resolvedHosts
 	localFn := b.localInterfaces
 	lookupFn := b.lookupIP
 	b.mu.RUnlock()
@@ -189,21 +199,20 @@ func (b *internalTargetBlocker) blocksAddr(addr netip.Addr) bool {
 		}
 	}
 
-	var resolvedSet map[netip.Addr]bool
+	var resolvedHosts map[string][]netip.Addr
+	var resolvedSet map[netip.AddrPort]bool
 	if needResolve {
-		resolvedSet = make(map[netip.Addr]bool)
-		for _, host := range resolveHosts {
-			ctx, cancel := context.WithTimeout(context.Background(), internalLookupTimeout)
-			addrs, err := lookupFn(ctx, host)
-			cancel()
-			if err != nil {
+		resolvedHosts = make(map[string][]netip.Addr)
+		for _, endpoint := range endpoints {
+			if _, done := resolvedHosts[endpoint.host]; done {
 				continue
 			}
-			for _, resolved := range addrs {
-				resolved = resolved.Unmap().WithZone("")
-				if resolved.IsValid() && !resolved.IsUnspecified() {
-					resolvedSet[resolved] = true
-				}
+			resolvedHosts[endpoint.host] = resolveInternalHost(lookupFn, endpoint.host, previousHosts[endpoint.host])
+		}
+		resolvedSet = make(map[netip.AddrPort]bool)
+		for _, endpoint := range endpoints {
+			for _, resolved := range resolvedHosts[endpoint.host] {
+				resolvedSet[netip.AddrPortFrom(resolved, endpoint.port)] = true
 			}
 		}
 	}
@@ -214,12 +223,39 @@ func (b *internalTargetBlocker) blocksAddr(addr netip.Addr) bool {
 		b.localCachedAt = time.Now()
 	}
 	if needResolve {
+		b.resolvedHosts = resolvedHosts
 		b.resolvedAddrs = resolvedSet
 		b.resolvedAt = time.Now()
 	}
-	blocked := b.staticAddrs[addr] || b.localCached[addr] || b.resolvedAddrs[addr]
+	blocked := blockedAddrPort(b.staticAddrs, target) || b.localCached[addr] || blockedAddrPort(b.resolvedAddrs, target)
 	b.mu.Unlock()
 	return blocked
+}
+
+// resolveInternalHost returns the addresses of an internal component host. When
+// the lookup fails it keeps the previous addresses, so a DNS failure never
+// unblocks a component that was blocked before.
+func resolveInternalHost(lookupFn func(context.Context, string) ([]netip.Addr, error), host string, previous []netip.Addr) []netip.Addr {
+	ctx, cancel := context.WithTimeout(context.Background(), internalLookupTimeout)
+	defer cancel()
+	addrs, err := lookupFn(ctx, host)
+	if err != nil {
+		return previous
+	}
+	result := make([]netip.Addr, 0, len(addrs))
+	for _, resolved := range addrs {
+		resolved = resolved.Unmap().WithZone("")
+		if resolved.IsValid() && !resolved.IsUnspecified() {
+			result = append(result, resolved)
+		}
+	}
+	return result
+}
+
+// blockedAddrPort matches target against entries for its exact port and
+// entries with port 0, which block every port of the address.
+func blockedAddrPort(blocked map[netip.AddrPort]bool, target netip.AddrPort) bool {
+	return blocked[target] || blocked[netip.AddrPortFrom(target.Addr(), 0)]
 }
 
 func nonLoopbackInterfaceAddrs() []netip.Addr {
@@ -252,45 +288,54 @@ func splitEndpointList(raw string) []string {
 	})
 }
 
-func extractEndpointHost(raw string) string {
+// parseInternalEndpoint returns the host and port of a configured internal
+// endpoint: a URL (the scheme's default port when it has none), host:port, or
+// a bare host or IP. Port 0 means the endpoint has no usable port.
+func parseInternalEndpoint(raw string) (string, uint16) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return ""
+		return "", 0
 	}
 	if strings.Contains(raw, "://") {
 		parsed, err := url.Parse(raw)
 		if err != nil || parsed.Hostname() == "" {
-			return ""
+			return "", 0
 		}
-		return normalizedTargetHost(parsed.Hostname())
+		return normalizedTargetHost(parsed.Hostname()), endpointPort(cmp.Or(parsed.Port(), defaultPort(parsed.Scheme)))
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil {
-		return addr.Unmap().WithZone("").String()
+		return addr.Unmap().WithZone("").String(), 0
 	}
-	if host, _, err := net.SplitHostPort(raw); err == nil && host != "" {
-		return normalizedTargetHost(host)
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		return normalizedTargetHost(host), endpointPort(port)
 	}
 	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		return normalizedTargetHost(raw[1 : len(raw)-1])
+		return normalizedTargetHost(raw[1 : len(raw)-1]), 0
 	}
-	return normalizedTargetHost(raw)
+	return normalizedTargetHost(raw), 0
 }
 
-func (s *Server) isForbiddenAddr(addr netip.Addr) bool {
-	if s.forbiddenAddr != nil && s.forbiddenAddr(addr) {
+func endpointPort(port string) uint16 {
+	if !validPort(port) {
+		return 0
+	}
+	n, _ := strconv.Atoi(port)
+	return uint16(n)
+}
+
+func (s *Server) isForbiddenAddrPort(target netip.AddrPort) bool {
+	if s.forbiddenAddr != nil && s.forbiddenAddr(target.Addr()) {
 		return true
 	}
-	if s.internal != nil && s.internal.blocksAddr(addr) {
-		return true
-	}
-	return false
+	return s.internal != nil && s.internal.blocksAddrPort(target)
 }
 
 func (s *Server) isForbiddenTarget(target proxyRequestTarget) bool {
 	if s.internal != nil && s.internal.blocksHost(target.host) {
 		return true
 	}
-	if addr, err := netip.ParseAddr(target.host); err == nil && s.isForbiddenAddr(addr) {
+	if addr, err := netip.ParseAddr(target.host); err == nil &&
+		s.isForbiddenAddrPort(netip.AddrPortFrom(addr, endpointPort(target.port))) {
 		return true
 	}
 	return false
@@ -300,7 +345,7 @@ func (s *Server) isForbiddenTarget(target proxyRequestTarget) bool {
 // to a forbidden or internal component address are refused as well.
 func (s *Server) checkDialAddress(_, address string, _ syscall.RawConn) error {
 	addrPort, err := netip.ParseAddrPort(address)
-	if err != nil || s.isForbiddenAddr(addrPort.Addr()) {
+	if err != nil || s.isForbiddenAddrPort(addrPort) {
 		return errTargetNotAllowed
 	}
 	return nil

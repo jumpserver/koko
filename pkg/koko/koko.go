@@ -3,8 +3,10 @@ package koko
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -110,10 +112,13 @@ func internalWebProxyTargets(conf config.Config) []string {
 	targets := []string{
 		conf.CoreHost,
 		conf.VideoWorkerHost,
-		conf.RedisHost,
-		conf.RedisSentinelHosts,
-		conf.GuaHost,
+		net.JoinHostPort(conf.RedisHost, conf.RedisPort),
+		net.JoinHostPort(conf.GuaHost, conf.GuaPort),
 		conf.GuacdAddrs,
+	}
+	// REDIS_SENTINEL_HOSTS is "<master name>/host:port,host:port".
+	if _, sentinels, ok := strings.Cut(conf.RedisSentinelHosts, "/"); ok {
+		targets = append(targets, sentinels)
 	}
 	return append(targets, conf.RedisClusters...)
 }
