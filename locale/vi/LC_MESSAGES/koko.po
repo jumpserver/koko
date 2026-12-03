@@ -1328,3 +1328,17 @@ msgstr "Yêu cầu thất bại (HTTP %d)."
 
 msgid "Invalid response from server."
 msgstr "Phản hồi từ máy chủ không hợp lệ."
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"[sudo] mật khẩu dành cho %s:\n"
+"Mật khẩu %s mới:\n"
+"Mật khẩu cũ:\n"
+"Mật khẩu của %s:\n"
+"Mật khẩu mới:\n"
+"Mật khẩu:\n"
+"Nhập lại mật khẩu %s mới:\n"
+"Nhập lại mật khẩu mới:"

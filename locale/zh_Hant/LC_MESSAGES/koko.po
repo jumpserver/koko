@@ -1368,3 +1368,28 @@ msgstr "命令審批提交失敗，命令未執行。原因：%s"
 #: pkg/proxy/command_review.go
 msgid "Command review submission failed. The command was not executed. Please contact your administrator."
 msgstr "命令審批提交失敗，命令未執行。請聯絡管理員檢查。"
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"%s 的密碼:\n"
+"[sudo] %s 的密碼:\n"
+"再次輸入新密碼:\n"
+"再次輸入新的 %s 密碼:\n"
+"再次輸入新的 密碼:\n"
+"再輸入一遍新密碼:\n"
+"密碼:\n"
+"新 %s 密碼:\n"
+"新 密碼:\n"
+"新密碼:\n"
+"目前密碼:\n"
+"目前的 %s 密碼:\n"
+"目前的密碼:\n"
+"第一因素:\n"
+"第一因素（目前密碼）:\n"
+"第二因素:\n"
+"第二因素（選填）:\n"
+"舊密碼:\n"
+"輸入 PIN:"
