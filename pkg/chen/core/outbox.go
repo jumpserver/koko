@@ -162,6 +162,14 @@ func readEnvelope(path string) (envelope, error) {
 func closeEnvelope(g *Grant, reason string, connected bool) envelope {
 	result := envelope{Finish: &finishRequest{SessionID: g.ID, DateEnd: time.Now().Unix(), Connected: connected}}
 	if connected {
+		switch reason {
+		case ErrRevoked.Error():
+			reason = model.ReasonErrPermissionExpired.String()
+		case "user_closed":
+			reason = model.ReasonErrUserClose.String()
+		case "", "server_shutdown", ErrClosed.Error():
+			reason = model.ReasonErrConnectDisconnect.String()
+		}
 		result.Lifecycle = &lifecycleRequest{SessionID: g.ID, Event: model.AssetConnectFinished, Reason: reason}
 	}
 	return result

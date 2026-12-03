@@ -28,6 +28,7 @@ type Provider interface {
 }
 
 type AuthorizationRequest struct {
+	ReviewSQL       string // Optional masked display of SQL for an approval ticket; SQL remains the policy input.
 	AffectedRows    *int64 // nil for a console-owned query; grid plans know their change count
 	SQL             string
 	BatchSQL        string
@@ -143,6 +144,21 @@ func (g *Grant) CloseLocal() {
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
+}
+
+// RememberCloseReason carries the engine's terminal decision through asynchronous
+// worker cleanup. Core may already have terminated the grant with a precise cause.
+func (g *Grant) RememberCloseReason(reason string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.rememberCloseReasonLocked(reason)
+}
+
+func (g *Grant) rememberCloseReasonLocked(reason string) string {
+	if g.closeReason == "" {
+		g.closeReason = reason
+	}
+	return g.closeReason
 }
 
 // Check is intentionally independent of the browser connection. Call it before
