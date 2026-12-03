@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/LeeEirc/terminalparser"
@@ -75,32 +76,69 @@ func TestParserWarningConfirmation(t *testing.T) {
 	}
 }
 
+func newTestTerminalParser(t *testing.T) *TerminalParser {
+	t.Helper()
+	vt, err := terminalparser.New(terminalparser.WithSize(80, 24), terminalparser.WithMaxScrollback(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := &TerminalParser{IsEnter: DefaultEnterKeyPressHandler, Terminal: vt, width: 80, height: 24}
+	t.Cleanup(func() { tp.Close() })
+	return tp
+}
+
+// typeEchoed types a command key by key and lets the server echo it back.
+func typeEchoed(tp *TerminalParser, cmd string) {
+	for _, c := range []byte(cmd) {
+		tp.WriteInput([]byte{c})
+		tp.Feed([]byte{c})
+	}
+	tp.WriteInput([]byte("\r"))
+}
+
 func TestPasswordInputIsIgnored(t *testing.T) {
+	// The terminal can deliver the same keystrokes in different chunks.
+	chunkings := map[string]func(pw string) []string{
+		"per_key":          func(pw string) []string { return append(strings.Split(pw, ""), "\r") },
+		"keys_then_enter":  func(pw string) []string { return []string{pw, "\r"} },
+		"single_chunk":     func(pw string) []string { return []string{pw + "\r"} },
+		"split_with_enter": func(pw string) []string { return []string{pw[:2], pw[2:] + "\r"} },
+	}
 	for _, tt := range []struct{ name, prompt, password string }{
 		{"sudo", "[sudo] password for user: ", "secret"},
 		{"sudo_leading_colon", "[sudo] password for user: ", ":secret"},
 		{"password_leading_colon", "Password: ", ":secret"},
 	} {
+		for name, chunk := range chunkings {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				tp := newTestTerminalParser(t)
+				tp.Feed([]byte("$ "))
+				typeEchoed(tp, "sudo -i")
+				tp.Feed([]byte("\r\n" + tt.prompt))
+				// A password is not echoed back by the server.
+				for _, c := range chunk(tt.password) {
+					if cmd, _ := tp.WriteInput([]byte(c)); cmd != "" {
+						t.Fatalf("password input was recorded as a command (%d bytes)", len(cmd))
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPastedCommandIsRecorded(t *testing.T) {
+	for _, tt := range []struct{ name, chunk, want string }{
+		{"single_line", "ls -l\r", "ls -l"},
+		{"single_key_and_enter", "l\r", "l"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			vt, err := terminalparser.New(terminalparser.WithSize(80, 24), terminalparser.WithMaxScrollback(0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			tp := &TerminalParser{IsEnter: DefaultEnterKeyPressHandler, Terminal: vt, width: 80, height: 24}
-			defer tp.Close()
+			tp := newTestTerminalParser(t)
 			tp.Feed([]byte("$ "))
-			for _, c := range []byte("sudo -i") {
-				tp.WriteInput([]byte{c})
-				tp.Feed([]byte{c})
-			}
-			tp.WriteInput([]byte("\r"))
-			tp.Feed([]byte("\r\n" + tt.prompt))
-			// A password is not echoed back by the server.
-			for _, c := range []byte(tt.password) {
-				tp.WriteInput([]byte{c})
-			}
-			if cmd, _ := tp.WriteInput([]byte("\r")); cmd != "" {
-				t.Fatalf("password input was recorded as a command (%d bytes)", len(cmd))
+			typeEchoed(tp, "echo hi")
+			tp.Feed([]byte("\r\nhi\r\n$ "))
+			// Pasted text reaches the parser before the server echoes it.
+			if cmd, _ := tp.WriteInput([]byte(tt.chunk)); cmd != tt.want {
+				t.Fatalf("command = %q, want %q", cmd, tt.want)
 			}
 		})
 	}
