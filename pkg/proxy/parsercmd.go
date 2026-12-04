@@ -253,6 +253,12 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 	/*
 		如果是多行命令，先完全解析下 input 内容做拦截，具体的执行命令及结果，则从命令解析器里面查找内容
 	*/
+	if s.state == OutputState {
+		s.state = InputState
+		// Nothing typed has been echoed yet, so the cursor row is the prompt.
+		s.Ps1sStr = s.GetCursorRow()
+	}
+
 	s.InputBuf.Write(chars)
 	if isEnterFunc(chars) {
 		inputStr := strings.TrimSpace(s.InputBuf.String())
@@ -264,6 +270,9 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 			if strings.Contains(cmd, "\r") {
 				// 多行命令
 				s.commands = strings.Split(cmd, "\r")
+			} else if cmd != "" && IsPasswordPrompt(s.Ps1sStr) {
+				// Nothing was echoed at a password prompt: the chunk is the password.
+				cmd = ""
 			}
 		} else {
 			s.cmd = cmd
@@ -299,10 +308,6 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 			// 这个时候应该是 输出状态了，命令结束了
 		}
 		return cmd, true
-	}
-	if s.state == OutputState {
-		s.state = InputState
-		s.Ps1sStr = s.GetPs1()
 	}
 	return "", false
 }
