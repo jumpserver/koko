@@ -17,8 +17,6 @@ import (
 	"github.com/jumpserver/koko/pkg/replay"
 )
 
-var packagingSlots = make(chan struct{}, 2)
-
 func rowTime(row []byte) (float64, error) {
 	row = bytes.TrimSpace(row)
 	i := bytes.IndexByte(row, ',')
@@ -35,8 +33,6 @@ func rowTime(row []byte) (float64, error) {
 // PrepareReplay packages one complete cast for V5. Previously queued recordings
 // with multiple V5 files retain their original layout.
 func PrepareReplay(dir string) error {
-	packagingSlots <- struct{}{}
-	defer func() { <-packagingSlots }()
 	m := replay.Manifest{ID: filepath.Base(dir), Type: "asciicast"}
 	if _, err := replay.Load(dir); !errors.Is(err, os.ErrNotExist) {
 		return err
