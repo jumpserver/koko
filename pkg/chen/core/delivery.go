@@ -77,6 +77,9 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	if e.Finish != nil && (e.Replay == nil || e.Replay.Confirmed) {
 		f := e.Finish
 		data := map[string]any{"is_finished": true, "date_end": common.ParseUnixTime(f.DateEnd), "is_success": f.Connected}
+		if f.ConnectionFailed {
+			data["error_reason"] = model.SessionReplayErrConnectFailed
+		}
 		resp, err := p.client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID), data, nil)
 		// A compensating finish is also queued if session creation had an
 		// unknown outcome. A missing session has no remaining Core resource.

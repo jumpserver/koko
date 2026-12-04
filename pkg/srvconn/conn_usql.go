@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -64,6 +65,10 @@ func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn
 	var files usqlFiles
 	args = append(args, "--command-control-fd="+strconv.Itoa(files.add(control)))
 	args = append(args, "--command-input-fd="+strconv.Itoa(files.add(input)))
+	reportConnection := opt.Schema == "clickhouse" && opt.UseSSL
+	if reportConnection {
+		args = append(args, "--report-database-connection")
+	}
 	conn.LocalCommand, err = opt.launchUSQL(args, files, env...)
 	// Drop the inherited ends before the handshake so an early child exit is visible.
 	_ = control.Close()
@@ -78,7 +83,17 @@ func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn
 	}
 	conn.control, err = commandcontrol.Accept(ctx, parent)
 	if err != nil {
+		if reportConnection && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, fmt.Errorf("usql exited before initialization. Check that KoKo and its bundled usql are from the same release: %w", err)
+		}
 		return nil, fmt.Errorf("usql command control handshake: %w", err)
+	}
+	if reportConnection {
+		openCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := conn.control.WaitDatabaseConnection(openCtx); err != nil {
+			return nil, fmt.Errorf("usql database connection: %w", err)
+		}
 	}
 	return conn, nil
 }

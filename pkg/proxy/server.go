@@ -1184,11 +1184,13 @@ func (s *Server) getServerConn(proxyAddr *net.TCPAddr) (srvconn.ServerConnection
 		return s.cacheSSHConnection, nil
 	}
 	done := make(chan struct{})
+	var progress sync.WaitGroup
+	progress.Go(func() { s.sendConnectingMsg(done) })
 	defer func() {
-		utils.IgnoreErrWriteString(s.UserConn, "\r\n")
 		close(done)
+		progress.Wait()
+		utils.IgnoreErrWriteString(s.UserConn, "\r\n")
 	}()
-	go s.sendConnectingMsg(done)
 	protocol := s.connOpts.authInfo.Protocol
 	switch protocol {
 	case srvconn.ProtocolSSH:
@@ -1224,11 +1226,14 @@ func (s *Server) sendConnectingMsg(done chan struct{}) {
 	utils.IgnoreErrWriteString(s.UserConn, msg)
 	previousDelay := fmt.Sprintf("%.1fs", delay)
 	var activeFlag bool
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for delay < maxDelay {
 		select {
 		case <-done:
 			return
-		default:
+		case <-ticker.C:
+			delay += 0.1
 			if s.IsKeyboardMode() {
 				activeFlag = true
 				break
@@ -1246,8 +1251,6 @@ func (s *Server) sendConnectingMsg(done chan struct{}) {
 			utils.IgnoreErrWriteString(s.UserConn, data)
 			previousDelay = delayS
 		}
-		time.Sleep(100 * time.Millisecond)
-		delay += 0.1
 	}
 }
 

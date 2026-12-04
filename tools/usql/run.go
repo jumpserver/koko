@@ -142,6 +142,9 @@ func New(cliargs []string) ContextExecutor {
 			if cmd.Flags().Changed("command-control-fd") != cmd.Flags().Changed("command-input-fd") {
 				return errors.New("managed client requires both control and input descriptors")
 			}
+			if args.reportConnection && !cmd.Flags().Changed("command-control-fd") {
+				return errors.New("database connection reporting requires command control")
+			}
 			if cmd.Flags().Changed("command-control-fd") {
 				if args.controlFD < 3 || args.inputFD < 3 || args.inputFD == args.controlFD {
 					return errors.New("invalid command control descriptor")
@@ -181,6 +184,8 @@ func New(cliargs []string) ContextExecutor {
 	flags.Lookup("command-control-fd").Hidden = true
 	flags.IntVar(&args.inputFD, "command-input-fd", -1, "inherited command input pipe")
 	flags.Lookup("command-input-fd").Hidden = true
+	flags.BoolVar(&args.reportConnection, "report-database-connection", false, "report initial database connection on the control socket")
+	flags.Lookup("report-database-connection").Hidden = true
 
 	// completions / short circuits
 	flags.BoolVar(&bashCompletion, "completion-script-bash", false, "output bash completion script and exit")
@@ -497,7 +502,17 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 	}
 
 	// open dsn
-	if err = h.Open(ctx, dsn); err != nil {
+	err = h.Open(ctx, dsn)
+	if args.reportConnection {
+		result := databaseConnectionResult(err)
+		if reportErr := args.controller.ReportDatabaseConnection(result); reportErr != nil {
+			return reportErr
+		}
+		if err != nil {
+			return errors.New(string(result))
+		}
+	}
+	if err != nil {
 		return err
 	}
 	// start transaction
@@ -539,6 +554,7 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 
 // Args are the command line arguments.
 type Args struct {
+	reportConnection  bool
 	inputFD           int
 	editorPipe        *os.File
 	controlFD         int

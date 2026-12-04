@@ -169,10 +169,10 @@ func postgresTLSConnection(ctx context.Context, conn net.Conn, cfg *tls.Config, 
 type databaseTLSError struct{ error }
 
 func safeConnectionError(err error, message string) *APIError {
-	if diagnostic := safeDatabaseError(err); diagnostic != nil && diagnostic.Code == "database_tls_error" {
+	if diagnostic := safeDatabaseError(err); diagnostic != nil && diagnostic.Code == core.DatabaseTLSErrorCode {
 		return diagnostic
 	}
-	return &APIError{"connection_failed", message}
+	return &APIError{core.DatabaseConnectionErrorCode, message}
 }
 
 func safeDatabaseError(err error) *APIError {
@@ -184,9 +184,9 @@ func safeDatabaseError(err error) *APIError {
 	var hostnameError x509.HostnameError
 	var authorityError x509.UnknownAuthorityError
 	var invalidCertificate x509.CertificateInvalidError
-	if errors.As(err, &configError) || errors.As(err, &verificationError) || errors.As(err, &hostnameError) ||
-		errors.As(err, &authorityError) || errors.As(err, &invalidCertificate) {
-		return &APIError{"database_tls_error", "Database TLS failed; check the asset SSL mode, CA, certificate hostname/expiry and client certificate/key."}
+	if dbconn.IsTLSHandshakeError(err) || errors.As(err, &configError) || errors.As(err, &verificationError) ||
+		errors.As(err, &hostnameError) || errors.As(err, &authorityError) || errors.As(err, &invalidCertificate) {
+		return &APIError{core.DatabaseTLSErrorCode, "Database TLS failed; check the asset SSL mode, CA, certificate hostname/expiry and client certificate/key."}
 	}
 	// Driver errors are useful SQL diagnostics; connection strings and network
 	// errors are never reflected. SQL text is already owned by this session.

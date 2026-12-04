@@ -36,7 +36,7 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 			}
 		}
 		if !pool.AppendCertsFromPEM([]byte(c.TLS.CACert)) {
-			return nil, errors.New("invalid database CA certificate")
+			return nil, ErrInvalidCACertificate
 		}
 		t.RootCAs = pool
 	}
