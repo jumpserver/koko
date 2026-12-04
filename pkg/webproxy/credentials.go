@@ -176,6 +176,7 @@ func (s *Server) createCredentialSession(w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	targets := newTargetPolicy(origin, connectToken.Asset.SpecInfo.AllowedURLs, config)
 	// A distinct type keeps pause and monitoring disabled without affecting remote apps.
 	apiSession := connectToken.CreateSession(remoteHost(r.RemoteAddr), model.LoginFromWeb, "web_proxy")
 	apiSession.ID = common.UUID()
@@ -196,7 +197,7 @@ func (s *Server) createCredentialSession(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if !available {
-		s.writeCreatedWebSession(w, response, &apiSession, ticket.ID)
+		s.writeCreatedWebSession(w, response, &apiSession, ticket.ID, targets)
 		return
 	}
 
@@ -246,11 +247,11 @@ func (s *Server) createCredentialSession(w http.ResponseWriter, r *http.Request)
 	response.SubmitSelector = submitSelector
 	response.ServerPublicKey = serverPublicKey
 	response.ExpiresAt = credentialExpiresAt
-	s.writeCreatedWebSession(w, response, &apiSession, ticket.ID)
+	s.writeCreatedWebSession(w, response, &apiSession, ticket.ID, targets)
 }
 
-func (s *Server) writeCreatedWebSession(w http.ResponseWriter, response createCredentialSessionResponse, apiSession *model.Session, ticketID string) {
-	if err := s.registerProxySession(apiSession, ticketID); err != nil {
+func (s *Server) writeCreatedWebSession(w http.ResponseWriter, response createCredentialSessionResponse, apiSession *model.Session, ticketID string, targets targetPolicy) {
+	if err := s.registerProxySession(apiSession, ticketID, targets); err != nil {
 		_, _ = s.coreService.SessionDisconnect(response.SessionID)
 		http.Error(w, "unable to create proxy authentication session", http.StatusServiceUnavailable)
 		return

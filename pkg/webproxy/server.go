@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -18,13 +19,16 @@ import (
 const shutdownTimeout = 5 * time.Second
 
 type Server struct {
-	server      *http.Server
-	proxyPolicy proxyproto.ConnPolicyFunc
-	transport   *http.Transport
-	auth        proxyAuth
-	recordings  *recordingManager
-	credentials *credentialManager
-	coreService webProxyService
+	server        *http.Server
+	proxyPolicy   proxyproto.ConnPolicyFunc
+	transport     *http.Transport
+	dialer        *net.Dialer
+	auth          proxyAuth
+	recordings    *recordingManager
+	credentials   *credentialManager
+	coreService   webProxyService
+	forbiddenAddr func(netip.Addr) bool
+	internal      *internalTargetBlocker
 }
 
 func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
@@ -33,17 +37,20 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 		return nil, err
 	}
 	proxy := &Server{
-		proxyPolicy: policy,
-		transport: &http.Transport{
-			Proxy:                 nil,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
-		auth:        proxyAuth{sessions: make(map[string]*proxySession)},
-		credentials: newCredentialManager(coreService),
-		coreService: coreService,
+		proxyPolicy:   policy,
+		auth:          proxyAuth{sessions: make(map[string]*proxySession)},
+		credentials:   newCredentialManager(coreService),
+		coreService:   coreService,
+		forbiddenAddr: forbiddenTargetAddr,
+		internal:      newInternalTargetBlocker(nil),
+	}
+	proxy.dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: proxy.checkDialAddress}
+	proxy.transport = &http.Transport{
+		Proxy:                 nil,
+		DialContext:           proxy.dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	if recordingRoot != "" {
 		manager, err := newRecordingManager(recordingRoot, ffmpegPath)
@@ -59,6 +66,17 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 		IdleTimeout:       90 * time.Second,
 	}
 	return proxy, nil
+}
+
+// SetInternalTargets registers JumpServer Core and internal component endpoints
+// (URLs, host:port pairs, hostnames, IPs, or comma-separated lists) that Web
+// proxy sessions must never reach.
+func (s *Server) SetInternalTargets(endpoints ...string) {
+	if s.internal == nil {
+		s.internal = newInternalTargetBlocker(endpoints)
+		return
+	}
+	s.internal.addEndpoints(endpoints)
 }
 
 func (s *Server) Start() {
@@ -109,6 +127,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requireProxyAuth(w)
 		return
 	}
+	target, ok := parseProxyTarget(r)
+	if !ok {
+		http.Error(w, "invalid proxy target", http.StatusBadRequest)
+		return
+	}
+	if s.isForbiddenTarget(target) {
+		denyTarget(w, auth.id, target.authority())
+		return
+	}
+	allowedTarget, ok := auth.targets.allows(target)
+	if !ok {
+		denyTarget(w, auth.id, target.authority())
+		return
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	stop := context.AfterFunc(auth.ctx, cancel)
@@ -116,23 +148,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 
 	if r.Method == http.MethodConnect {
-		s.serveTunnel(w, r)
+		s.serveTunnel(w, r, auth.id, allowedTarget)
 		return
 	}
-	s.serveHTTP(w, r)
+	s.serveHTTP(w, r, auth.id)
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
-		http.Error(w, "unsupported target scheme", http.StatusBadRequest)
-		return
-	}
-
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, sessionID string) {
 	outbound := r.Clone(r.Context())
 	outbound.RequestURI = ""
 	removeHopByHopHeaders(outbound.Header)
 
 	response, err := s.transport.RoundTrip(outbound)
+	if errors.Is(err, errTargetNotAllowed) {
+		denyTarget(w, sessionID, r.URL.Host)
+		return
+	}
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		logger.Warnf("Web proxy request to %s failed: %s", r.URL.Host, err)
@@ -147,11 +178,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	logger.Infof("Web proxy %s %s -> %d", r.Method, r.URL.Host, response.StatusCode)
 }
 
-func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request) {
-	upstream, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(r.Context(), "tcp", r.Host)
+func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, sessionID, target string) {
+	upstream, err := s.dialer.DialContext(r.Context(), "tcp", target)
+	if errors.Is(err, errTargetNotAllowed) {
+		denyTarget(w, sessionID, target)
+		return
+	}
 	if err != nil {
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
-		logger.Warnf("Web proxy CONNECT to %s failed: %s", r.Host, err)
+		logger.Warnf("Web proxy CONNECT to %s failed: %s", target, err)
 		return
 	}
 
@@ -185,7 +220,12 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	go copyTunnel(upstream, buffered, done)
 	go copyTunnel(client, upstream, done)
 	<-done
-	logger.Infof("Web proxy CONNECT %s closed", r.Host)
+	logger.Infof("Web proxy CONNECT %s closed", target)
+}
+
+func denyTarget(w http.ResponseWriter, sessionID, target string) {
+	logger.Warnf("Web proxy session %s denied target %s", sessionID, target)
+	http.Error(w, "target is not allowed", http.StatusForbidden)
 }
 
 func removeHopByHopHeaders(header http.Header) {

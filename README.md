@@ -97,7 +97,7 @@ For local development and testing, export the bootstrap token used by JumpServer
 docker compose up --build
 ```
 
-By default, Koko connects to `http://host.docker.internal:8080`, exposes SSH on port `2222`, HTTP on port `5050`, and the Web Proxy on port `5001`. Set `CORE_HOST`, `KOKO_SSH_PORT`, `KOKO_HTTP_PORT`, or `KOKO_WEB_PROXY_PORT` to override them. The Web Proxy accepts all target hosts after establishing a session with the existing Koko connect ticket and Core connection token. Unauthenticated HTTP and CONNECT requests receive 407; the deployment host allowlist has been removed. Established Web sessions use the shared Koko session registry for permission checks and administrative tasks.
+By default, Koko connects to `http://host.docker.internal:8080`, exposes SSH on port `2222`, HTTP on port `5050`, and the Web Proxy on port `5001`. Set `CORE_HOST`, `KOKO_SSH_PORT`, `KOKO_HTTP_PORT`, or `KOKO_WEB_PROXY_PORT` to override them. The Web Proxy establishes a session with the existing Koko connect ticket and Core connection token. When the asset has allowed sites, it only forwards to the asset address, the allowed sites and the login script origins using their configured ports (and scheme when specified, or both HTTP and HTTPS when omitted); otherwise it allows cross-site requests only on Web ports (`80`, `443`, and the asset/script ports). Loopback, link-local, cloud metadata, JumpServer Core and internal component addresses are always refused. Unauthenticated HTTP and CONNECT requests receive 407, and targets that are not allowed receive 403; the deployment host allowlist has been removed. Established Web sessions use the shared Koko session registry for permission checks and administrative tasks.
 
 ## License
 
