@@ -25,6 +25,16 @@ var (
 	videoEncodeSlots = make(chan struct{}, 2)
 )
 
+func validateVideoFormat(format string, width, height int) error {
+	if format != "mp4" && format != "webm" {
+		return errors.New("invalid recording format")
+	}
+	if width < 1 || width > 1920 || height < 1 || height > 1080 {
+		return errors.New("invalid recording dimensions")
+	}
+	return nil
+}
+
 func (s *Server) addRecordingVideoChunk(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Header.Get("Content-Type") != "application/octet-stream" {
 		http.Error(w, "video chunks must use application/octet-stream", http.StatusUnsupportedMediaType)
@@ -126,7 +136,10 @@ func (b *recordingErrorBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (m recordingMetadata) encodeVideoMP4(ctx context.Context, dir, ffmpegPath string) error {
+func (m recordingMetadata) encodeMP4(ctx context.Context, dir, ffmpegPath string) error {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	select {

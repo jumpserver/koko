@@ -1,7 +1,6 @@
 package webproxy
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,14 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image/jpeg"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,14 +24,13 @@ import (
 
 const (
 	recordingPathPrefix = "/_jumpserver/web-recordings"
-	maxFrameSize        = 2 << 20
 	maxRecordingTimeMS  = int64((24 * time.Hour) / time.Millisecond)
 )
 
 var (
 	errInvalidWebSessionID = errors.New("invalid Web session_id: create a Web session before starting recording")
 	errRecordingNotFound   = errors.New("recording not found")
-	errEmptyRecording      = errors.New("recording has no frames")
+	errEmptyRecording      = errors.New("recording has no video chunks")
 )
 
 type recordingManager struct {
@@ -56,10 +50,6 @@ type webRecording struct {
 	width         int
 	height        int
 	startedAt     time.Time
-	frames        []recordedFrame
-	lastHash      [sha256.Size]byte
-	hasLastHash   bool
-	lastTimestamp int64
 	closed        bool
 	format        string
 	chunkCount    int
@@ -68,17 +58,12 @@ type webRecording struct {
 	resized       bool
 }
 
-type recordedFrame struct {
-	Name        string `json:"name"`
-	TimestampMS int64  `json:"timestamp_ms"`
-}
-
 // The closed inputs and these settings are sufficient to repeat an interrupted encode.
 type recordingMetadata struct {
 	Width     int       `json:"width"`
 	Height    int       `json:"height"`
 	StartedAt time.Time `json:"started_at"`
-	Format    string    `json:"format,omitempty"`
+	Format    string    `json:"format"`
 	Resized   bool      `json:"resized,omitempty"`
 }
 
@@ -86,9 +71,8 @@ type recordingResult struct {
 	ID         string `json:"id"`
 	SessionID  string `json:"-"`
 	Path       string `json:"path"`
-	FrameCount int    `json:"frame_count"`
 	DurationMS int64  `json:"duration_ms"`
-	ChunkCount int    `json:"chunk_count,omitempty"`
+	ChunkCount int    `json:"chunk_count"`
 }
 
 func newRecordingManager(root, ffmpegPath string) (*recordingManager, error) {
@@ -103,7 +87,7 @@ func newRecordingManager(root, ffmpegPath string) (*recordingManager, error) {
 	return manager, nil
 }
 
-func (m *recordingManager) start(sessionID, targetURL string, width, height int) (*webRecording, error) {
+func (m *recordingManager) start(sessionID, targetURL, format string, width, height int) (*webRecording, error) {
 	if _, err := uuid.Parse(sessionID); err != nil {
 		return nil, errInvalidWebSessionID
 	}
@@ -112,7 +96,7 @@ func (m *recordingManager) start(sessionID, targetURL string, width, height int)
 		return nil, err
 	}
 	dir := filepath.Join(m.root, ".tmp", "web", id, "source")
-	if err = os.MkdirAll(filepath.Join(dir, "frames"), 0o700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create Web recording directory: %w", err)
 	}
 	recording := &webRecording{
@@ -120,6 +104,7 @@ func (m *recordingManager) start(sessionID, targetURL string, width, height int)
 		sessionID: sessionID,
 		dir:       dir,
 		targetURL: sanitizedRecordingURL(targetURL),
+		format:    format,
 		width:     width,
 		height:    height,
 		startedAt: time.Now().UTC(),
@@ -128,16 +113,6 @@ func (m *recordingManager) start(sessionID, targetURL string, width, height int)
 	m.sessions[id] = recording
 	m.mu.Unlock()
 	return recording, nil
-}
-
-func (m *recordingManager) frame(id string, timestampMS int64, jpeg []byte) (bool, int, error) {
-	m.mu.Lock()
-	recording := m.sessions[id]
-	m.mu.Unlock()
-	if recording == nil {
-		return false, 0, errRecordingNotFound
-	}
-	return recording.addFrame(timestampMS, jpeg)
 }
 
 func (m *recordingManager) finish(ctx context.Context, id string, durationMS int64) (recordingResult, error) {
@@ -153,22 +128,13 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 
 	recording.mu.Lock()
 	recording.closed = true
-	if durationMS < recording.lastTimestamp {
-		durationMS = recording.lastTimestamp
-	}
-	recording.lastTimestamp = durationMS
 	metadata := recordingMetadata{Width: recording.width, Height: recording.height,
 		StartedAt: recording.startedAt, Format: recording.format, Resized: recording.resized}
 	recording.mu.Unlock()
 	staging := filepath.Dir(recording.dir)
-	if len(recording.frames) == 0 && recording.chunkCount == 0 {
+	if recording.chunkCount == 0 {
 		_ = os.RemoveAll(staging)
 		return recordingResult{}, errEmptyRecording
-	}
-	if recording.format == "" {
-		if err := writeFrameTimeline(recording.dir, recording.frames, durationMS); err != nil {
-			return recordingResult{}, err
-		}
 	}
 	metadataJSON, err := json.Marshal(metadata)
 	if err != nil {
@@ -202,7 +168,6 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 		ID:         id,
 		SessionID:  recording.sessionID,
 		Path:       replayPath,
-		FrameCount: len(recording.frames),
 		DurationMS: durationMS,
 		ChunkCount: recording.chunkCount,
 	}, nil
@@ -233,100 +198,6 @@ func (m *recordingManager) cancel(id string) (string, error) {
 	return recording.sessionID, os.RemoveAll(filepath.Dir(recording.dir))
 }
 
-func (r *webRecording) addFrame(timestampMS int64, frameData []byte) (bool, int, error) {
-	if timestampMS < 0 || timestampMS > maxRecordingTimeMS {
-		return false, 0, errors.New("invalid frame timestamp")
-	}
-	if len(frameData) < 4 || frameData[0] != 0xff || frameData[1] != 0xd8 || frameData[len(frameData)-2] != 0xff || frameData[len(frameData)-1] != 0xd9 {
-		return false, 0, errors.New("invalid JPEG frame")
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.format != "" {
-		return false, 0, errors.New("video recording does not accept JPEG frames")
-	}
-	if r.closed {
-		return false, len(r.frames), errors.New("recording is closed")
-	}
-	if timestampMS < r.lastTimestamp {
-		return false, len(r.frames), errors.New("frame timestamps must be monotonic")
-	}
-	r.lastTimestamp = timestampMS
-	hash := sha256.Sum256(frameData)
-	if r.hasLastHash && hash == r.lastHash {
-		return false, len(r.frames), nil
-	}
-
-	name := fmt.Sprintf("%08d.jpg", len(r.frames)+1)
-	if len(r.frames) == 0 {
-		if dimensions, err := jpeg.DecodeConfig(bytes.NewReader(frameData)); err == nil {
-			r.width = dimensions.Width
-			r.height = dimensions.Height
-		}
-	}
-	if err := os.WriteFile(filepath.Join(r.dir, "frames", name), frameData, 0o600); err != nil {
-		return false, len(r.frames), fmt.Errorf("write Web recording frame: %w", err)
-	}
-	r.frames = append(r.frames, recordedFrame{Name: name, TimestampMS: timestampMS})
-	r.lastHash = hash
-	r.hasLastHash = true
-	return true, len(r.frames), nil
-}
-
-func writeFrameTimeline(dir string, frames []recordedFrame, durationMS int64) error {
-	var concat strings.Builder
-	for index, frame := range frames {
-		frameDurationMS := durationMS - frame.TimestampMS
-		if index+1 < len(frames) {
-			frameDurationMS = frames[index+1].TimestampMS - frame.TimestampMS
-		}
-		if frameDurationMS < 100 {
-			frameDurationMS = 100
-		}
-		fmt.Fprintf(&concat, "file 'frames/%s'\nduration %.3f\n", frame.Name, float64(frameDurationMS)/1000)
-	}
-	fmt.Fprintf(&concat, "file 'frames/%s'\n", frames[len(frames)-1].Name)
-	if err := os.WriteFile(filepath.Join(dir, "frames.ffconcat"), []byte(concat.String()), 0o600); err != nil {
-		return fmt.Errorf("write Web recording timeline: %w", err)
-	}
-	return nil
-}
-
-func (m recordingMetadata) encodeMP4(ctx context.Context, dir, ffmpegPath string) error {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
-	if m.Format != "" {
-		return m.encodeVideoMP4(ctx, dir, ffmpegPath)
-	}
-
-	encodeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(
-		encodeCtx,
-		ffmpegPath,
-		"-nostdin", "-loglevel", "error", "-y",
-		"-threads", "2", "-filter_threads", "1",
-		"-f", "concat",
-		"-safe", "1",
-		"-i", "frames.ffconcat",
-		"-an",
-		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264", "-threads", "2",
-		"-pix_fmt", "yuv420p",
-		"-movflags", "+faststart",
-		"recording.mp4",
-	)
-	cmd.Dir = dir
-	var diagnostics recordingErrorBuffer
-	cmd.Stderr = &diagnostics
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("generate Web recording MP4: %w: %s", err, diagnostics.data)
-	}
-	return nil
-}
-
 func (s *Server) serveRecording(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -354,8 +225,6 @@ func (s *Server) serveRecording(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "" && r.Method == http.MethodPost:
 		s.startRecording(w, r, sessionID)
-	case len(parts) == 2 && parts[1] == "frames" && r.Method == http.MethodPost:
-		s.addRecordingFrame(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "chunks" && r.Method == http.MethodPost:
 		s.addRecordingVideoChunk(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "finish" && r.Method == http.MethodPost:
@@ -401,22 +270,14 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 		TargetURL string `json:"target_url"`
 		Width     int    `json:"width"`
 		Height    int    `json:"height"`
-		Format    string `json:"format,omitempty"`
+		Format    string `json:"format"`
 	}
 	if err := decodeLimitedJSON(w, r, &request); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if request.Width < 1 || request.Width > 8192 || request.Height < 1 || request.Height > 8192 {
-		http.Error(w, "invalid recording dimensions", http.StatusBadRequest)
-		return
-	}
-	if request.Format != "" && request.Format != "mp4" && request.Format != "webm" {
-		http.Error(w, "invalid recording format", http.StatusBadRequest)
-		return
-	}
-	if request.Format != "" && (request.Width > 1920 || request.Height > 1080) {
-		http.Error(w, "video recording exceeds 1080p", http.StatusBadRequest)
+	if err := validateVideoFormat(request.Format, request.Width, request.Height); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if request.SessionID != sessionID {
@@ -435,9 +296,8 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 		http.Error(w, "this proxy session already has a recording", http.StatusConflict)
 		return
 	}
-	recording, err := s.recordings.start(request.SessionID, request.TargetURL, request.Width, request.Height)
+	recording, err := s.recordings.start(request.SessionID, request.TargetURL, request.Format, request.Width, request.Height)
 	if err == nil {
-		recording.format = request.Format
 		recording.session = &owner.session
 		owner.recordingID = recording.id
 	}
@@ -453,30 +313,6 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 	}
 	logger.Infof("Web recording %s started for %s", recording.id, recording.targetURL)
 	writeRecordingJSON(w, http.StatusCreated, map[string]string{"id": recording.id, "format": recording.format})
-}
-
-func (s *Server) addRecordingFrame(w http.ResponseWriter, r *http.Request, id string) {
-	if mediaType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])); mediaType != "image/jpeg" {
-		http.Error(w, "recording frames must use image/jpeg", http.StatusUnsupportedMediaType)
-		return
-	}
-	timestampMS, err := strconv.ParseInt(r.URL.Query().Get("timestamp_ms"), 10, 64)
-	if err != nil {
-		http.Error(w, "invalid frame timestamp", http.StatusBadRequest)
-		return
-	}
-	body := http.MaxBytesReader(w, r.Body, maxFrameSize)
-	jpeg, err := io.ReadAll(body)
-	if err != nil {
-		http.Error(w, "frame exceeds size limit", http.StatusRequestEntityTooLarge)
-		return
-	}
-	accepted, frameCount, err := s.recordings.frame(id, timestampMS, jpeg)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	writeRecordingJSON(w, http.StatusOK, map[string]any{"accepted": accepted, "frame_count": frameCount})
 }
 
 func (s *Server) finishRecording(w http.ResponseWriter, r *http.Request, id string) {
@@ -511,7 +347,7 @@ func (s *Server) finishRecording(w http.ResponseWriter, r *http.Request, id stri
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	logger.Infof("Web recording %s generated at %s (%d frames, %d ms)", result.ID, result.Path, result.FrameCount, result.DurationMS)
+	logger.Infof("Web recording %s generated at %s (%d chunks, %d ms)", result.ID, result.Path, result.ChunkCount, result.DurationMS)
 	if err = s.uploadRecording(result); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -521,7 +357,7 @@ func (s *Server) finishRecording(w http.ResponseWriter, r *http.Request, id stri
 }
 
 // A revoked or abandoned proxy session cannot send a final authenticated request.
-// Preserve and upload the frames already received when the shared session closes.
+// Preserve and upload the video chunks already received when the shared session closes.
 func (s *Server) finishSessionRecording(sessionID, id string) {
 	if id == "" || s.recordings == nil {
 		return

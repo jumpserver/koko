@@ -40,9 +40,8 @@ func RecoverVideoReplay(ctx context.Context, dir, ffmpegPath string) (bool, erro
 	if metadata.StartedAt.IsZero() {
 		return true, errors.New("invalid Web recording metadata")
 	}
-	if metadata.Format != "" && (metadata.Format != "mp4" && metadata.Format != "webm" ||
-		metadata.Width < 1 || metadata.Width > 1920 || metadata.Height < 1 || metadata.Height > 1080) {
-		return true, errors.New("invalid Web video format or dimensions")
+	if err := validateVideoFormat(metadata.Format, metadata.Width, metadata.Height); err != nil {
+		return true, err
 	}
 	return true, metadata.finalize(ctx, dir, ffmpegPath)
 }

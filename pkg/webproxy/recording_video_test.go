@@ -71,7 +71,7 @@ func TestNativeVideoFinalization(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := m.start("01234567-89ab-4cde-8fab-0123456789ab", "https://asset.test/", 640, 360)
+		r, err := m.start("01234567-89ab-4cde-8fab-0123456789ab", "https://asset.test/", filepath.Ext(input)[1:], 640, 360)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +79,6 @@ func TestNativeVideoFinalization(t *testing.T) {
 			t.Fatal(r.dir)
 		}
 		r.startedAt = r.startedAt.Truncate(time.Second)
-		r.format = filepath.Ext(input)[1:]
 		if _, err := r.addVideoChunk(0, data, resized); err != nil {
 			t.Fatal(err)
 		}
@@ -101,6 +100,12 @@ func TestNativeVideoFinalization(t *testing.T) {
 			if err != nil || filepath.Dir(result.Path) != dir || result.ChunkCount != 1 {
 				t.Fatal(result, err)
 			}
+		}
+		if err := os.Remove(filepath.Join(dir, r.sessionID+".replay.json")); err != nil {
+			t.Fatal(err)
+		}
+		if found, err := RecoverVideoReplay(t.Context(), dir, ffmpeg); !found || err != nil {
+			t.Fatal("recover completed MP4", found, err)
 		}
 		manifest, err := replay.Load(dir)
 		if err != nil || !manifest.DateStart.Equal(r.startedAt) || manifest.Type != "mp4" || len(manifest.Files) != 1 {
