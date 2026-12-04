@@ -32,16 +32,17 @@ type commandExecutor interface {
 }
 
 type Config struct {
-	Control       commandExecutor
-	DSN           string
-	ForcePassword bool
-	NoPassword    bool
-	JSON          bool
-	Quiet         bool
-	StopOnError   bool
-	Inputs        []Input
-	StartupFile   string
-	Init          string
+	Control          commandExecutor
+	ReportConnection func(error) error
+	DSN              string
+	ForcePassword    bool
+	NoPassword       bool
+	JSON             bool
+	Quiet            bool
+	StopOnError      bool
+	Inputs           []Input
+	StartupFile      string
+	Init             string
 }
 
 type session interface {
@@ -61,21 +62,19 @@ func IsDSN(dsn string) bool {
 	return false
 }
 
-// Run shares usql's terminal, history, password input and command/file entry points.
-// Document and RESP commands deliberately bypass the SQL statement parser.
-func Run(ctx context.Context, terminal rline.IO, config Config) error {
+func connect(ctx context.Context, terminal rline.IO, config Config) (session, string, error) {
 	u, err := url.Parse(config.DSN)
 	if err != nil {
-		return errors.New("invalid NoSQL connection URL")
+		return nil, "", errors.New("invalid NoSQL connection URL")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	if u.RawQuery != "" {
 		q, err := url.ParseQuery(u.RawQuery)
 		if err != nil {
-			return errors.New("invalid NoSQL connection options")
+			return nil, "", errors.New("invalid NoSQL connection options")
 		}
 		if q.Has("data-masking-rules") {
-			return errors.New("data masking is not supported by NoSQL sessions")
+			return nil, "", errors.New("data masking is not supported by NoSQL sessions")
 		}
 	}
 	passwordMissing := false
@@ -86,7 +85,7 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 	if config.ForcePassword || (passwordMissing && !config.NoPassword && terminal.Interactive()) {
 		password, err := terminal.Password("Enter password: ")
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		username := ""
 		if u.User != nil {
@@ -95,7 +94,7 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 		u.User = url.UserPassword(username, password)
 	}
 	if config.Control != nil && (config.StartupFile != "" || config.Init != "" || len(config.Inputs) != 0) {
-		return errors.New("managed NoSQL requires terminal input")
+		return nil, "", errors.New("managed NoSQL requires terminal input")
 	}
 	var backend session
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -106,17 +105,35 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 	}
 	cancel()
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	defer backend.Close()
 	if config.Control != nil {
 		managed, ok := backend.(interface{ setCommandControl(commandExecutor) })
 		if !ok {
-			return errors.New("backend does not support command control")
+			_ = backend.Close()
+			return nil, "", errors.New("backend does not support command control")
 		}
 		managed.setCommandControl(config.Control)
 	}
-	r := &runner{ctx: ctx, terminal: terminal, session: backend, config: config, mongo: strings.HasPrefix(u.Scheme, "mongodb")}
+	return backend, u.Scheme, nil
+}
+
+// Run shares usql's terminal, history, password input and command/file entry points.
+// Document and RESP commands deliberately bypass the SQL statement parser.
+func Run(ctx context.Context, terminal rline.IO, config Config) error {
+	backend, scheme, err := connect(ctx, terminal, config)
+	if err == nil {
+		defer backend.Close()
+	}
+	if config.ReportConnection != nil {
+		if reportErr := config.ReportConnection(err); reportErr != nil {
+			return reportErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	r := &runner{ctx: ctx, terminal: terminal, session: backend, config: config, mongo: strings.HasPrefix(scheme, "mongodb")}
 	if terminal.Interactive() {
 		words := []string{"help", "exit", "quit"}
 		if r.mongo {
@@ -130,7 +147,7 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 		}
 		terminal.Completer(readline.NewPrefixCompleter(items...))
 		if !config.Quiet {
-			fmt.Fprintln(terminal.Stdout(), "usql native "+u.Scheme+" session. Type help for supported commands.")
+			fmt.Fprintln(terminal.Stdout(), "usql native "+scheme+" session. Type help for supported commands.")
 		}
 	}
 	if config.StartupFile != "" {

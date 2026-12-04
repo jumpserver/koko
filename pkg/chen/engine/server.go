@@ -367,7 +367,7 @@ func (v *Server) createSession(w http.ResponseWriter, r *http.Request) {
 				err = g.Check()
 			}
 			if err != nil {
-				failure := safeConnectionError(err, "Database connection could not be established")
+				failure := safeConnectionError(g.Config.Dialect, err, "Database connection could not be established")
 				if databaseFailed && v.ctx.Err() == nil {
 					g.RecordConnectionFailure(failure.Code)
 				}
@@ -720,7 +720,7 @@ func (v *Server) createConsole(w http.ResponseWriter, r *http.Request) {
 		if owned != nil {
 			_ = owned.Close()
 		}
-		diagnostic := safeConnectionError(err, "Unable to open console connection")
+		diagnostic := safeConnectionError(s.grant.Config.Dialect, err, "Unable to open console connection")
 		fail(w, 502, diagnostic.Code, diagnostic.Message)
 		return
 	}

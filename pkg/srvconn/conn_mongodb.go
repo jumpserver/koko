@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/jumpserver/koko/internal/usqltls"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/localcommand"
 )
 
@@ -46,10 +47,14 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 		setter(args)
 	}
 
-	if err := checkMongoDBAccount(args); err != nil {
+	usesTLS, err := checkMongoDBAccount(args)
+	if err != nil {
+		if result := commandcontrol.DatabaseTLSResult(usqltls.MongoServerErrors(err)); result != "" {
+			return nil, result
+		}
 		return nil, err
 	}
-	conn, err := startManagedNoSQL(args, "MongoDB", args.MongoDBCommandArgs(), args.MongoDBCommandEnv())
+	conn, err := startManagedNoSQL(args, "MongoDB", args.MongoDBCommandArgs(), usesTLS, args.MongoDBCommandEnv()...)
 	if err != nil {
 		return nil, err
 	}
@@ -58,19 +63,31 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 
 type MongoDBConn struct{ *USQLConn }
 
-func startManagedNoSQL(opt *sqlOption, name string, args, env []string) (*USQLConn, error) {
-	conn, err := startManagedUSQL(opt, args, env...)
+func startManagedNoSQL(opt *sqlOption, name string, args []string, requireReport bool, env ...string) (*USQLConn, error) {
+	conn, err := startManagedUSQL(opt, args, requireReport, env...)
 	if err != nil {
 		return nil, err
 	}
+	var passwordErr error
 	if opt.Password != "" {
-		if _, err = MatchLoginPrefix("Enter password:", name, conn.LocalCommand); err == nil {
-			_, err = doNoSQLLogin(opt, conn.LocalCommand)
-		}
-		if err != nil {
+		if _, err = MatchLoginPrefix("Enter password:", name, conn.LocalCommand); err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
+		_, passwordErr = doNoSQLLogin(opt, conn.LocalCommand)
+	}
+	err = conn.waitDatabaseConnection(opt.ctx)
+	if passwordErr != nil {
+		// A failed child can send its diagnostic, then close the PTY before
+		// the password submission's newline is read.
+		var result commandcontrol.DatabaseConnectionResult
+		if !errors.As(err, &result) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = passwordErr
+		}
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	return conn, nil
 }
@@ -205,7 +222,7 @@ func (opt *sqlOption) MongoDBCommandEnv() []string {
 	}
 }
 
-func checkMongoDBAccount(args *sqlOption) error {
+func checkMongoDBAccount(args *sqlOption) (usesTLS bool, err error) {
 	host := net.JoinHostPort(args.Host, strconv.Itoa(args.Port))
 	params := args.GetParams()
 	u := buildMongoDBURL(
@@ -216,27 +233,23 @@ func checkMongoDBAccount(args *sqlOption) error {
 	)
 	clientOptions, err := args.tlsMaterial().MongoOptions(u)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if args.ProxyURL != "" {
 		dialer, err := newMongoProxyDialer(args.ProxyURL)
 		if err != nil {
-			return err
+			return false, err
 		}
 		clientOptions.SetDialer(dialer)
 	}
 	client, err := mongo.Connect(clientOptions)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		_ = client.Disconnect(context.TODO())
 	}()
-	err = client.Ping(context.TODO(), nil)
-	if err != nil {
-		return err
-	}
-	return nil
+	return clientOptions.TLSConfig != nil, client.Ping(context.TODO(), nil)
 }
 
 type mongoProxyDialer struct {

@@ -169,6 +169,7 @@ func New(cliargs []string) ContextExecutor {
 				}
 				defer client.Close()
 				args.controller = client
+				args.reportConnection = args.reportConnection || client.ReportsDatabaseConnection()
 			}
 			return Run(cmd.Context(), args, v.GetStringMap("connections"), v.GetString("init"))
 		},
@@ -440,6 +441,9 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 		if args.controller != nil {
 			config.Control = args.controller
 		}
+		if args.reportConnection {
+			config.ReportConnection = args.reportDatabaseConnection
+		}
 		for _, input := range args.CommandOrFiles {
 			config.Inputs = append(config.Inputs, nosql.Input{Command: input.Command, Value: input.Value})
 		}
@@ -504,13 +508,7 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 	// open dsn
 	err = h.Open(ctx, dsn)
 	if args.reportConnection {
-		result := databaseConnectionResult(err)
-		if reportErr := args.controller.ReportDatabaseConnection(result); reportErr != nil {
-			return reportErr
-		}
-		if err != nil {
-			return errors.New(string(result))
-		}
+		err = args.reportDatabaseConnection(err)
 	}
 	if err != nil {
 		return err
@@ -548,6 +546,18 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 	// commit
 	if args.SingleTransaction {
 		return h.Commit()
+	}
+	return nil
+}
+
+// Report only fixed diagnostics on the control socket and managed terminal.
+func (args *Args) reportDatabaseConnection(err error) error {
+	result := databaseConnectionResult(err)
+	if reportErr := args.controller.ReportDatabaseConnection(result); reportErr != nil {
+		return reportErr
+	}
+	if err != nil {
+		return result
 	}
 	return nil
 }

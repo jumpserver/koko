@@ -3,7 +3,7 @@ package dbconn
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -22,7 +22,7 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 	case "disable":
 		return nil, nil
 	default:
-		return nil, errors.New("unsupported database TLS mode; select require, verify-ca or verify-full")
+		return nil, fmt.Errorf("%w: unsupported mode; select require, verify-ca or verify-full", ErrInvalidTLSConfig)
 	}
 	t := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: c.TLS.ServerName, InsecureSkipVerify: c.TLS.InsecureSkipVerify}
 	if t.ServerName == "" {
@@ -42,7 +42,7 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 	}
 	if mode == "verify-full" || mode == "verify-ca" {
 		if c.TLS.InsecureSkipVerify {
-			return nil, errors.New("certificate verification mode conflicts with allow-invalid-certificate")
+			return nil, fmt.Errorf("%w: certificate verification mode conflicts with allow-invalid-certificate", ErrInvalidTLSConfig)
 		}
 		t.InsecureSkipVerify = false
 	}
@@ -53,7 +53,7 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 		t.InsecureSkipVerify = true
 		t.VerifyConnection = func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) == 0 {
-				return errors.New("database certificate missing")
+				return fmt.Errorf("%w: database certificate missing", ErrInvalidTLSConfig)
 			}
 			intermediates := x509.NewCertPool()
 			for _, cert := range state.PeerCertificates[1:] {
@@ -68,7 +68,7 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 	if c.TLS.ClientCert != "" || c.TLS.ClientKey != "" {
 		cert, err := tls.X509KeyPair([]byte(c.TLS.ClientCert), []byte(c.TLS.ClientKey))
 		if err != nil {
-			return nil, errors.New("invalid database client certificate")
+			return nil, ErrInvalidClientCertificate
 		}
 		t.Certificates = []tls.Certificate{cert}
 	}

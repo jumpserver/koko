@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 )
 
 func makeTLS(c core.ConnectionConfig) (*tls.Config, error) {
@@ -35,7 +35,7 @@ func openDatabase(c core.ConnectionConfig, max int) (*sql.DB, error) {
 func (pool databasePool) openDatabase(c core.ConnectionConfig, max int) (*sql.DB, error) {
 	t, err := makeTLS(c)
 	if err != nil {
-		return nil, databaseTLSError{err}
+		return nil, err
 	}
 	var db *sql.DB
 	switch dialect.ID(strings.ToLower(c.Dialect)) {
@@ -115,7 +115,7 @@ func configurePostgresTransport(cfg *pgx.ConnConfig, c core.ConnectionConfig, t 
 		secure, err := postgresTLSConnection(ctx, conn, t, mode == "prefer")
 		if err != nil {
 			conn.Close()
-			return nil, databaseTLSError{err}
+			return nil, err
 		}
 		return secure, nil
 	}
@@ -153,11 +153,15 @@ func postgresTLSConnection(ctx context.Context, conn net.Conn, cfg *tls.Config, 
 	if _, err := io.ReadFull(conn, reply[:]); err != nil {
 		return nil, err
 	}
-	if reply[0] == 'N' && prefer {
-		return conn, nil
-	}
-	if reply[0] != 'S' {
-		return nil, errors.New("PostgreSQL backend refused TLS")
+	switch reply[0] {
+	case 'N':
+		if prefer {
+			return conn, nil
+		}
+		return nil, dbconn.ErrTLSNotSupported
+	case 'S':
+	default:
+		return nil, dbconn.ErrTLSHandshake
 	}
 	secure := tls.Client(conn, cfg)
 	if err := secure.HandshakeContext(ctx); err != nil {
@@ -166,27 +170,34 @@ func postgresTLSConnection(ctx context.Context, conn net.Conn, cfg *tls.Config, 
 	return secure, nil
 }
 
-type databaseTLSError struct{ error }
-
-func safeConnectionError(err error, message string) *APIError {
-	if diagnostic := safeDatabaseError(err); diagnostic != nil && diagnostic.Code == core.DatabaseTLSErrorCode {
+func safeConnectionError(driverName string, err error, message string) *APIError {
+	if diagnostic := databaseTLSDiagnostic(driverName, err); diagnostic != nil {
 		return diagnostic
 	}
 	return &APIError{core.DatabaseConnectionErrorCode, message}
+}
+
+func databaseTLSDiagnostic(driverName string, err error) *APIError {
+	cause := dbconn.DriverTLSCause(driverName, err)
+	if cause == nil {
+		return nil
+	}
+	if errors.Is(cause, errDamengTLSConfig) {
+		return &APIError{core.DatabaseTLSErrorCode, "Dameng TLS requires a vendor certificate directory, which this connector cannot configure."}
+	}
+	result := commandcontrol.DatabaseTLSResult(cause)
+	if result == "" {
+		result = commandcontrol.DatabaseTLSHandshakeFailed
+	}
+	return &APIError{core.DatabaseTLSErrorCode, string(result)}
 }
 
 func safeDatabaseError(err error) *APIError {
 	if err == nil {
 		return nil
 	}
-	var configError databaseTLSError
-	var verificationError *tls.CertificateVerificationError
-	var hostnameError x509.HostnameError
-	var authorityError x509.UnknownAuthorityError
-	var invalidCertificate x509.CertificateInvalidError
-	if dbconn.IsTLSHandshakeError(err) || errors.As(err, &configError) || errors.As(err, &verificationError) ||
-		errors.As(err, &hostnameError) || errors.As(err, &authorityError) || errors.As(err, &invalidCertificate) {
-		return &APIError{core.DatabaseTLSErrorCode, "Database TLS failed; check the asset SSL mode, CA, certificate hostname/expiry and client certificate/key."}
+	if diagnostic := databaseTLSDiagnostic("", err); diagnostic != nil {
+		return diagnostic
 	}
 	// Driver errors are useful SQL diagnostics; connection strings and network
 	// errors are never reflected. SQL text is already owned by this session.

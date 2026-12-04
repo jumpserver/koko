@@ -11,7 +11,26 @@ import (
 
 	"github.com/youmark/pkcs8"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
+
+	"github.com/jumpserver/koko/internal/dbconn"
 )
+
+// MongoServerErrors makes each node's last handshake failure available to
+// error classifiers. ServerSelectionError itself unwraps only the wait error.
+func MongoServerErrors(err error) error {
+	var selection topology.ServerSelectionError
+	if !errors.As(err, &selection) {
+		return err
+	}
+	causes := []error{err}
+	for _, server := range selection.Desc.Servers {
+		if server.LastError != nil {
+			causes = append(causes, server.LastError)
+		}
+	}
+	return errors.Join(causes...)
+}
 
 func IsMongoKeyPassword(name string) bool {
 	return strings.EqualFold(name, "tlsCertificateKeyFilePassword") || strings.EqualFold(name, "sslClientCertificateKeyPassword")
@@ -38,12 +57,12 @@ func (m Material) MongoOptions(u *url.URL) (*options.ClientOptions, error) {
 		return nil, err
 	}
 	if opts.TLSConfig == nil {
-		return nil, errors.New("MongoDB certificate material requires TLS")
+		return nil, dbconn.ErrInvalidTLSConfig
 	}
 	if ca {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM([]byte(m.CA)) {
-			return nil, errors.New("invalid MongoDB CA certificate")
+			return nil, dbconn.ErrInvalidCACertificate
 		}
 		opts.TLSConfig.RootCAs = pool
 	}
@@ -54,17 +73,17 @@ func (m Material) MongoOptions(u *url.URL) (*options.ClientOptions, error) {
 		}
 		keyPEM, err := mongoKeyPEM([]byte(m.Key), m.KeyPassword)
 		if err != nil {
-			return nil, err
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		pair, err := tls.X509KeyPair([]byte(certPEM), keyPEM)
 		if err != nil {
-			return nil, errors.New("invalid MongoDB client certificate/key")
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		opts.TLSConfig.Certificates = []tls.Certificate{pair}
 		if opts.Auth != nil && strings.EqualFold(opts.Auth.AuthMechanism, "MONGODB-X509") && opts.Auth.Username == "" {
 			leaf, err := x509.ParseCertificate(pair.Certificate[0])
 			if err != nil {
-				return nil, err
+				return nil, dbconn.ErrInvalidClientCertificate
 			}
 			parts := strings.Split(leaf.Subject.String(), ",")
 			slices.Reverse(parts)

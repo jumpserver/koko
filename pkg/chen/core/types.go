@@ -147,7 +147,13 @@ const (
 func (g *Grant) RecordConnectionFailure(code string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.connected || g.closeReason != "" || g.checkLocked(time.Now()) != nil {
+	if g.connected || g.closeReason != "" {
+		return
+	}
+	switch g.checkLocked(time.Now()) {
+	case nil, ErrLocked, ErrControlUnavailable:
+		// A temporary lock does not interrupt the outstanding database login.
+	default:
 		return
 	}
 	switch code {

@@ -1,24 +1,26 @@
 package commandcontrol
 
-import (
-	"context"
-	"errors"
-)
+import "context"
 
 // DatabaseConnectionResult contains only fixed diagnostics safe to show and audit.
 type DatabaseConnectionResult string
 
+func (r DatabaseConnectionResult) Error() string { return string(r) }
+
 const (
-	DatabaseConnected            DatabaseConnectionResult = "connected"
-	DatabaseUnknownAuthority     DatabaseConnectionResult = "Database TLS certificate authority is not trusted"
-	DatabaseHostnameMismatch     DatabaseConnectionResult = "Database TLS certificate does not match the asset hostname"
-	DatabaseInvalidCertificate   DatabaseConnectionResult = "Database TLS certificate verification failed"
-	DatabaseInvalidCA            DatabaseConnectionResult = "Database CA certificate is not valid PEM"
-	DatabaseTLSHandshakeFailed   DatabaseConnectionResult = "Database TLS handshake failed"
-	DatabaseConnectionRefused    DatabaseConnectionResult = "Database connection refused"
-	DatabaseConnectionTimedOut   DatabaseConnectionResult = "Database connection timed out"
-	DatabaseAuthenticationFailed DatabaseConnectionResult = "Database authentication failed"
-	DatabaseConnectionFailed     DatabaseConnectionResult = "Database connection failed"
+	DatabaseConnected                DatabaseConnectionResult = "connected"
+	DatabaseUnknownAuthority         DatabaseConnectionResult = "Database TLS certificate authority is not trusted"
+	DatabaseHostnameMismatch         DatabaseConnectionResult = "Database TLS certificate does not match the asset hostname"
+	DatabaseInvalidCertificate       DatabaseConnectionResult = "Database TLS certificate verification failed"
+	DatabaseInvalidClientCertificate DatabaseConnectionResult = "Database TLS client certificate or key is invalid"
+	DatabaseInvalidTLSConfig         DatabaseConnectionResult = "Database TLS configuration is invalid"
+	DatabaseInvalidCA                DatabaseConnectionResult = "Database CA certificate is not valid PEM"
+	DatabaseTLSNotSupported          DatabaseConnectionResult = "Database server does not support TLS"
+	DatabaseTLSHandshakeFailed       DatabaseConnectionResult = "Database TLS handshake failed"
+	DatabaseConnectionRefused        DatabaseConnectionResult = "Database connection refused"
+	DatabaseConnectionTimedOut       DatabaseConnectionResult = "Database connection timed out"
+	DatabaseAuthenticationFailed     DatabaseConnectionResult = "Database authentication failed"
+	DatabaseConnectionFailed         DatabaseConnectionResult = "Database connection failed"
 )
 
 // ReportDatabaseConnection is sent once, before the editor starts using the socket.
@@ -42,10 +44,10 @@ func (s *Session) WaitDatabaseConnection(ctx context.Context) error {
 	switch result := DatabaseConnectionResult(m.Message); result {
 	case DatabaseConnected:
 		return nil
-	case DatabaseUnknownAuthority, DatabaseHostnameMismatch, DatabaseInvalidCertificate, DatabaseInvalidCA,
-		DatabaseTLSHandshakeFailed, DatabaseConnectionRefused, DatabaseConnectionTimedOut,
+	case DatabaseUnknownAuthority, DatabaseHostnameMismatch, DatabaseInvalidCertificate, DatabaseInvalidCA, DatabaseInvalidClientCertificate, DatabaseInvalidTLSConfig,
+		DatabaseTLSHandshakeFailed, DatabaseTLSNotSupported, DatabaseConnectionRefused, DatabaseConnectionTimedOut,
 		DatabaseAuthenticationFailed, DatabaseConnectionFailed:
-		return errors.New(string(result))
+		return result
 	default:
 		return errProtocol
 	}

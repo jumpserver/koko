@@ -11,6 +11,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/jumpserver/koko/internal/dbconn"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 )
 
 var (
@@ -38,9 +39,12 @@ func NewRedisConnection(ops ...SqlOption) (*RedisConn, error) {
 	}
 
 	if err := checkRedisAccount(args); err != nil {
+		if result := commandcontrol.DatabaseTLSResult(err); result != "" {
+			return nil, result
+		}
 		return nil, err
 	}
-	conn, err := startManagedNoSQL(args, "Redis", args.RedisCommandArgs(), nil)
+	conn, err := startManagedNoSQL(args, "Redis", args.RedisCommandArgs(), args.UseSSL)
 	if err != nil {
 		return nil, err
 	}
