@@ -37,135 +37,32 @@ func uploadRemainReplay(jmsService *service.JMService, cutoff time.Time, delay t
 		return
 	}
 	replayStorage := proxy.NewReplayStorage(jmsService, &conf)
-	allRemainFiles := make(map[string]RemainReplay)
-	retryClose := make(map[string]time.Time)
 	recordingsDir := filepath.Join(cfg.DataFolderPath, replay.SessionRecordingsDir)
-	walkRemainingReplays(replayDir, recordingsDir, cutoff, func(path string, info os.FileInfo, item RemainReplay) {
-		var closeErr error
-		if item.Version == model.Version5 {
-			closeErr = finishOpenReplaySession(jmsService, path, info.ModTime())
-		} else {
-			_, closeErr = jmsService.SessionFinished(item.Id, common.NewUTCTime(info.ModTime()))
-		}
-		if closeErr != nil {
-			logger.Errorf("Close recovered session %s: %v", item.Id, closeErr)
-			if item.Version != model.Version5 {
-				return
-			}
-			retryClose[path] = info.ModTime()
-		}
-		allRemainFiles[path] = item
-	})
-
-	recordLifecycleLog := func(id string, event model.LifecycleEvent, reason string) {
-		logObj := model.SessionLifecycleLog{Reason: reason}
-		if err1 := jmsService.RecordSessionLifecycleLog(id, event, logObj); err1 != nil {
-			logger.Errorf("Update session %s activity log failed: %s", id, err1)
-		}
-	}
-	if len(allRemainFiles) == 0 {
+	files := collectLegacyReplayFiles(jmsService, replayDir, recordingsDir, cutoff)
+	recordings := collectRemainingRecordings(jmsService, recordingsDir, cutoff)
+	count := len(files) + len(recordings)
+	if count == 0 {
 		logger.Info("No remain replay file to upload")
 		return
 	}
 
-	logger.Infof("Upload %d remaining replays after %s", len(allRemainFiles), delay)
+	logger.Infof("Upload %d remaining replays after %s", count, delay)
 	time.Sleep(delay)
-
-	for absPath, remainReplay := range allRemainFiles {
-		if remainReplay.Version == model.Version5 {
-			uploaded, err := recoverReplayBundle(jmsService, replayStorage, absPath)
-			if err != nil {
-				logger.Errorf("Recover session %s replay: %v", remainReplay.Id, err)
-				recordLifecycleLog(remainReplay.Id, model.ReplayUploadFailure, err.Error())
-				continue
-			}
-			if uploaded {
-				recordLifecycleLog(remainReplay.Id, model.ReplayUploadSuccess, "")
-			}
-			if lastActivity, pending := retryClose[absPath]; pending {
-				if err := finishOpenReplaySession(jmsService, absPath, lastActivity); err != nil {
-					logger.Errorf("Close recovered session %s: %v", remainReplay.Id, err)
-					continue
-				}
-			}
-			if err := os.RemoveAll(absPath); err != nil {
-				logger.Errorf("Remove recovered replay %s: %v", absPath, err)
-			}
-			continue
-		}
-		absGzPath := absPath
-		if !remainReplay.IsGzip {
-			switch remainReplay.Version {
-			case model.Version2:
-				if err := ValidateRemainReplayFile(absPath); err != nil {
-					continue
-				}
-				absGzPath = absPath + model.SuffixReplayGz
-			case model.Version3:
-				absGzPath = absPath + model.SuffixGz
-			case model.Version4:
-				absGzPath = absPath
-			default:
-				absGzPath = absPath + model.SuffixGz
-			}
-
-			if absGzPath != absPath {
-				if err = common.CompressToGzipFile(absPath, absGzPath); err != nil {
-					logger.Error(err)
-					continue
-				}
-				_ = os.Remove(absPath)
-			}
-		}
-		absFileInfo, err := os.Stat(absGzPath)
-		if err != nil {
-			logger.Errorf("Session %s: Replay file %s stat error: %s", remainReplay.Id, absGzPath, err)
-			continue
-		}
-		target, _ := filepath.Rel(replayDir, absGzPath)
-
-		recordLifecycleLog(remainReplay.Id, model.ReplayUploadStart, "")
-		logger.Infof("Upload replay file: %s, type: %s", absGzPath, replayStorage.TypeName())
-		if err2 := replayStorage.Upload(absGzPath, target); err2 != nil {
-			logger.Errorf("Upload remain replay file %s failed: %s", absGzPath, err2)
-			reason := model.SessionReplayErrUploadFailed
-			if _, err3 := jmsService.SessionReplayFailed(remainReplay.Id, reason); err3 != nil {
-				logger.Errorf("Update session %s status %s failed: %s", remainReplay.Id, reason, err3)
-			}
-			failureMsg := strings.ReplaceAll(err2.Error(), ",", " ")
-			recordLifecycleLog(remainReplay.Id, model.ReplayUploadFailure, failureMsg)
-			continue
-		}
-		replaySize := absFileInfo.Size()
-		recordLifecycleLog(remainReplay.Id, model.ReplayUploadSuccess, "")
-		if _, err1 := jmsService.FinishReplyWithSize(remainReplay.Id, replaySize); err1 != nil {
-			logger.Errorf("Notify session %s upload failed: %s", remainReplay.Id, err1)
-			continue
-		}
-		_ = os.Remove(absGzPath)
-		logger.Infof("Upload remain replay file %s success", absGzPath)
+	uploadLegacyReplayFiles(jmsService, replayStorage, replayDir, files)
+	for _, recording := range recordings {
+		uploadRemainingRecording(jmsService, replayStorage, recording)
 	}
 	logger.Info("Upload remain replay done")
 }
 
-// A V5 upload owns its entire session directory. The legacy uploader handles
-// individual files and keeps their original paths and replay versions.
-func walkRemainingReplays(legacyDir, recordingsDir string, cutoff time.Time, visit func(string, os.FileInfo, RemainReplay)) {
-	recordingsDir = filepath.Clean(recordingsDir)
-	_ = filepath.Walk(recordingsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || path == recordingsDir || !info.IsDir() {
-			return nil
-		}
-		if filepath.Dir(path) == recordingsDir {
-			if _, err := time.Parse(time.DateOnly, info.Name()); err == nil {
-				return nil
-			}
-		} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
-			visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
-		}
-		return filepath.SkipDir
-	})
+func recordReplayLifecycle(client *service.JMService, id string, event model.LifecycleEvent, reason string) {
+	if err := client.RecordSessionLifecycleLog(id, event, model.SessionLifecycleLog{Reason: reason}); err != nil {
+		logger.Errorf("Update session %s activity log failed: %s", id, err)
+	}
+}
 
+func collectLegacyReplayFiles(client *service.JMService, legacyDir, recordingsDir string, cutoff time.Time) map[string]RemainReplay {
+	files := make(map[string]RemainReplay)
 	legacyDir = filepath.Clean(legacyDir)
 	_ = filepath.Walk(legacyDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -186,10 +83,122 @@ func walkRemainingReplays(legacyDir, recordingsDir string, cutoff time.Time, vis
 			return nil
 		}
 		if item, ok := parseReplayFilename(info.Name()); ok && info.ModTime().Before(cutoff) {
-			visit(path, info, item)
+			if _, err := client.SessionFinished(item.Id, common.NewUTCTime(info.ModTime())); err != nil {
+				logger.Errorf("Close recovered session %s: %v", item.Id, err)
+				return nil
+			}
+			files[path] = item
 		}
 		return nil
 	})
+	return files
+}
+
+func uploadLegacyReplayFiles(jmsService *service.JMService, replayStorage proxy.ReplayStorage, replayDir string, files map[string]RemainReplay) {
+	for absPath, remainReplay := range files {
+		absGzPath := absPath
+		if !remainReplay.IsGzip {
+			switch remainReplay.Version {
+			case model.Version2:
+				if err := ValidateRemainReplayFile(absPath); err != nil {
+					continue
+				}
+				absGzPath = absPath + model.SuffixReplayGz
+			case model.Version3:
+				absGzPath = absPath + model.SuffixGz
+			case model.Version4:
+				absGzPath = absPath
+			default:
+				absGzPath = absPath + model.SuffixGz
+			}
+
+			if absGzPath != absPath {
+				if err := common.CompressToGzipFile(absPath, absGzPath); err != nil {
+					logger.Error(err)
+					continue
+				}
+				_ = os.Remove(absPath)
+			}
+		}
+		absFileInfo, err := os.Stat(absGzPath)
+		if err != nil {
+			logger.Errorf("Session %s: Replay file %s stat error: %s", remainReplay.Id, absGzPath, err)
+			continue
+		}
+		target, _ := filepath.Rel(replayDir, absGzPath)
+
+		recordReplayLifecycle(jmsService, remainReplay.Id, model.ReplayUploadStart, "")
+		logger.Infof("Upload replay file: %s, type: %s", absGzPath, replayStorage.TypeName())
+		if err2 := replayStorage.Upload(absGzPath, target); err2 != nil {
+			logger.Errorf("Upload remain replay file %s failed: %s", absGzPath, err2)
+			reason := model.SessionReplayErrUploadFailed
+			if _, err3 := jmsService.SessionReplayFailed(remainReplay.Id, reason); err3 != nil {
+				logger.Errorf("Update session %s status %s failed: %s", remainReplay.Id, reason, err3)
+			}
+			failureMsg := strings.ReplaceAll(err2.Error(), ",", " ")
+			recordReplayLifecycle(jmsService, remainReplay.Id, model.ReplayUploadFailure, failureMsg)
+			continue
+		}
+		replaySize := absFileInfo.Size()
+		recordReplayLifecycle(jmsService, remainReplay.Id, model.ReplayUploadSuccess, "")
+		if _, err1 := jmsService.FinishReplyWithSize(remainReplay.Id, replaySize); err1 != nil {
+			logger.Errorf("Notify session %s upload failed: %s", remainReplay.Id, err1)
+			continue
+		}
+		_ = os.Remove(absGzPath)
+		logger.Infof("Upload remain replay file %s success", absGzPath)
+	}
+}
+
+type remainingRecording struct {
+	dir          string
+	lastActivity time.Time
+	retryClose   bool
+}
+
+func collectRemainingRecordings(client *service.JMService, recordingsDir string, cutoff time.Time) []remainingRecording {
+	var recordings []remainingRecording
+	_ = filepath.Walk(recordingsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || path == recordingsDir || !info.IsDir() {
+			return nil
+		}
+		if filepath.Dir(path) == recordingsDir {
+			if _, err := time.Parse(time.DateOnly, info.Name()); err == nil {
+				return nil
+			}
+		} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
+			lastActivity := info.ModTime()
+			closeErr := finishOpenReplaySession(client, path, lastActivity)
+			if closeErr != nil {
+				logger.Errorf("Close recovered session %s: %v", info.Name(), closeErr)
+			}
+			recordings = append(recordings, remainingRecording{dir: path, lastActivity: lastActivity, retryClose: closeErr != nil})
+		}
+		return filepath.SkipDir
+	})
+	return recordings
+}
+
+func uploadRemainingRecording(client *service.JMService, storage proxy.ReplayStorage, recording remainingRecording) {
+	id := filepath.Base(recording.dir)
+	uploaded, err := recoverReplayBundle(client, storage, recording.dir)
+	if err != nil {
+		logger.Errorf("Recover session %s replay: %v", id, err)
+		recordReplayLifecycle(client, id, model.ReplayUploadFailure, err.Error())
+		return
+	}
+	if uploaded {
+		recordReplayLifecycle(client, id, model.ReplayUploadSuccess, "")
+	}
+	if recording.retryClose {
+		if err := finishOpenReplaySession(client, recording.dir, recording.lastActivity); err != nil {
+			logger.Errorf("Close recovered session %s: %v", id, err)
+			return
+		}
+	}
+	if err := os.RemoveAll(recording.dir); err != nil {
+		logger.Errorf("Remove recovered replay %s: %v", recording.dir, err)
+	}
 }
 
 // Core filters and locks the session on PATCH. A closed session no longer
@@ -209,8 +218,7 @@ func finishOpenReplaySession(client *service.JMService, dir string, lastActivity
 	return err
 }
 
-// Keep legacy V2–V4 files on their original upload path. V5 directories are
-// recovered as a unit; a numbered cast part must never be uploaded as V3.
+// Rebuild a missing manifest from the local recording before uploading the bundle.
 func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage, dir string) (bool, error) {
 	id := filepath.Base(dir)
 	manifest, err := replay.Load(dir)
