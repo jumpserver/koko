@@ -66,7 +66,7 @@ func (m recordingMetadata) finalize(ctx context.Context, dir, ffmpegPath string)
 // Its modification time preserves the capture start across upload retries.
 func PrepareVideoReplay(dir string) error {
 	m := replay.Manifest{ID: filepath.Base(dir), Type: "mp4"}
-	f, err := os.Open(filepath.Join(dir, m.PartName(0)))
+	f, err := os.Open(filepath.Join(dir, m.PartName()))
 	if err != nil {
 		return err
 	}
@@ -81,10 +81,7 @@ func PrepareVideoReplay(dir string) error {
 		return err
 	}
 	m.DateStart = info.ModTime().UTC()
-	if err := m.Add(dir, 0, duration); err != nil {
-		return err
-	}
-	if err := m.Commit(dir); err != nil {
+	if err := m.Commit(dir, duration); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(filepath.Join(dir, "source"))

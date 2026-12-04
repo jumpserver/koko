@@ -38,9 +38,6 @@ func SaveSessionLabels(dir string, session *model.Session) error {
 // SessionRecordingsDir holds complete recordings and their upload manifests.
 const SessionRecordingsDir = "session_recordings"
 
-// MaxParts bounds recovery of recordings created by older multipart writers.
-const MaxParts = 16_384
-
 type Manifest struct {
 	SessionLabels
 	ID        string    `json:"id"`
@@ -60,27 +57,22 @@ type Part struct {
 
 func (m *Manifest) Filename() string { return m.ID + ".replay.json" }
 
-func (m *Manifest) PartName(i int) string {
-	suffix := "mp4"
+func (m *Manifest) PartName() string {
 	if m.Type == "asciicast" {
-		suffix = "cast.gz"
+		return m.ID + ".0.part.cast.gz"
 	}
-	return fmt.Sprintf("%s.%d.part.%s", m.ID, i, suffix)
+	return m.ID + ".0.part.mp4"
 }
 
-func (m *Manifest) Add(dir string, start, end int64) error {
-	name := m.PartName(len(m.Files))
+// Commit publishes the V5 manifest for one complete recording.
+func (m *Manifest) Commit(dir string, durationMS int64) error {
+	name := m.PartName()
 	info, err := os.Stat(filepath.Join(dir, name))
 	if err != nil {
 		return err
 	}
-	m.Files = append(m.Files, Part{Name: name, Start: start, End: end, Duration: end - start, Size: info.Size()})
-	m.DateEnd = m.DateStart.Add(time.Duration(end) * time.Millisecond)
-	return nil
-}
-
-// Commit publishes the manifest only after all part files have been closed.
-func (m *Manifest) Commit(dir string) error {
+	m.Files = []Part{{Name: name, End: durationMS, Duration: durationMS, Size: info.Size()}}
+	m.DateEnd = m.DateStart.Add(time.Duration(durationMS) * time.Millisecond)
 	fmeta, err := os.Open(filepath.Join(dir, "session.json"))
 	if err == nil {
 		defer fmeta.Close()
@@ -136,23 +128,16 @@ func Upload(dir string, send func(path, target string) error) (int64, error) {
 		}
 		return err
 	}
-	var total int64
-	for i, part := range m.Files {
-		if part.Name != m.PartName(i) {
-			return 0, fmt.Errorf("invalid replay part %d in %s", i, id)
-		}
-		path := filepath.Join(dir, part.Name)
-		stat, err := os.Stat(path)
-		if err != nil {
-			return 0, err
-		}
-		if stat.Size() != part.Size {
-			return 0, fmt.Errorf("replay part size changed: %s", part.Name)
-		}
-		if err := uploadFile(part.Name); err != nil {
-			return 0, err
-		}
-		total += stat.Size()
+	part := m.Files[0]
+	stat, err := os.Stat(filepath.Join(dir, part.Name))
+	if err != nil {
+		return 0, err
+	}
+	if stat.Size() != part.Size {
+		return 0, fmt.Errorf("replay part size changed: %s", part.Name)
+	}
+	if err := uploadFile(part.Name); err != nil {
+		return 0, err
 	}
 	info, err := os.Stat(filepath.Join(dir, manifestName))
 	if err != nil {
@@ -161,7 +146,7 @@ func Upload(dir string, send func(path, target string) error) (int64, error) {
 	if err := uploadFile(manifestName); err != nil {
 		return 0, err
 	}
-	return total + info.Size(), nil
+	return part.Size + info.Size(), nil
 }
 
 func Load(dir string) (Manifest, error) {
@@ -175,7 +160,7 @@ func Load(dir string) (Manifest, error) {
 	if err = json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&m); err != nil {
 		return m, err
 	}
-	if m.ID != id || (m.Type != "asciicast" && m.Type != "mp4") || m.DateStart.IsZero() || len(m.Files) == 0 {
+	if m.ID != id || (m.Type != "asciicast" && m.Type != "mp4") || m.DateStart.IsZero() || len(m.Files) != 1 || m.Files[0].Name != m.PartName() {
 		return m, fmt.Errorf("invalid replay manifest for %s", id)
 	}
 	return m, nil

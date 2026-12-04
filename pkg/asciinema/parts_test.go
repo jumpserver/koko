@@ -3,6 +3,7 @@ package asciinema
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -41,38 +42,13 @@ func TestSingleCastUpload(t *testing.T) {
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("archived cast %q: %v", got, err)
 	}
-}
-
-func TestRecoverOlderMultipartCast(t *testing.T) {
-	dir := t.TempDir()
-	m := replay.Manifest{ID: filepath.Base(dir), Type: "asciicast"}
-	for i, suffix := range []string{"", ".open"} {
-		f, err := os.Create(filepath.Join(dir, m.PartName(i)+suffix))
-		if err != nil {
-			t.Fatal(err)
-		}
-		gz := gzip.NewWriter(f)
-		_, err = gz.Write([]byte("{\"version\":2,\"timestamp\":100}\n[1,\"o\",\"text\"]\n"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if suffix == "" {
-			err = gz.Close()
-		} else {
-			err = gz.Flush() // A crash leaves the active file without a gzip footer.
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := PrepareReplay(dir); err != nil {
+		t.Fatalf("retry with a committed manifest: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, m.Filename())); err != nil {
 		t.Fatal(err)
 	}
-	m, err := replay.Load(dir)
-	if err != nil || len(m.Files) != 2 || m.Files[1].Start != 1000 || m.Files[1].End != 2000 {
-		t.Fatalf("manifest %+v: %v", m, err)
+	if err := PrepareReplay(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing source cast, got %v", err)
 	}
 }

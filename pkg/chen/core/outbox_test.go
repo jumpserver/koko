@@ -16,7 +16,6 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
-	"github.com/jumpserver/koko/pkg/config"
 )
 
 func TestCommandRetryAfterNotificationFailure(t *testing.T) {
@@ -77,11 +76,6 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if err := p.recoverReplays(); err != nil {
 		t.Fatal(err)
 	}
-	previous := config.GlobalConfig
-	cfg := config.GetConf()
-	cfg.ReplayMaxSize = 1
-	config.GlobalConfig = &cfg
-	t.Cleanup(func() { config.GlobalConfig = previous })
 	g := &Grant{ID: "session", created: time.Date(2025, 1, 1, 7, 59, 0, 0, time.FixedZone("UTC+8", 8*60*60))}
 	if err := replays.start(g); err != nil {
 		t.Fatal(err)
