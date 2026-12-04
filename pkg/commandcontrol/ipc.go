@@ -135,7 +135,12 @@ func readLoop(conn net.Conn, stop <-chan struct{}) <-chan incoming {
 	return msgs
 }
 
-func handshake(ctx context.Context, conn net.Conn, client bool) (err error) {
+func handshake(ctx context.Context, conn net.Conn, client bool) error {
+	_, err := negotiateCapabilities(ctx, conn, client, false)
+	return err
+}
+
+func negotiateCapabilities(ctx context.Context, conn net.Conn, client, reportConnection bool) (reports bool, err error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
 		if !stop() || ctx.Err() != nil {
@@ -151,28 +156,32 @@ func handshake(ctx context.Context, conn net.Conn, client bool) (err error) {
 		deadline = d
 	}
 	if err := conn.SetReadDeadline(deadline); err != nil {
-		return err
+		return false, err
 	}
 	const managedExecution = "database-execution"
+	const databaseReport = "database-connection-report"
 	hello := message{Type: "hello", Capabilities: []string{managedExecution}}
+	if reportConnection {
+		hello.Capabilities = append(hello.Capabilities, databaseReport)
+	}
 	if client {
 		if err := writeMessage(conn, hello); err != nil {
-			return err
+			return false, err
 		}
 	}
 	m, err := readMessage(conn)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if m.Type != "hello" || m.ID != 0 || !slices.Contains(m.Capabilities, managedExecution) {
-		return errProtocol
+		return false, errProtocol
 	}
 	if !client {
 		if err := writeMessage(conn, hello); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return conn.SetReadDeadline(time.Time{})
+	return reportConnection && slices.Contains(m.Capabilities, databaseReport), conn.SetReadDeadline(time.Time{})
 }
 
 func checkID(m incoming, id uint64) error {

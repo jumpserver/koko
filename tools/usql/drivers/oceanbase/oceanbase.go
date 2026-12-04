@@ -19,6 +19,7 @@ import (
 	"github.com/xo/usql/drivers/metadata"
 	mymeta "github.com/xo/usql/drivers/metadata/mysql"
 
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/internal/usqltls"
 	"github.com/jumpserver/koko/pkg/dbkit/catalog"
 	"github.com/jumpserver/koko/pkg/dbkit/dialect"
@@ -141,7 +142,10 @@ func oceanBaseTLSConfig(u *dburl.URL, caPath, certPath, keyPath string) (string,
 		}
 		content, err := usqltls.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("read OceanBase TLS file: %w", err)
+			if path == caPath {
+				return "", fmt.Errorf("%w: cannot read OceanBase root CA", dbconn.ErrInvalidTLSConfig)
+			}
+			return "", dbconn.ErrInvalidClientCertificate
 		}
 		identity = append(identity, content...)
 		if path == caPath {
@@ -150,18 +154,18 @@ func oceanBaseTLSConfig(u *dburl.URL, caPath, certPath, keyPath string) (string,
 				pool = x509.NewCertPool()
 			}
 			if !pool.AppendCertsFromPEM(content) {
-				return "", errors.New("invalid OceanBase CA certificate")
+				return "", dbconn.ErrInvalidCACertificate
 			}
 			config.RootCAs = pool
 		}
 	}
 	if certPath != "" || keyPath != "" {
 		if certPath == "" || keyPath == "" {
-			return "", errors.New("OceanBase client certificate and key must be supplied together")
+			return "", dbconn.ErrInvalidClientCertificate
 		}
 		certificate, err := usqltls.LoadKeyPair(certPath, keyPath)
 		if err != nil {
-			return "", fmt.Errorf("load OceanBase client certificate: %w", err)
+			return "", dbconn.ErrInvalidClientCertificate
 		}
 		config.Certificates = []tls.Certificate{certificate}
 	}

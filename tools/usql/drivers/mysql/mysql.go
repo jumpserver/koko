@@ -19,6 +19,7 @@ import (
 	"github.com/xo/usql/drivers/metadata"
 	mymeta "github.com/xo/usql/drivers/metadata/mysql"
 
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/internal/usqltls"
 )
 
@@ -123,27 +124,27 @@ func connectionTLS(params url.Values, host string) (*tls.Config, error) {
 		var err error
 		cfg.InsecureSkipVerify, err = strconv.ParseBool(skip)
 		if err != nil {
-			return nil, fmt.Errorf("invalid ssl-insecure setting")
+			return nil, fmt.Errorf("%w: invalid ssl-insecure setting", dbconn.ErrInvalidTLSConfig)
 		}
 	}
 	if ca := params.Get("ssl-ca"); ca != "" {
 		data, err := usqltls.ReadFile(ca)
 		if err != nil {
-			return nil, fmt.Errorf("cannot read database CA certificate")
+			return nil, fmt.Errorf("%w: cannot read database CA certificate", dbconn.ErrInvalidTLSConfig)
 		}
 		cfg.RootCAs = x509.NewCertPool()
 		if !cfg.RootCAs.AppendCertsFromPEM(data) {
-			return nil, fmt.Errorf("invalid database CA certificate PEM")
+			return nil, dbconn.ErrInvalidCACertificate
 		}
 	}
 	cert, key := params.Get("ssl-cert"), params.Get("ssl-key")
 	if (cert == "") != (key == "") {
-		return nil, fmt.Errorf("database client certificate and key must be configured together")
+		return nil, dbconn.ErrInvalidClientCertificate
 	}
 	if cert != "" {
 		pair, err := usqltls.LoadKeyPair(cert, key)
 		if err != nil {
-			return nil, fmt.Errorf("invalid database client certificate/key")
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		cfg.Certificates = []tls.Certificate{pair}
 	}

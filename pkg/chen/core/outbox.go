@@ -36,9 +36,10 @@ type lifecycleRequest struct {
 }
 
 type finishRequest struct {
-	SessionID string `json:"session_id"`
-	DateEnd   int64  `json:"date_end"`
-	Connected bool   `json:"connected"`
+	SessionID        string `json:"session_id"`
+	DateEnd          int64  `json:"date_end"`
+	Connected        bool   `json:"connected"`
+	ConnectionFailed bool   `json:"connection_failed,omitempty"`
 }
 
 type replayRequest struct {
@@ -161,7 +162,8 @@ func readEnvelope(path string) (envelope, error) {
 
 func closeEnvelope(g *Grant, reason string, connected bool) envelope {
 	result := envelope{Finish: &finishRequest{SessionID: g.ID, DateEnd: time.Now().Unix(), Connected: connected}}
-	if connected {
+	result.Finish.ConnectionFailed = !connected && (reason == DatabaseTLSErrorCode || reason == model.ReasonErrConnectFailed.String())
+	if connected || result.Finish.ConnectionFailed {
 		result.Lifecycle = &lifecycleRequest{SessionID: g.ID, Event: model.AssetConnectFinished, Reason: reason}
 	}
 	return result

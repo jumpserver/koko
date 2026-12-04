@@ -138,11 +138,38 @@ func NewGrant(id string, config ConnectionConfig, permissions Permissions, expir
 	}
 }
 
-// CloseLocal stops work on a local grant even if writing its close audit needs a retry.
-func (g *Grant) CloseLocal() {
+const (
+	DatabaseConnectionErrorCode = "connection_failed"
+	DatabaseTLSErrorCode        = "database_tls_error"
+)
+
+// RecordConnectionFailure accepts the safe API classification from the initial database dial.
+func (g *Grant) RecordConnectionFailure(code string) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.connected || g.closeReason != "" {
+		return
+	}
+	switch g.checkLocked(time.Now()) {
+	case nil, ErrLocked, ErrControlUnavailable:
+		// A temporary lock does not interrupt the outstanding database login.
+	default:
+		return
+	}
+	switch code {
+	case DatabaseTLSErrorCode:
+		g.closeReason = DatabaseTLSErrorCode
+	case DatabaseConnectionErrorCode:
+		g.closeReason = model.ReasonErrConnectFailed.String()
+	}
+}
+
+// CloseLocal stops work on a local grant and returns the reason for its local audit.
+func (g *Grant) CloseLocal() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.closed = true
-	g.mu.Unlock()
+	return g.closeReason
 }
 
 // Check is intentionally independent of the browser connection. Call it before

@@ -275,6 +275,13 @@ func (h *tty) sendCloseMessage(terminalID uint32, reason string) {
 	h.ws.SendMessage(&closedMsg)
 }
 
+func (h *tty) closeTerminal(client *Client, reason string) {
+	// Database output is buffered. Queue the final diagnostic before CLOSE.
+	client.flushBuffer()
+	h.removeClient(client.TerminalId)
+	h.sendCloseMessage(client.TerminalId, reason)
+}
+
 func (h *tty) sendK8SCloseMessage(client *Client) {
 	if client == nil {
 		return
@@ -654,7 +661,7 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		srv, err := proxy.NewServer(client, h.ws.apiClient, proxyOpts...)
 		if err != nil {
 			logger.Errorf("Create proxy server failed: %s", err)
-			h.sendCloseMessage(client.TerminalId, "connect_failed")
+			h.closeTerminal(client, "connect_failed")
 			return
 		}
 		toolController, toolErr := newTerminalToolController(client, h.ws, srv)
@@ -695,8 +702,7 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		h.sendK8SCloseMessage(client)
 		return
 	}
-	h.removeClient(client.TerminalId)
-	h.sendCloseMessage(client.TerminalId, closeReason)
+	h.closeTerminal(client, closeReason)
 	logger.Info("Ws tty proxy end")
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -38,12 +39,23 @@ func NewUSQLConnection(opts ...SqlOption) (*USQLConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return startManagedUSQL(opt, args)
+	// SQL Server and Dameng can negotiate encryption during login even on older
+	// assets that do not set UseSSL. An older client cannot report that outcome.
+	requireReport := opt.UseSSL || opt.Schema == "dameng" || (opt.Schema == "sqlserver" && !opt.SQLServerDisableEncrypt)
+	conn, err := startManagedUSQL(opt, args, requireReport)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.waitDatabaseConnection(opt.ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // KoKo always owns both the command policy and the editor input. The PTY
 // still carries terminal output, resizing and the initial password exchange.
-func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn, err error) {
+func startManagedUSQL(opt *sqlOption, args []string, requireReport bool, env ...string) (_ *USQLConn, err error) {
 	conn := &USQLConn{}
 	defer func() {
 		if err != nil {
@@ -64,6 +76,10 @@ func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn
 	var files usqlFiles
 	args = append(args, "--command-control-fd="+strconv.Itoa(files.add(control)))
 	args = append(args, "--command-input-fd="+strconv.Itoa(files.add(input)))
+	// Older binaries reject this flag before opening a TLS-enabled asset.
+	if requireReport {
+		args = append(args, "--report-database-connection")
+	}
 	conn.LocalCommand, err = opt.launchUSQL(args, files, env...)
 	// Drop the inherited ends before the handshake so an early child exit is visible.
 	_ = control.Close()
@@ -76,11 +92,32 @@ func startManagedUSQL(opt *sqlOption, args []string, env ...string) (_ *USQLConn
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	conn.control, err = commandcontrol.Accept(ctx, parent)
+	conn.control, err = commandcontrol.AcceptDatabase(ctx, parent)
 	if err != nil {
+		if requireReport && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, fmt.Errorf("usql exited before initialization. Check that KoKo and its bundled usql are from the same release: %w", err)
+		}
 		return nil, fmt.Errorf("usql command control handshake: %w", err)
 	}
+	if requireReport && !conn.control.ReportsDatabaseConnection() {
+		return nil, errors.New("usql cannot report the database connection result. Check that KoKo and its bundled usql are from the same release")
+	}
 	return conn, nil
+}
+
+func (conn *USQLConn) waitDatabaseConnection(ctx context.Context) error {
+	if !conn.control.ReportsDatabaseConnection() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := conn.control.WaitDatabaseConnection(openCtx); err != nil {
+		return fmt.Errorf("usql database connection: %w", err)
+	}
+	return nil
 }
 
 type USQLConn struct {

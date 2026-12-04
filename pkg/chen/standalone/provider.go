@@ -179,13 +179,13 @@ func (p *Provider) Close(_ context.Context, g *core.Grant) error {
 	if err != nil {
 		return nil
 	}
-	g.CloseLocal()
+	reason := g.CloseLocal()
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	if ls.closed {
 		return nil
 	}
-	if err := p.write(g, ls, AuditEntry{Type: "connection_closed"}); err != nil {
+	if err := p.write(g, ls, AuditEntry{Type: "connection_closed", Error: reason}); err != nil {
 		return err
 	}
 	ls.closed = true

@@ -24,6 +24,8 @@ type Client struct {
 	last      uint64
 	editing   atomic.Bool
 	consumed  atomic.Uint64
+
+	reportsConnection bool
 }
 
 type execution struct {
@@ -38,14 +40,17 @@ type reply struct {
 }
 
 func NewClient(ctx context.Context, conn net.Conn, progress func(string)) (*Client, error) {
-	if err := handshake(ctx, conn, true); err != nil {
+	reports, err := negotiateCapabilities(ctx, conn, true, true)
+	if err != nil {
 		return nil, err
 	}
 	life, cancel := context.WithCancelCause(context.Background())
-	c := &Client{conn: conn, lifetime: life, cancel: cancel, progress: progress}
+	c := &Client{reportsConnection: reports, conn: conn, lifetime: life, cancel: cancel, progress: progress}
 	go c.readReplies()
 	return c, nil
 }
+
+func (c *Client) ReportsDatabaseConnection() bool { return c.reportsConnection }
 
 func (c *Client) Close() error { return c.shutdown(net.ErrClosed) }
 func (c *Client) Closed() bool { return c.lifetime.Err() != nil }

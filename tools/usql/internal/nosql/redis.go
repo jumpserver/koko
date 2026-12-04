@@ -19,6 +19,7 @@ import (
 	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/internal/usqltls"
 )
 
@@ -77,7 +78,7 @@ func redisOptions(u *url.URL) (*redis.Options, bool, error) {
 	if opts.TLSConfig == nil {
 		for _, value := range tlsValues {
 			if value != "" {
-				return nil, false, errors.New("Redis TLS options require a rediss:// URL")
+				return nil, false, fmt.Errorf("%w: Redis TLS options require a rediss:// URL", dbconn.ErrInvalidTLSConfig)
 			}
 		}
 	} else {
@@ -88,28 +89,28 @@ func redisOptions(u *url.URL) (*redis.Options, bool, error) {
 		if value := tlsValues["tls-insecure"]; value != "" {
 			config.InsecureSkipVerify, err = strconv.ParseBool(value)
 			if err != nil {
-				return nil, false, errors.New("invalid Redis tls-insecure option")
+				return nil, false, fmt.Errorf("%w: invalid Redis tls-insecure option", dbconn.ErrInvalidTLSConfig)
 			}
 		}
 		if path := tlsValues["tls-ca"]; path != "" {
 			pem, err := usqltls.ReadFile(path)
 			if err != nil {
-				return nil, false, fmt.Errorf("read Redis CA: %w", err)
+				return nil, false, fmt.Errorf("%w: read Redis CA: %w", dbconn.ErrInvalidCACertificate, err)
 			}
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM(pem) {
-				return nil, false, errors.New("Redis CA file contains no certificates")
+				return nil, false, dbconn.ErrInvalidCACertificate
 			}
 			config.RootCAs = roots
 		}
 		cert, key := tlsValues["tls-cert"], tlsValues["tls-key"]
 		if (cert == "") != (key == "") {
-			return nil, false, errors.New("Redis tls-cert and tls-key must be supplied together")
+			return nil, false, fmt.Errorf("%w: Redis tls-cert and tls-key must be supplied together", dbconn.ErrInvalidClientCertificate)
 		}
 		if cert != "" {
 			pair, err := usqltls.LoadKeyPair(cert, key)
 			if err != nil {
-				return nil, false, fmt.Errorf("load Redis client certificate: %w", err)
+				return nil, false, fmt.Errorf("%w: load Redis client certificate: %w", dbconn.ErrInvalidClientCertificate, err)
 			}
 			config.Certificates = []tls.Certificate{pair}
 		}
@@ -138,6 +139,12 @@ func openRedis(ctx context.Context, u *url.URL, jsonOutput bool) (session, error
 	if clustered {
 		s.connectCluster()
 		err = s.cluster.Ping(ctx).Err()
+		// Retry suppression is required for commands, but the initial PING's
+		// cause is needed to distinguish TLS and authentication failures.
+		var suppressed interface{ noRetryCause() error }
+		if errors.As(err, &suppressed) {
+			err = fmt.Errorf("Redis command failed without retry: %w", suppressed.noRetryCause())
+		}
 	} else {
 		s.connect()
 		err = s.conn.Ping(ctx).Err()
@@ -171,7 +178,14 @@ func (s *redisSession) connectCluster() {
 // detection cannot unwrap it back to an EOF or network timeout.
 type noRedisRetry struct{}
 
-type redisMissingReply struct{ error }
+type redisNoRetryError struct{ cause error }
+
+func (e redisNoRetryError) Error() string {
+	return "Redis command failed without retry: " + e.cause.Error()
+}
+func (e redisNoRetryError) noRetryCause() error { return e.cause }
+
+type redisMissingReply struct{ redisNoRetryError }
 
 func (noRedisRetry) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (noRedisRetry) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -188,7 +202,7 @@ func withoutRedisRetry(err error) error {
 	if errors.As(err, &serverError) && (strings.HasPrefix(err.Error(), "MOVED ") || strings.HasPrefix(err.Error(), "ASK ")) {
 		return err
 	}
-	noRetry := errors.New("Redis command failed without retry: " + err.Error())
+	noRetry := redisNoRetryError{err}
 	if redisReplyMissing(err) {
 		return redisMissingReply{noRetry}
 	}

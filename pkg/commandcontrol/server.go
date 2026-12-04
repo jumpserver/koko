@@ -12,6 +12,8 @@ type Session struct {
 	conn    net.Conn
 	started atomic.Bool
 	queued  []uint64 // Original request IDs, in the order Redis confirmed QUEUED.
+
+	reportsConnection bool
 }
 
 // Accept verifies the inherited peer before Koko announces a ready session.
@@ -22,6 +24,17 @@ func Accept(ctx context.Context, conn net.Conn) (*Session, error) {
 	}
 	return &Session{conn: conn}, nil
 }
+
+// AcceptDatabase negotiates an initial connection result before command processing.
+func AcceptDatabase(ctx context.Context, conn net.Conn) (*Session, error) {
+	reports, err := negotiateCapabilities(ctx, conn, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{conn: conn, reportsConnection: reports}, nil
+}
+
+func (s *Session) ReportsDatabaseConnection() bool { return s.reportsConnection }
 
 func (s *Session) Close() error { return s.conn.Close() }
 
