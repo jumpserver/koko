@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/sshd"
 	"github.com/jumpserver/koko/pkg/webproxy"
 
@@ -76,7 +78,7 @@ func RunForever(confPath string) {
 		var err error
 		recordingRoot := ""
 		if conf.WebProxyRecordingEnabled {
-			recordingRoot = conf.ReplayFolderPath
+			recordingRoot = filepath.Join(conf.DataFolderPath, replay.SessionRecordingsDir)
 		}
 		webProxySrv, err = webproxy.NewServer(
 			conf.WebProxyBindHost,
@@ -99,8 +101,9 @@ func RunForever(confPath string) {
 		appContext: appContext,
 		cancel:     cancel,
 	}
+	recoveryCutoff := time.Now()
 	app.Start()
-	runTasks(jmsService, lionRuntime, chenRuntime)
+	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
 	app.Stop()
 }
@@ -133,9 +136,9 @@ func updateEncryptConfigValue(jmsService *service.JMService) {
 	}
 }
 
-func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime) {
+func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime, recoveryCutoff time.Time) {
 	if config.GetConf().UploadFailedReplay {
-		go uploadRemainReplay(jmsService)
+		go uploadRemainReplay(jmsService, recoveryCutoff, 10*time.Minute)
 	}
 	if config.GetConf().UploadFailedFTPFile {
 		go uploadRemainFTPFile(jmsService)

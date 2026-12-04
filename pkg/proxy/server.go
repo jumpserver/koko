@@ -571,6 +571,7 @@ func (s *Server) GetFilterParser() (*Parser, error) {
 func (s *Server) GetReplayRecorder() *ReplyRecorder {
 	pty := s.UserConn.Pty()
 	info := &ReplyInfo{
+		Session:   s.sessionInfo,
 		Width:     pty.Window.Width,
 		Height:    pty.Window.Height,
 		TimeStamp: time.Now(),

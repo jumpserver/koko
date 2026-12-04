@@ -103,6 +103,7 @@ type Grant struct {
 	terminationOwned   bool // engine must stop database work before remote cleanup
 
 	// Serialized with the cast writes by replayStore.mu.
+	replayPath     string // relative to session_recordings/, set once this grant owns its journal
 	replayOpen     bool
 	replayEpoch    time.Time
 	replaySequence uint64
