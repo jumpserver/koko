@@ -3,18 +3,38 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/event"
 	"github.com/jumpserver/koko/internal/kael/ports"
+	agentruntime "github.com/jumpserver/koko/internal/kael/runtime"
 	"github.com/jumpserver/koko/internal/kael/store"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
 
+func TestPublicDesktopModelFailure(t *testing.T) {
+	for _, reason := range []agentruntime.DesktopModelFailure{agentruntime.DesktopModelToolsUnverified, agentruntime.DesktopModelImageRejected, agentruntime.DesktopModelResponsesUnavailable} {
+		code, detail, stage, next := publicFailure(fmt.Errorf("PRIVATE diagnostic: %w", reason))
+		if code != string(reason) || detail == "" || strings.Contains(detail, "PRIVATE") || stage != "model" || next != "check_model_config" {
+			t.Errorf("unexpected public failure: %s %s %s %s", code, detail, stage, next)
+		}
+	}
+	if code, _, _, _ := publicFailure(agentruntime.DesktopModelFailure("PRIVATE")); code != "run_failed" {
+		t.Errorf("unknown failure code exposed: %s", code)
+	}
+}
+
 func approvalFixture(t *testing.T) (*Service, domain.Principal, *domain.Run, *domain.ToolCall, *domain.Approval) {
+	t.Helper()
+	return approvalFixtureForTool(t, "inspect_resource")
+}
+
+func approvalFixtureForTool(t *testing.T, name string) (*Service, domain.Principal, *domain.Run, *domain.ToolCall, *domain.Approval) {
 	t.Helper()
 	ctx := context.Background()
 	s := &Service{store: store.NewMemory(), bus: event.NewBus(), logger: zap.NewNop(), panelLease: time.Minute, registrationLease: time.Minute}
@@ -28,11 +48,11 @@ func approvalFixture(t *testing.T) (*Service, domain.Principal, *domain.Run, *do
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: []RegistrationDefinition{{Name: "inspect_resource", InputSchema: json.RawMessage(`{"type":"object"}`), Annotations: map[string]any{"readOnlyHint": true}}}})
+	registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: []RegistrationDefinition{{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`), Annotations: map[string]any{"readOnlyHint": true}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := &domain.Run{ID: "run", ConversationID: panel.ConversationID, PanelSessionID: panel.ID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, RegistryRevision: registry.RegistryRevision, State: "running"}
+	run := &domain.Run{ID: "run", Profile: "workspace", ConversationID: panel.ConversationID, PanelSessionID: panel.ID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, RegistryRevision: registry.RegistryRevision, State: "running"}
 	if err = s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.CreateRun(run) }); err != nil {
 		t.Fatal(err)
 	}

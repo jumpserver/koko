@@ -40,9 +40,54 @@ func TestCompatibleCodexVersion(t *testing.T) {
 	}
 }
 
+func TestScreenReceiptReplay(t *testing.T) {
+	// The fifth image evicts the first. Replay every call, then retry the
+	// oldest write under a new ID to cover both forms of redelivery.
+	var events []rpcMessage
+	for i := 0; i < 10; i++ {
+		frame := i % 5
+		events = append(events, toolEvent(i+1, fmt.Sprint(frame), "write", fmt.Sprintf(`{"value":%d}`, frame)))
+	}
+	events = append(events, toolEvent(11, "new-call", "write", `{"value":0}`))
+	session, output := testSession(append(events, completedEvents()...))
+	calls := 0
+	_, err := runTurn(context.Background(), session, "turn", Input{}, testContracts(t, false), callbacksFor(func(_ context.Context, _ domain.Registration, args json.RawMessage, _ int64) (ToolObservation, error) {
+		calls++
+		return ToolObservation{Status: "success", Risk: "write", Result: args, Image: &model.ContentPart{Type: "image", MediaType: "image/png", Data: "aW1hZ2U="}}, nil
+	}))
+	if err != nil || calls != 5 {
+		t.Fatalf("executed %d calls: %v", calls, err)
+	}
+	var replies [11]toolReply
+	decoder := json.NewDecoder(output)
+	for i := range replies {
+		var response struct{ Result toolReply }
+		if err := decoder.Decode(&response); err != nil {
+			t.Fatal(err)
+		}
+		replies[i] = response.Result
+	}
+	for i := 0; i < 5; i++ {
+		if !replies[i].Success || len(replies[i].Content) != 2 || replies[i].Content[1]["type"] != "inputImage" {
+			t.Fatalf("missing original screen for call %d", i)
+		}
+		if i > 0 && !reflect.DeepEqual(replies[i], replies[i+5]) {
+			t.Fatalf("retained screen changed on replay of call %d", i)
+		}
+	}
+	expired := replies[5]
+	if !expired.Success || len(expired.Content) != 2 || !reflect.DeepEqual(expired.Content[0], replies[0].Content[0]) || expired.Content[1]["type"] != "inputText" || !strings.Contains(fmt.Sprint(expired.Content[1]["text"]), "desktop_read_screen") {
+		t.Fatalf("old action receipt lost its outcome or capture instruction: %+v", expired)
+	}
+	if replies[10].Success || !strings.Contains(fmt.Sprint(replies[10].Content), "Duplicate write blocked") {
+		t.Fatalf("old action was accepted under a different call ID: %+v", replies[10])
+	}
+}
+
 // Runs an actual compatible Codex executable against a local Responses fixture.
 // No real model request or external API credential is used.
 func TestCodexAppServerIntegration(t *testing.T) {
+	const screenPNG = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPIXnIOK2IYWhIAf7p3QRyuQkYAAAAASUVORK5CYII="
 	binary := os.Getenv("KAEL_TEST_CODEX")
 	if binary == "" {
 		t.Skip("set KAEL_TEST_CODEX to a compatible Codex binary for the protocol integration test")
@@ -71,7 +116,7 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		for _, raw := range body["tools"].([]any) {
 			tool := raw.(map[string]any)
 			name, _ := tool["name"].(string)
-			if name != "kael_inspect" && name != "update_plan" && name != "request_user_input" && name != "skills" {
+			if name != "kael_inspect" && name != "kael_desktop_read_screen" && name != "update_plan" && name != "request_user_input" && name != "skills" {
 				t.Errorf("unexpected environment tool: %v", tool["name"])
 			}
 		}
@@ -108,8 +153,19 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		if preference < 0 || !strings.HasPrefix(string(encodedInput)[preference:], "Luna response language: "+expectedLanguage) {
 			t.Errorf("model request is missing the current response language: %s", expectedLanguage)
 		}
-		if n%2 == 0 && !strings.Contains(string(encodedInput), "healthy") {
-			t.Error("tool receipt was not returned to the model")
+		if n%2 == 0 {
+			last, _ := currentInput[len(currentInput)-1].(map[string]any)
+			if last["type"] != "function_call_output" || last["call_id"] != fmt.Sprintf("call_%d", n-1) {
+				t.Error("missing the current tool receipt")
+			}
+			if n == 2 {
+				parts, _ := json.Marshal(last["output"])
+				if !strings.Contains(string(parts), "frame_id") || !strings.Contains(string(parts), `"type":"input_image"`) || !strings.Contains(string(parts), "data:image/") {
+					t.Error("desktop receipt needs both frame metadata and model image input")
+				}
+			} else if text, ok := last["output"].(string); !ok || !strings.Contains(text, "healthy") {
+				t.Error("ordinary tool receipt was not returned as text")
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		emit := func(kind string, value map[string]any) {
@@ -123,7 +179,11 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		emit("response.created", map[string]any{"response": base})
 		var item map[string]any
 		if n%2 == 1 {
-			item = map[string]any{"id": fmt.Sprintf("fc_%d", n), "type": "function_call", "name": "kael_inspect", "call_id": fmt.Sprintf("call_%d", n), "arguments": "{}", "status": "completed"}
+			name := "kael_inspect"
+			if n == 1 {
+				name = "kael_desktop_read_screen"
+			}
+			item = map[string]any{"id": fmt.Sprintf("fc_%d", n), "type": "function_call", "name": name, "call_id": fmt.Sprintf("call_%d", n), "arguments": "{}", "status": "completed"}
 			emit("response.output_item.added", map[string]any{"output_index": 0, "item": item})
 			emit("response.output_item.done", map[string]any{"output_index": 0, "item": item})
 		} else {
@@ -148,12 +208,21 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	}
 	defer harness.Close()
 	input := Input{Run: domain.Run{SubjectID: "user", OrganizationID: "org", ConversationID: "conversation", PanelSessionID: "panel"}, OutputMessageID: "out-1", Messages: []domain.Message{{ID: "in-1", Role: "user", Content: "Inspect the service and verify health."}}, Registrations: []domain.Registration{{ID: "registration", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`), AnnotationsJSON: json.RawMessage(`{"readOnlyHint":true}`)}}}
+	screen := input.Registrations[0]
+	screen.ID, screen.Name = "screen", "desktop_read_screen"
+	input.Registrations = append(input.Registrations, screen)
 	calls := 0
 	input.Context = &domain.ContextSnapshot{Data: json.RawMessage(`{"response_language":"zh"}`)}
 	output := ""
 	callbacks := Callbacks{ModelStarted: func(int, model.Info) error { return nil }, ModelCompleted: func(int, model.Result, time.Duration) error { return nil }, MessageDelta: func(text string) error { output += text; return nil }, CallTool: func(_ context.Context, reg domain.Registration, args json.RawMessage, _ int64) (ToolObservation, error) {
 		calls++
-		if reg.ID != "registration" || string(args) != "{}" {
+		if string(args) != "{}" {
+			t.Error("lost tool binding")
+		}
+		if reg.ID == "screen" {
+			return ToolObservation{Status: "success", Result: json.RawMessage(`{"frame_id":"frame-1"}`), Image: &model.ContentPart{Type: "image", MediaType: "image/png", Data: screenPNG}}, nil
+		}
+		if reg.ID != "registration" {
 			t.Error("lost tool binding")
 		}
 		return ToolObservation{Status: "success", Result: json.RawMessage(`{"healthy":true}`)}, nil

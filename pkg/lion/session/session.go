@@ -47,17 +47,31 @@ const (
 )
 
 func (s TunnelSession) GuaConfiguration() guacd.Configuration {
+	conf, _ := s.DesktopConfiguration()
+	return conf
+}
+
+// ComputerUse describes how the connected desktop accepts text. Input permissions
+// continue to come from the session's existing action and clipboard policies.
+type ComputerUse struct {
+	TextInput string `json:"text_input"`
+}
+
+func (s TunnelSession) DesktopConfiguration() (guacd.Configuration, ComputerUse) {
+	clipboard := ComputerUse{TextInput: "clipboard"}
+	keys := ComputerUse{TextInput: "keys"}
 	if s.AppletOpts != nil {
-		return s.configurationRemoteAppRDP()
+		return s.configurationRemoteAppRDP(), clipboard
 	}
 	if s.VirtualAppOpts != nil {
-		return s.configurationVirtualApp()
+		return s.configurationVirtualApp(), keys
 	}
 	switch s.Protocol {
 	case vnc:
-		return s.configurationVNC()
+		// The standard RFB clipboard cannot represent arbitrary Unicode text.
+		return s.configurationVNC(), keys
 	default:
-		return s.configurationRDP()
+		return s.configurationRDP(), clipboard
 	}
 }
 

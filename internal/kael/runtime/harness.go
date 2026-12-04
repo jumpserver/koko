@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -22,6 +23,8 @@ import (
 const modelRequestMaxRetries = 2
 
 type ToolObservation struct {
+	// Image is resolved by the service for the authenticated tool call.
+	Image      *model.ContentPart
 	ToolCallID string
 	Status     string
 	Result     json.RawMessage
@@ -39,6 +42,7 @@ type Input struct {
 	Registrations       []domain.Registration
 	Artifacts           map[string][]model.ContentPart
 	OutputMessageID     string
+	toolCallLimit       int // Lower dynamic-call limit for a synthetic capability check.
 }
 
 type Callbacks struct {
@@ -109,6 +113,10 @@ func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoa
 	if err = os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
+	return newHarnessInstance(resolved, root, loader)
+}
+
+func newHarnessInstance(binary, root string, loader model.ConfigLoader) (*Harness, error) {
 	directory, err := os.MkdirTemp(root, "instance-")
 	if err != nil {
 		return nil, err
@@ -117,7 +125,7 @@ func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoa
 	// may intentionally keep Chat AI disabled until an administrator configures
 	// the model in the UI. Load and validate it in Execute so Kael stays healthy
 	// and picks up the first valid configuration without a restart.
-	h := &Harness{binary: resolved, root: directory, loader: loader, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
+	h := &Harness{binary: binary, root: directory, loader: loader, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
 	go h.reap()
 	return h, nil
 }
@@ -167,13 +175,15 @@ func parseCodexVersion(version string) ([3]uint64, bool) {
 	return parsed, true
 }
 
+var errConfigResponsesUnavailable = errors.New("Codex requires Responses API; the DeepSeek Chat Completions adapter has been removed")
+
 func validateConfig(config model.Config) error {
 	parsed, err := url.Parse(config.BaseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || strings.TrimSpace(config.Model) == "" || strings.TrimSpace(config.APIKey) == "" {
 		return fmt.Errorf("Codex requires a Responses endpoint, model and API key in TerminalConfig")
 	}
 	if config.Provider == "deepseek" || config.Provider == "deep-seek" {
-		return fmt.Errorf("Codex requires Responses API; the DeepSeek Chat Completions adapter has been removed")
+		return errConfigResponsesUnavailable
 	}
 	if config.Proxy != "" {
 		u, e := url.Parse(config.Proxy)
@@ -348,6 +358,8 @@ code_mode_host = false
 apps = false
 browser_use = false
 computer_use = false
+view_image = false
+goals = false
 hooks = false
 remote_plugin = false
 skill_search = false

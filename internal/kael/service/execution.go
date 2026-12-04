@@ -513,6 +513,9 @@ func (s *Service) dispatchToolCall(ctx context.Context, run *domain.Run, call *d
 }
 
 func (s *Service) waitToolResult(ctx context.Context, run *domain.Run, call *domain.ToolCall) (agentruntime.ToolObservation, error) {
+	if desktopTool(run, call) {
+		defer s.desktopScreens.remove(call.ID)
+	}
 	wait := s.toolResultTimeout
 	if wait <= 0 {
 		wait = 45 * time.Second
@@ -526,7 +529,7 @@ func (s *Service) waitToolResult(ctx context.Context, run *domain.Run, call *dom
 	for {
 		result, err := s.latestToolResult(ctx, call.ID)
 		if err == nil && result.Done {
-			return agentruntime.ToolObservation{ToolCallID: call.ID, Status: result.Status, Result: result.Result, Error: result.ErrorJSON}, nil
+			return s.panelToolObservation(run, call, result), nil
 		}
 		if err != nil && !errors.Is(err, ports.ErrNotFound) {
 			return agentruntime.ToolObservation{}, err
@@ -561,7 +564,7 @@ func (s *Service) expireToolWait(ctx context.Context, run *domain.Run, call *dom
 	err := s.store.Transaction(ctx, func(tx ports.Tx) error {
 		latest, err := tx.LatestToolResult(call.ID)
 		if err == nil && latest.Done {
-			observation = agentruntime.ToolObservation{ToolCallID: call.ID, Status: latest.Status, Result: latest.Result, Error: latest.ErrorJSON}
+			observation = s.panelToolObservation(run, call, latest)
 			return nil
 		}
 		if err != nil && !errors.Is(err, ports.ErrNotFound) {
@@ -854,6 +857,9 @@ func (s *Service) SubmitToolResult(ctx context.Context, principal domain.Princip
 		}
 		if run.State != "waiting_capability" || call.State != "dispatched" && call.State != "running" {
 			return serviceError(Conflict, "tool_result_not_dispatchable", "tool call is not accepting results", nil)
+		}
+		if err = s.validateScreenReceipt(run, call, request); err != nil {
+			return err
 		}
 		result = &domain.ToolResult{ID: uuid.NewString(), ToolCallID: id, RunID: run.ID, PanelSessionID: call.PanelSessionID, Sequence: request.Sequence, Done: request.Done, Status: request.Status, Result: append(json.RawMessage(nil), request.Result...), ErrorJSON: append(json.RawMessage(nil), request.Error...), PayloadDigest: digest, ExecutorAuditReference: bounded(request.ExecutorAuditReference, 512), CreatedAt: now}
 		if err = tx.CreateToolResult(result); err != nil {

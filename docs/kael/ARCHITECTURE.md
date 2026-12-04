@@ -81,6 +81,12 @@ Core TerminalConfig 的 `CHAT_AI_*` 是模型配置与凭据来源。每次 Run 
 
 业务工具以 `kael_` 安全别名暴露为 dynamic tools。Kael 校验 thread、turn、Registration 与输入输出 schema，再进入业务审批和执行通道。相同 callId 的相同重投复用回执，修改参数则失败；同一 turn 内相同写操作不自动重复执行。Service 调用使用执行端解析的实际 Operation 风险，允许重复只读查询；Core 写入的去重摘要不包含 `progress`、`action` 等展示文案。成功的 final-result 工具之后拒绝后续业务工具并要求模型总结。
 
+Luna 的 `desktop_read_screen` 和 `desktop_act` 操作用户发起请求时绑定的图形会话。Panel 将截图上传到对应工具调用，再提交含 `frame_ref`、`frame_id`、宽高的回执。Kael 校验绑定和尺寸，将截图作为同一工具结果的图像输入发送给模型。Kael Journal 只保存回执元数据。Harness 在单个 turn 的重投缓存中保留最近四张截图。更早的调用重投时返回原结果和重新读屏提示，已经执行的动作不会再次分发。
+
+在已连接的桌面窗格打开工作区助手，选择「检查桌面模型」，可以验证当前模型和网关是否支持桌面工具。Kael 使用独立的临时会话，生成带随机六位数和输入框的测试图。模型须读图、点中输入框、输入图中的数字，并读出结果图上新出现的确认码。整个检查只使用合成图片和模拟输入，用户桌面与聊天历史不参与。每次点击都检查当前配置，限时两分钟。
+
+如果提示未调用工具，检查模型和网关是否启用了自定义函数调用。如果未识别测试图，检查模型的视觉输入能力，以及网关能否将 `function_call_output` 中的 `input_image` 原样送达模型。配置凭据、限流和超时有单独提示。通过表示本次工具和图片传输校验成功，桌面上的控件定位精度取决于模型和画面。
+
 未集成的问询表单返回空答案，提示模型在普通对话中提问；未知 host request 拒绝执行。子进程 stderr 不直接进入业务错误或日志。
 
 ### 上下文与会话复用
@@ -104,7 +110,7 @@ Context 是不可信数据，不构成权限或指令。`response_language` 只�
 | `platform.asset` | `general` | 资产、节点、平台等只读操作 |
 | `platform.session_audit` | `general` | 会话、命令、登录、访问、操作及工单审计只读操作 |
 | `platform.ops` | `general` | 作业、任务、组件与终端健康只读操作 |
-| `workspace` | `capability` | Luna 工作区、授权资产连接及委派终端任务 |
+| `workspace` | `capability` | Luna 工作区、授权资产连接、当前图形会话操作及委派终端任务 |
 | `terminal` | `capability` | 已连接资源的终端能力 |
 | `file` | `capability` | 已连接文件会话能力 |
 | `sql` | `capability` | SQL 编辑器上下文和草稿 proposal |
@@ -147,6 +153,7 @@ Service 写操作必须经过独立 Approval，不受 Panel 的 never 模式豁�
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/bootstrap`、`/assistants`、`/runtime-profiles` | 协议、功能、限制和可用 Profile |
+| POST | `/desktop-model-check` | 验证当前模型的桌面工具与图片回传能力，返回 `code`。需要 Chat AI 权限，并发检查返回 429 |
 | GET / POST | `/conversations` | 列表、创建 |
 | GET / PATCH / DELETE | `/conversations/{id}` | 详情、修改、软删除 |
 | GET / POST | `/conversations/{id}/messages` | 历史、创建用户消息 |
@@ -165,6 +172,7 @@ Service 写操作必须经过独立 Approval，不受 Panel 的 never 模式豁�
 | POST | `/runs` | 创建 Run |
 | GET | `/runs/{id}` | 运行详情 |
 | POST | `/runs/{id}/cancel`、`/runs/{id}/resume` | 取消、受限恢复 |
+| POST | `/tool-calls/{id}/screen` | 上传当前桌面工具调用的 PNG 或 JPEG，返回 `frame_ref` |
 | POST | `/tool-calls/{id}/results` | 提交工具回执 |
 | GET | `/approvals/{id}` | 审批详情 |
 | POST | `/approvals/{id}/decisions` | 批准或拒绝 |
@@ -260,6 +268,7 @@ Kael 不直接连接业务数据库。首次通过 BootstrapToken 注册 `kael` 
 | Registration / 单 turn 工具请求 | 64 / 128 |
 | 工具参数 / 结果 / Event payload | 128 KiB / 128 KiB / 256 KiB |
 | 单 Artifact / 提取文本 / 图片像素 | 20 MiB / 40 KiB / 4000 万像素 |
+| 单张桌面截图 / 进程内上传缓存 | 1 MiB、400 万像素 / 最多 16 张、有效期 2 分钟 |
 | Panel / Registration lease | 默认 2 分钟 |
 | Approval / Delivery 保留 | 默认 10 分钟 / 24 小时 |
 

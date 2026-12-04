@@ -162,7 +162,11 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 		return
 	}
-	p, _ := json.Marshal(tunnelSession)
+	conf, computerUse := tunnelSession.DesktopConfiguration()
+	p, _ := json.Marshal(struct {
+		session.TunnelSession
+		ComputerUse session.ComputerUse `json:"computer_use"`
+	}{tunnelSession, computerUse})
 	ins := NewJmsEventInstruction("session", string(p))
 	if err = ws.WriteMessage(websocket.TextMessage, []byte(ins.String())); err != nil {
 		logger.Errorf("Write session message err: %+v", err)
@@ -197,7 +201,6 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 
 	info := g.getClientInfo(ctx, tunnelSession.AuthInfo)
 
-	conf := tunnelSession.GuaConfiguration()
 	for argName, argValue := range info.ExtraConfig() {
 		conf.SetParameter(argName, argValue)
 	}

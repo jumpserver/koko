@@ -8,6 +8,7 @@ import (
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
 	"github.com/jumpserver/koko/internal/kael/ports"
+	agentruntime "github.com/jumpserver/koko/internal/kael/runtime"
 )
 
 func publicFailure(err error) (code, detail, stage, next string) {
@@ -15,6 +16,17 @@ func publicFailure(err error) (code, detail, stage, next string) {
 		return "storage_capacity_exceeded", "Local AI history storage is full or disk space is low. Free space before retrying.", "preparing", "contact_admin"
 	}
 	code, detail, next = "run_failed", "The request stopped before completion. Review the completed steps before continuing.", "contact_admin"
+	var desktopFailure agentruntime.DesktopModelFailure
+	if errors.As(err, &desktopFailure) {
+		switch desktopFailure {
+		case agentruntime.DesktopModelToolsUnverified:
+			return string(desktopFailure), "The model service rejected custom tools used by this desktop session.", "model", "check_model_config"
+		case agentruntime.DesktopModelImageRejected:
+			return string(desktopFailure), "The model service rejected the desktop screenshot returned by the tool.", "model", "check_model_config"
+		case agentruntime.DesktopModelResponsesUnavailable:
+			return string(desktopFailure), "The configured model service does not support the Responses endpoint used by this desktop session.", "model", "check_model_config"
+		}
+	}
 	var providerErr *model.ProviderError
 	if errors.As(err, &providerErr) {
 		stage = "model"

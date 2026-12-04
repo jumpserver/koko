@@ -166,6 +166,67 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 	}
 }
 
+func TestDesktopTurnClassifiesOnlyExplicitModelRefusals(t *testing.T) {
+	reg := domain.Registration{ID: "read", Name: "desktop_read_screen", PanelSessionID: "panel", BindingKind: "panel", InputSchema: json.RawMessage(`{"type":"object"}`)}
+	registered, _, err := compileTools([]domain.Registration{reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, message, setup string
+		image                bool
+		want                 DesktopModelFailure
+	}{
+		{"custom-tools", `unexpected status 400 Bad Request: {"error":{"message":"This model does not support function calling", "debug":"PRIVATE"}}`, "", false, DesktopModelToolsUnverified},
+		{"tools-parameter", `unexpected status 422: {"error":{"code":"unsupported_parameter","param":"tools","message":"PRIVATE"}}`, "", false, DesktopModelToolsUnverified},
+		{"quoted-tools", `This model does not support the 'tools' parameter.`, "", false, DesktopModelToolsUnverified},
+		{"route-not-found", `unexpected status 404: Cannot POST /v1/responses, url: https://PRIVATE/v1/responses`, "", false, DesktopModelResponsesUnavailable},
+		{"responses-api", `The Responses API is not supported by this provider`, "", false, DesktopModelResponsesUnavailable},
+		{"image-type", `unexpected status 400: {"error":{"message":"Invalid value: 'input_image'. Supported values are: 'input_text'."}}`, "", true, DesktopModelImageRejected},
+		{"image-model", `unexpected status 422: This model does not support image input`, "", true, DesktopModelImageRejected},
+		{"before-image", `unexpected status 422: This model does not support image input`, "", false, ""},
+		{"plain-bad-request", `unexpected status 400: Bad request, url: https://PRIVATE/v1/responses`, "", true, ""},
+		{"model-not-found", `unexpected status 404: {"error":{"message":"No such model","code":"model_not_found"}}, url: https://PRIVATE/v1/responses`, "", false, ""},
+		{"unauthorized", `unexpected status 401: custom tools not supported`, "", false, ""},
+		{"forbidden", `unexpected status 403: Unsupported parameter: tools`, "", false, ""},
+		{"rate-limit", `unexpected status 429: images are not supported`, "", true, ""},
+		{"transport", `connection reset by peer; images are not supported`, "", true, ""},
+		{"unrelated-json", `unexpected status 400: {"error":{"message":"bad request"},"debug":"images are not supported"}`, "", true, ""},
+		{"invalid-schema", `unexpected status 400: Invalid schema for function tools`, "", false, ""},
+		{"nested-tool-field", `unexpected status 400: Unsupported parameter: tools[0].strict`, "", false, ""},
+		{"no-target", `unexpected status 400: tools are not supported`, "no-target", false, ""},
+		{"terminal", `unexpected status 400: tools are not supported`, "terminal", false, ""},
+		{"no-registered-tool", `unexpected status 400: tools are not supported`, "no-tool", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := Input{Run: domain.Run{Profile: "workspace", PanelSessionID: "panel"}, Context: &domain.ContextSnapshot{Data: json.RawMessage(`{"desktop_target":{"pane_id":"pane","session_id":"session"}}`)}}
+			contracts := registered
+			switch tc.setup {
+			case "terminal":
+				input.Run.Profile = "terminal"
+			case "no-target":
+				input.Context = nil
+			case "no-tool":
+				contracts = nil
+			}
+			var events []rpcMessage
+			if tc.image {
+				events = append(events, toolEvent(1, "screen", "desktop_read_screen", `{}`))
+			}
+			failure := turnError{Info: json.RawMessage(`"other"`), Message: tc.message}
+			events = append(events, event("turn/completed", map[string]any{"turn": map[string]any{"id": "turn", "status": "failed", "error": failure}}))
+			session, _ := testSession(events)
+			_, got := runTurn(context.Background(), session, "turn", input, contracts, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+				return ToolObservation{Status: "success", Image: &model.ContentPart{MediaType: "image/png", Data: "PRIVATE"}}, nil
+			}))
+			var reason DesktopModelFailure
+			if got == nil || strings.Contains(got.Error(), "PRIVATE") || errors.As(got, &reason) != (tc.want != "") || reason != tc.want {
+				t.Errorf("got error %v, want desktop reason %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHistoryAndConfigurationBoundaries(t *testing.T) {
 	before := []historyEntry{{ID: "a", Role: "user", Content: "question"}, {ID: "b", Role: "assistant", Content: "answer"}}
 	after := append(append([]historyEntry{}, before...), historyEntry{ID: "c", Role: "user", Content: "continue"})

@@ -33,6 +33,34 @@ type turnError struct {
 	AdditionalDetails string          `json:"additionalDetails"`
 }
 
+// DesktopModelFailure exposes a stable reason without retaining the upstream response.
+type DesktopModelFailure string
+
+const (
+	DesktopModelToolsUnverified      DesktopModelFailure = "desktop_model_tools_unverified"
+	DesktopModelImageRejected        DesktopModelFailure = "desktop_model_image_rejected"
+	DesktopModelResponsesUnavailable DesktopModelFailure = "desktop_model_responses_unavailable"
+)
+
+func (e DesktopModelFailure) Error() string { return string(e) }
+
+func desktopTurn(input Input, contracts map[string]toolContract) bool {
+	if input.Run.Profile != "workspace" || input.Context == nil || input.Run.PanelSessionID == "" {
+		return false
+	}
+	read := contracts["kael_desktop_read_screen"].registration
+	if read.BindingKind != "panel" || read.PanelSessionID != input.Run.PanelSessionID {
+		return false
+	}
+	var snapshot struct {
+		Target struct {
+			PaneID    string `json:"pane_id"`
+			SessionID string `json:"session_id"`
+		} `json:"desktop_target"`
+	}
+	return json.Unmarshal(input.Context.Data, &snapshot) == nil && snapshot.Target.PaneID != "" && snapshot.Target.SessionID != ""
+}
+
 type turnEvent struct {
 	ThreadID  string          `json:"threadId"`
 	TurnID    string          `json:"turnId"`
@@ -62,6 +90,11 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 	texts := map[string]string{}
 	lastItem := ""
 	receipts := map[string]toolReceipt{}
+	// Each incoming screenshot is limited to 1 MiB before base64 encoding.
+	// Keep older call IDs for deduplication without retaining the whole desktop history.
+	const retainedScreenReplies = 4
+	var screenReplies []string
+	desktopImageSent := false
 	writes := map[string]bool{}
 	calls := 0
 	finalResult := false
@@ -136,7 +169,11 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 			if calls > domain.MaxToolCalls {
 				return completion, fmt.Errorf("Codex tool call budget exhausted")
 			}
+			if input.toolCallLimit > 0 && calls > input.toolCallLimit {
+				return completion, errDesktopProbeDone
+			}
 			reply := replyText("Tool is unavailable in this run's registered capability snapshot.", false)
+			var screen *model.ContentPart
 			if contract, ok := contracts[e.Tool]; ok {
 				arguments, validationErr := canonicalArguments(e.Arguments)
 				if validationErr == nil {
@@ -187,12 +224,34 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 							return completion, fmt.Errorf("tool result exceeds runtime size limit")
 						}
 						reply = replyText(string(raw), observation.Status == "success")
+						if reply.Success {
+							screen = observation.Image
+						}
 					}
 				}
+			}
+			if screen != nil {
+				if len(screenReplies) == retainedScreenReplies {
+					oldest := screenReplies[0]
+					receipt := receipts[oldest]
+					receipt.reply.Content = []map[string]any{
+						receipt.reply.Content[0],
+						{"type": "inputText", "text": "The screenshot for this completed call expired. Use desktop_read_screen before taking another action."},
+					}
+					receipts[oldest] = receipt
+					screenReplies = screenReplies[1:]
+				}
+				reply.Content = append(reply.Content, map[string]any{
+					"type": "inputImage", "imageUrl": "data:" + screen.MediaType + ";base64," + screen.Data,
+				})
+				screenReplies = append(screenReplies, e.CallID)
 			}
 			receipts[e.CallID] = toolReceipt{fingerprint: fingerprint, reply: reply}
 			if err = session.process.write(map[string]any{"id": msg.ID, "result": reply}); err != nil {
 				return completion, err
+			}
+			if screen != nil && (e.Tool == "kael_desktop_read_screen" || e.Tool == "kael_desktop_act") {
+				desktopImageSent = true
 			}
 			continue
 		}
@@ -227,7 +286,7 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 				return completion, context.Canceled
 			}
 			if e.Turn.Status != "completed" {
-				return completion, codexFailure(e.Turn.Error)
+				return completion, codexFailure(e.Turn.Error, desktopTurn(input, contracts), desktopImageSent)
 			}
 			if strings.TrimSpace(completion.Answer) == "" {
 				return completion, &model.ProviderError{Kind: model.ErrorInvalidOutput, Message: "Codex completed without an answer"}
@@ -245,7 +304,50 @@ var codexErrorName = regexp.MustCompile(`^[a-z][a-zA-Z0-9]{0,63}$`)
 var codexHTTPStatus = regexp.MustCompile(`^unexpected status ([1-5][0-9]{2})\b`)
 var transportCause = regexp.MustCompile(`(?i)\b(connection reset by peer|connection refused|broken pipe|unexpected eof|timed out|timeout|dns error|certificate verify failed|stream closed before response\.completed)\b`)
 
-func codexFailure(failure turnError) error {
+// Match an explicit refusal of the feature. An HTTP status or the occurrence of
+// a feature name in an unrelated error or request URL provides no such evidence.
+func unsupportedFeature(feature string) *regexp.Regexp {
+	const refusal = `(?:not supported|unsupported|not implemented|not allowed)`
+	return regexp.MustCompile(`(?i)(?:\b(?:does not support|doesn't support|cannot accept|unsupported(?: (?:parameter|value|type|content type))?)[ :]+(?:the )?['"\x60]?` + feature + `(?:$|[\s'"\x60,:;!?)]|\.(?:\s|$))|` + feature + `['"\x60]? (?:is |are )?(?:currently )?` + refusal + `\b)`)
+}
+
+var desktopToolsRefused = unsupportedFeature(`\b(?:(?:custom |function )?tools?|tool calling|function calling)`)
+var desktopImageRefused = unsupportedFeature(`\b(?:input[_ ]images?|image[_ ]inputs?|image_url|images?|vision)`)
+var responsesRefused = unsupportedFeature(`(?:\bresponses (?:api|endpoint)|(?:/v1)?/responses)`)
+var responsesRouteMissing = regexp.MustCompile(`(?i)(?:\bcannot post (?:/v1)?/responses\b|(?:/v1)?/responses['"]? (?:endpoint )?(?:not found|does not exist)|\bunknown (?:endpoint|route)[: ]+['"]?(?:post )?(?:/v1)?/responses\b)`)
+var imageValueRejected = regexp.MustCompile(`(?i)\binvalid (?:value|content type)[: ]+['"\x60]input_image['"\x60]`)
+
+func desktopRefusal(text string, status int, imageSent bool) DesktopModelFailure {
+	// Codex appends the request URL after the body of unexpected-status errors.
+	text, _, _ = strings.Cut(text, ", url:")
+	text = bounded(text, 16384)
+	var code, param string
+	if start := strings.IndexByte(text, '{'); start >= 0 {
+		var body struct {
+			Error struct{ Message, Code, Param string } `json:"error"`
+		}
+		if json.NewDecoder(strings.NewReader(text[start:])).Decode(&body) == nil {
+			text, code, param = body.Error.Message, body.Error.Code, body.Error.Param
+		} else {
+			text = text[:start]
+		}
+	}
+	if responsesRefused.MatchString(text) || responsesRouteMissing.MatchString(text) {
+		return DesktopModelResponsesUnavailable
+	}
+	if status == 404 || status == 405 || status == 501 {
+		return ""
+	}
+	if imageSent && (desktopImageRefused.MatchString(text) || imageValueRejected.MatchString(text) || code == "invalid_image" || code == "invalid_image_format" || code == "unsupported_image_media_type") {
+		return DesktopModelImageRejected
+	}
+	if desktopToolsRefused.MatchString(text) || (param == "tools" && (code == "unsupported_parameter" || code == "unknown_parameter")) {
+		return DesktopModelToolsUnverified
+	}
+	return ""
+}
+
+func codexFailure(failure turnError, desktop, imageSent bool) error {
 	// Codex uses either a string or a single tagged object for codexErrorInfo.
 	var name string
 	var status int
@@ -266,6 +368,10 @@ func codexFailure(failure turnError) error {
 	if status == 0 {
 		if match := codexHTTPStatus.FindStringSubmatch(failure.Message); match != nil {
 			status, _ = strconv.Atoi(match[1])
+		} else if desktop {
+			if match := codexHTTPStatus.FindStringSubmatch(failure.AdditionalDetails); match != nil {
+				status, _ = strconv.Atoi(match[1])
+			}
 		}
 	}
 	message := "Codex agent turn failed: " + name
@@ -280,6 +386,17 @@ func codexFailure(failure turnError) error {
 	}
 	if cause != "" {
 		message += ": " + strings.ToLower(cause)
+	}
+	upstreamRejection := status != 0 || name == "other" || name == "badRequest" || name == "invalidRequest" || name == "unknown"
+	if desktop && upstreamRejection && cause == "" && name != "usageLimitExceeded" && name != "contextWindowExceeded" {
+		switch status {
+		case 0, 400, 404, 405, 415, 422, 501:
+			for _, text := range []string{failure.Message, failure.AdditionalDetails} {
+				if reason := desktopRefusal(text, status, imageSent); reason != "" {
+					return reason
+				}
+			}
+		}
 	}
 	kind := model.ErrorUnavailable
 	switch {
