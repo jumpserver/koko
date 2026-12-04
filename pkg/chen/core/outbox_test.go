@@ -111,10 +111,10 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 		t.Fatalf("recovered %d entries: %v", len(files), err)
 	}
 	entry, err := readEnvelope(files[0])
-	if err != nil || entry.Replay == nil || entry.Replay.replayKey != req.replayKey {
+	if err != nil || entry.Replay == nil || *entry.Replay != *req {
 		t.Fatal(entry.Replay, err)
 	}
-	dir, err := p.replays.prepare(entry.Replay.replayKey)
+	dir, err := p.replays.prepare(entry.Replay)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +136,8 @@ func TestLegacyReplayKeepsV3OnRetry(t *testing.T) {
 	if err = os.WriteFile(source, []byte(journal), 0600); err != nil {
 		t.Fatal(err)
 	}
-	req := &replayRequest{replayKey: replayKey{SessionID: id, Path: id + ".cast.gz"}}
-	archive, err := store.prepare(req.replayKey)
+	req := &replayRequest{SessionID: id, Path: id + ".cast.gz"}
+	archive, err := store.prepare(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,11 +225,16 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 	const id = "session"
 	const archive = id + ".cast.gz"
 	const day = "2024-12-31"
+	const recording = "session_recordings/" + day + "/" + id
 	locations := map[string]string{
-		archive:                                filepath.Join(store.legacyDir, archive),
-		"session_recordings/" + day + "/" + id: filepath.Join(store.recordingsDir, day, id),
+		archive:   filepath.Join(store.legacyDir, archive),
+		recording: filepath.Join(store.recordingsDir, day, id),
 	}
-	if err := spool.put(envelope{Replay: &replayRequest{replayKey: replayKey{SessionID: id}, Uploaded: true, Size: 123}}); err != nil {
+	if err := spool.put(envelope{Replay: &replayRequest{SessionID: id, Uploaded: true, Size: 123}}); err != nil {
+		t.Fatal(err)
+	}
+	// A checkpoint with the wrong session ID must not claim the V5 recording.
+	if err := spool.write("mismatched.json", envelope{Replay: &replayRequest{SessionID: "other", Path: recording}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(locations[archive], nil, 0600); err != nil {
@@ -245,12 +250,18 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 		t.Fatal(err)
 	}
 	files, err := filepath.Glob(filepath.Join(spool.dir, "*.json"))
-	if err != nil || len(files) != len(locations) {
+	if err != nil || len(files) != len(locations)+1 {
 		t.Fatalf("outbox entries %v: %v", files, err)
 	}
 	got := map[string]*replayRequest{}
 	for _, file := range files {
 		entry, err := readEnvelope(file)
+		if filepath.Base(file) == "mismatched.json" {
+			if !errors.Is(err, errInvalidReplayPath) {
+				t.Fatal("accepted a path belonging to another session", err)
+			}
+			continue
+		}
 		if err != nil || entry.Replay == nil {
 			t.Fatal(file, err)
 		}
@@ -267,7 +278,7 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 		if _, err = os.Stat(path); err != nil {
 			t.Fatal("another cleanup removed this replay", path, err)
 		}
-		if err = store.remove(req.replayKey); err != nil {
+		if err = store.remove(req); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = os.Stat(path); !os.IsNotExist(err) {
@@ -277,8 +288,23 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 	if _, err := os.Stat(ignored); err != nil {
 		t.Fatal("cleanup touched an unrelated directory", err)
 	}
-	if _, err := store.diskPath(replayKey{SessionID: id, Path: "v5/" + day + "/" + id}); err == nil {
+	if _, err := store.diskPath(&replayRequest{SessionID: id, Path: "v5/" + day + "/" + id}); err == nil {
 		t.Fatal("accepted a V5 path outside session_recordings")
+	}
+}
+
+func TestReplayRetryMatchesTransferByPath(t *testing.T) {
+	current := replayRequest{SessionID: "session", Path: "session_recordings/2024-12-31/session", Uploaded: true}
+	transfer := &replayTransfer{request: current, done: make(chan struct{})}
+	close(transfer.done)
+	p := CoreProvider{replays: &replayStore{transfer: transfer}, options: Options{RequestTimeout: time.Second}}
+	req := &replayRequest{SessionID: current.SessionID, Path: "session.cast.gz"}
+	if err := p.deliverReplay(context.Background(), req, nil); err == nil {
+		t.Fatal("legacy request collected the V5 transfer")
+	}
+	req.Path = current.Path
+	if err := p.deliverReplay(context.Background(), req, nil); err != nil || !req.Uploaded {
+		t.Fatal("retry did not collect the upload result", err)
 	}
 }
 

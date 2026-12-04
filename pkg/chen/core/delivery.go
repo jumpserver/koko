@@ -118,7 +118,7 @@ func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest,
 			transfer.err = p.uploadReplay(&transfer.request, config)
 		}()
 	}
-	if transfer.request.replayKey != replay.replayKey {
+	if transfer.request.Path != replay.Path {
 		return errors.New("another_replay_upload_in_progress")
 	}
 	timeout, cancel := context.WithTimeout(ctx, p.options.RequestTimeout)
@@ -147,7 +147,7 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 			replay.Confirmed = err == nil
 			return err
 		}
-		path, err := p.replays.prepare(replay.replayKey)
+		path, err := p.replays.prepare(replay)
 		if err != nil {
 			return err
 		}

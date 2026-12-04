@@ -70,20 +70,33 @@ func isReplayDay(name string) bool {
 	return err == nil
 }
 
-func (k replayKey) isArchive() bool { return k.Path == k.SessionID+".cast.gz" }
+var errInvalidReplayPath = errors.New("invalid_replay_path")
 
-// Validate the persisted location before opening or removing a recording.
-func (r *replayStore) diskPath(k replayKey) (string, error) {
-	if !replaySessionID.MatchString(k.SessionID) {
-		return "", errors.New("invalid_replay_session_id")
+func (req *replayRequest) isArchive() bool { return req.Path == req.SessionID+".cast.gz" }
+
+// recordingDay validates the session's relative path. Legacy archives have no date directory.
+func (req *replayRequest) recordingDay() (string, error) {
+	if !replaySessionID.MatchString(req.SessionID) {
+		return "", errInvalidReplayPath
 	}
-	if k.isArchive() {
-		return filepath.Join(r.legacyDir, k.Path), nil
+	if req.isArchive() {
+		return "", nil
 	}
-	relative, ok := strings.CutPrefix(k.Path, replay.SessionRecordingsDir+"/")
+	relative, ok := strings.CutPrefix(req.Path, replay.SessionRecordingsDir+"/")
 	day, id, dated := strings.Cut(relative, "/")
-	if !ok || !dated || !isReplayDay(day) || id != k.SessionID {
-		return "", errors.New("invalid_replay_path")
+	if !ok || !dated || !isReplayDay(day) || id != req.SessionID {
+		return "", errInvalidReplayPath
+	}
+	return day, nil
+}
+
+func (r *replayStore) diskPath(req *replayRequest) (string, error) {
+	day, err := req.recordingDay()
+	if err != nil {
+		return "", err
+	}
+	if day == "" {
+		return filepath.Join(r.legacyDir, req.Path), nil
 	}
 	if info, err := os.Lstat(r.recordingsDir); err == nil && !info.IsDir() {
 		return "", errors.New("invalid_v5_replay_directory")
@@ -98,7 +111,7 @@ func (r *replayStore) diskPath(k replayKey) (string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	return filepath.Join(parent, id), nil
+	return filepath.Join(parent, req.SessionID), nil
 }
 
 func (r *replayStore) start(g *Grant) error {
@@ -107,8 +120,7 @@ func (r *replayStore) start(g *Grant) error {
 	// Core serializes session starts at whole-second precision for command seeks.
 	start := replayStart(g).Truncate(time.Second)
 	relative := start.UTC().Format(time.DateOnly) + "/" + g.ID
-	key := replayKey{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + relative}
-	dir, err := r.diskPath(key)
+	dir, err := r.diskPath(&replayRequest{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + relative})
 	if err != nil {
 		return err
 	}
@@ -216,7 +228,7 @@ func (r *replayStore) disconnect(g *Grant, connected bool, reason string) (*repl
 	if g.replayPath == "" {
 		return nil, nil
 	}
-	req := &replayRequest{replayKey: replayKey{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + g.replayPath}}
+	req := &replayRequest{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + g.replayPath}
 	if !g.replayOpen {
 		return req, nil // Retry after the close envelope could not be persisted.
 	}
@@ -261,13 +273,13 @@ func (r *replayStore) legacyArchive(id string) (string, error) {
 	return archive, syncDirectory(r.legacyDir)
 }
 
-func (r *replayStore) prepare(key replayKey) (string, error) {
-	dir, err := r.diskPath(key)
+func (r *replayStore) prepare(req *replayRequest) (string, error) {
+	dir, err := r.diskPath(req)
 	if err != nil {
 		return "", err
 	}
-	if key.isArchive() {
-		return r.legacyArchive(key.SessionID)
+	if req.isArchive() {
+		return r.legacyArchive(req.SessionID)
 	}
 	return dir, asciinema.PrepareReplay(dir)
 }
@@ -275,7 +287,7 @@ func (r *replayStore) prepare(key replayKey) (string, error) {
 // Recover locally durable casts after an unclean process exit. Existing outbox
 // entries own their files already; do not enqueue a second upload for them.
 func (p *CoreProvider) recoverReplays() error {
-	pending := map[replayKey]bool{}
+	pending := map[string]bool{}
 	entries, err := os.ReadDir(p.spool.dir)
 	if err != nil {
 		return err
@@ -285,11 +297,15 @@ func (p *CoreProvider) recoverReplays() error {
 			continue
 		}
 		e, err := readEnvelope(filepath.Join(p.spool.dir, entry.Name()))
+		if errors.Is(err, errInvalidReplayPath) {
+			p.report("audit_spool_file_invalid")
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if e.Replay != nil {
-			pending[e.Replay.replayKey] = true
+			pending[e.Replay.Path] = true
 		}
 	}
 	entries, err = os.ReadDir(p.replays.legacyDir)
@@ -299,20 +315,20 @@ func (p *CoreProvider) recoverReplays() error {
 	if err := p.spool.claimReplays(entries); err != nil {
 		return err
 	}
-	enqueue := func(key replayKey) error {
-		if pending[key] {
+	enqueue := func(id, path string) error {
+		if pending[path] {
 			return nil
 		}
-		if key.isArchive() {
-			if _, err := p.replays.legacyArchive(key.SessionID); err != nil {
+		req := &replayRequest{SessionID: id, Path: path}
+		if req.isArchive() {
+			if _, err := p.replays.legacyArchive(id); err != nil {
 				return err
 			}
 		}
-		request := &replayRequest{replayKey: key}
-		if err := p.spool.put(envelope{Replay: request, Finish: &finishRequest{SessionID: key.SessionID, DateEnd: time.Now().Unix()}}); err != nil {
+		if err := p.spool.put(envelope{Replay: req, Finish: &finishRequest{SessionID: id, DateEnd: time.Now().Unix()}}); err != nil {
 			return err
 		}
-		pending[key] = true
+		pending[path] = true
 		return nil
 	}
 	days, err := os.ReadDir(p.replays.recordingsDir)
@@ -331,7 +347,7 @@ func (p *CoreProvider) recoverReplays() error {
 			id := session.Name()
 			if session.IsDir() && replaySessionID.MatchString(id) {
 				path := replay.SessionRecordingsDir + "/" + day.Name() + "/" + id
-				if err := enqueue(replayKey{SessionID: id, Path: path}); err != nil {
+				if err := enqueue(id, path); err != nil {
 					return err
 				}
 			}
@@ -346,19 +362,19 @@ func (p *CoreProvider) recoverReplays() error {
 		if !replaySessionID.MatchString(id) {
 			return errors.New("invalid_replay_session_id")
 		}
-		if err := enqueue(replayKey{SessionID: id, Path: id + ".cast.gz"}); err != nil {
+		if err := enqueue(id, id+".cast.gz"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *replayStore) remove(key replayKey) error {
-	path, err := r.diskPath(key)
+func (r *replayStore) remove(req *replayRequest) error {
+	path, err := r.diskPath(req)
 	if err != nil {
 		return err
 	}
-	if key.isArchive() {
+	if req.isArchive() {
 		for _, file := range []string{path, strings.TrimSuffix(path, ".gz")} {
 			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err

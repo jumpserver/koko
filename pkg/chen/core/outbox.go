@@ -42,17 +42,13 @@ type finishRequest struct {
 	ConnectionFailed bool   `json:"connection_failed,omitempty"`
 }
 
-type replayKey struct {
+type replayRequest struct {
 	SessionID string `json:"session_id"`
 	// V5 directories start with session_recordings/. Legacy archives use their filename.
-	Path string `json:"path,omitempty"`
-}
-
-type replayRequest struct {
-	replayKey
-	Uploaded  bool  `json:"uploaded,omitempty"`
-	Confirmed bool  `json:"confirmed,omitempty"`
-	Size      int64 `json:"size,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Uploaded  bool   `json:"uploaded,omitempty"`
+	Confirmed bool   `json:"confirmed,omitempty"`
+	Size      int64  `json:"size,omitempty"`
 }
 
 const nativeOutboxVersion = 2
@@ -163,12 +159,13 @@ func readEnvelope(path string) (envelope, error) {
 	default:
 		return entry, fmt.Errorf("unsupported Chen audit outbox version %d", header.Version)
 	}
-	// Before V5 the outbox stored only the session ID for its flat cast archive.
-	if entry.Replay != nil && entry.Replay.Path == "" {
-		if !replaySessionID.MatchString(entry.Replay.SessionID) {
-			return entry, errors.New("invalid_replay_session_id")
+	if req := entry.Replay; req != nil {
+		// Before V5 the outbox stored only the session ID for its flat cast archive.
+		if req.Path == "" {
+			req.Path = req.SessionID + ".cast.gz"
 		}
-		entry.Replay.Path = entry.Replay.SessionID + ".cast.gz"
+		_, err := req.recordingDay()
+		return entry, err
 	}
 	return entry, nil
 }
@@ -290,7 +287,7 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				p.report("audit_spool_checkpoint_failed")
 				return
 			}
-			if err := p.replays.remove(entry.Replay.replayKey); err != nil {
+			if err := p.replays.remove(entry.Replay); err != nil {
 				p.report("audit_replay_cleanup_deferred")
 				continue
 			}
