@@ -201,8 +201,15 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 	for argName, argValue := range info.ExtraConfig() {
 		conf.SetParameter(argName, argValue)
 	}
-	if tunnelSession.Gateway != nil || tunnelSession.GatewayTarget != nil {
-		stopForwarders, forwardErr := forwardSession(ctx.Request.Context(), &tunnelSession, &conf)
+	guacdAddr := config.GetConf().SelectGuacdAddr()
+	if tunnelSession.Protocol == session.TypeSVNC || tunnelSession.Gateway != nil || tunnelSession.GatewayTarget != nil {
+		var stopForwarders func()
+		var forwardErr error
+		if tunnelSession.Protocol == session.TypeSVNC {
+			stopForwarders, forwardErr = forwardSVNC(ctx.Request.Context(), &tunnelSession, &conf, guacdAddr)
+		} else {
+			stopForwarders, forwardErr = forwardSession(ctx.Request.Context(), &tunnelSession, &conf)
+		}
 		if err = forwardErr; err != nil {
 			logger.Errorf("Start domain gateway err: %+v", err)
 			_ = ws.WriteMessage(websocket.TextMessage, []byte(ErrGatewayFailed.String()))
@@ -218,7 +225,6 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 	}
 
 	var tunnel *guacd.Tunnel
-	guacdAddr := config.GetConf().SelectGuacdAddr()
 
 	tunnel, err = guacd.NewTunnel(guacdAddr, conf, info)
 	if err != nil {
@@ -370,12 +376,7 @@ func (g *GuacamoleTunnelServer) UploadFile(ctx *gin.Context) {
 	tid := ctx.Param("tid")
 	index := ctx.Param("index")
 	filename := ctx.Param("filename")
-	form, err := ctx.MultipartForm()
-	if err != nil {
-		logger.Errorf("Upload file err: %s", err)
-		ctx.JSON(http.StatusBadRequest, ErrorResponse(err))
-		return
-	}
+
 	userItem, ok := ctx.Get(config.GinCtxUserKey)
 	if !ok {
 		logger.Error("Upload file but not user authorized")
@@ -384,6 +385,16 @@ func (g *GuacamoleTunnelServer) UploadFile(ctx *gin.Context) {
 	}
 	user := userItem.(*model.User)
 	if tun := g.Cache.Get(tid); tun != nil && tun.Sess.User.ID == user.ID {
+		if tun.Sess.ActionPerm == nil || !tun.Sess.ActionPerm.EnableUpload {
+			ctx.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		form, err := ctx.MultipartForm()
+		if err != nil {
+			logger.Errorf("Upload file err: %s", err)
+			ctx.JSON(http.StatusBadRequest, ErrorResponse(err))
+			return
+		}
 		logger.Infof("User %s upload file %s", user, filename)
 		recorder := proxy.GetFTPFileRecorder(g.JmsService)
 		fileLog := model.FTPLog{

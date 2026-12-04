@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -24,8 +26,12 @@ const (
 )
 
 type DomainGateway struct {
-	DstAddr  string // 10.0.0.1:3389
-	BindHost string // Optional local address for clients in the same process namespace.
+	DstAddr                  string // 10.0.0.1:3389
+	OnlyPeers                []netip.Addr
+	SVNCPassword             *string // Only set for an SVNC desktop, never for a jump host.
+	managedDesktop           bool
+	VerifyDestinationHostKey gossh.HostKeyCallback
+	BindHost                 string // Optional local address for clients in the same process namespace.
 
 	sshClient       *gossh.Client
 	jumpClient      *gossh.Client
@@ -48,6 +54,10 @@ func (d *DomainGateway) run() {
 		if err != nil {
 			break
 		}
+		if len(d.OnlyPeers) != 0 && !slices.Contains(d.OnlyPeers, con.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()) {
+			_ = con.Close()
+			continue
+		}
 		logger.Infof("Accept new conn by SSH forwarder %s ", d.Name())
 		go d.handlerConn(con)
 	}
@@ -61,7 +71,15 @@ func (d *DomainGateway) handlerConn(srcCon net.Conn) {
 	// Closing the SSH transport also interrupts a channel-open request whose
 	// server never replies; DialContext alone leaves that request running.
 	stop := context.AfterFunc(ctx, d.closeOnce)
-	dstCon, err := d.sshClient.Dial("tcp", d.DstAddr)
+	var dstCon io.ReadWriteCloser
+	var err error
+	if d.managedDesktop {
+		_ = srcCon.SetDeadline(time.Now().Add(miniTimeout))
+		dstCon, err = openConfirmedDesktop(d.sshClient, srcCon)
+		_ = srcCon.SetDeadline(time.Time{})
+	} else {
+		dstCon, err = d.sshClient.Dial("tcp", d.DstAddr)
+	}
 	if !stop() || ctx.Err() != nil {
 		d.closeOnce()
 		if dstCon != nil {
@@ -116,6 +134,12 @@ func (d *DomainGateway) StartContext(ctx context.Context) (err error) {
 			d.closeOnce()
 		}
 	}()
+	if d.SVNCPassword != nil {
+		d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword)
+		if err != nil {
+			return err
+		}
+	}
 	localIP := d.BindHost
 	if localIP == "" {
 		localIP = common.CurrentLocalIP()
@@ -183,7 +207,7 @@ func (d *DomainGateway) createDestinationSSHClient(ctx context.Context) (_ *goss
 		}
 		return nil, nil, err
 	}
-	client, err := newSSHClient(ctx, conn, addr, gatewaySSHConfig(d.Destination))
+	client, err := newSSHClient(ctx, conn, addr, d.sshConfig(d.Destination))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -203,7 +227,7 @@ func (d *DomainGateway) createGatewaySSHClient(ctx context.Context, gateway *mod
 	if err != nil {
 		return nil, err
 	}
-	return newSSHClient(ctx, conn, addr, gatewaySSHConfig(gateway))
+	return newSSHClient(ctx, conn, addr, d.sshConfig(gateway))
 }
 
 func newSSHClient(ctx context.Context, conn net.Conn, addr string, config *gossh.ClientConfig) (*gossh.Client, error) {
@@ -220,7 +244,7 @@ func newSSHClient(ctx context.Context, conn net.Conn, addr string, config *gossh
 	return gossh.NewClient(clientConn, chans, reqs), nil
 }
 
-func gatewaySSHConfig(gateway *model.Gateway) *gossh.ClientConfig {
+func (d *DomainGateway) sshConfig(gateway *model.Gateway) *gossh.ClientConfig {
 	auths := make([]gossh.AuthMethod, 0, 3)
 	loginAccount := gateway.Account
 	if loginAccount.IsSSHKey() {
@@ -235,6 +259,9 @@ func gatewaySSHConfig(gateway *model.Gateway) *gossh.ClientConfig {
 			questions []string, echos []bool) (answers []string, err error) {
 			return []string{loginAccount.Secret}, nil
 		}))
+	}
+	if gateway == d.Destination && d.VerifyDestinationHostKey != nil {
+		return &gossh.ClientConfig{User: loginAccount.Username, Auth: auths, HostKeyCallback: d.VerifyDestinationHostKey, Timeout: miniTimeout}
 	}
 	return &gossh.ClientConfig{
 		User:              loginAccount.Username,
@@ -323,4 +350,26 @@ func allHostKeyAlgorithms() []string {
 	hostKeyAlgos = append(hostKeyAlgos, supportedAlgos.HostKeys...)
 	hostKeyAlgos = append(hostKeyAlgos, insecureAlgos.HostKeys...)
 	return hostKeyAlgos
+}
+
+// SupportsSFTP checks the optional Agent subsystem before attaching it to guacd.
+// The session SSH connection is closed on teardown, including outstanding channel opens.
+func (d *DomainGateway) SupportsSFTP(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, miniTimeout)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() {
+		sess, err := d.sshClient.NewSession()
+		if err == nil {
+			defer sess.Close()
+			err = sess.RequestSubsystem("sftp")
+		}
+		done <- err == nil
+	}()
+	select {
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
+		return false
+	}
 }

@@ -9,7 +9,14 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 )
 
+type SVNCSettings struct {
+	SSHUsername   string `json:"ssh_username"`
+	SSHPrivateKey string `json:"ssh_private_key"`
+	VNCPort       int    `json:"vnc_port"`
+}
+
 type TunnelSession struct {
+	SVNC           *SVNCSettings         `json:"-"`
 	ID             string                `json:"id"`
 	Protocol       string                `json:"protocol"`
 	Created        common.UTCTime        `json:"-"`
@@ -54,7 +61,7 @@ func (s TunnelSession) GuaConfiguration() guacd.Configuration {
 		return s.configurationVirtualApp()
 	}
 	switch s.Protocol {
-	case vnc:
+	case vnc, TypeSVNC:
 		return s.configurationVNC()
 	default:
 		return s.configurationRDP()

@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	TypeRDP = "rdp"
-	TypeVNC = "vnc"
+	TypeRDP  = "rdp"
+	TypeVNC  = "vnc"
+	TypeSVNC = "svnc"
 
 	connectApplet = "applet"
 
@@ -79,6 +80,9 @@ func ParseWidthAndHeight(ctx *gin.Context, connectToken *model.ConnectToken) (in
 }
 
 func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, error) {
+	var transport struct {
+		SVNC *SVNCSettings `json:"svnc"`
+	}
 	connectToken, err := s.JmsService.GetConnectTokenInfo(token, false)
 	if err != nil {
 		msg := err.Error()
@@ -170,12 +174,18 @@ func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, er
 		opts = append(opts, WithGatewayTarget(pandaAPIGateway.Destination))
 
 	default:
-		if _, err1 := s.JmsService.GetConnectTokenInfo(token, true); err1 != nil {
+		if connectToken.Protocol == TypeSVNC {
+			// Read the SSH account selected by Core when redeeming the token.
+			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil {
+				return TunnelSession{}, fmt.Errorf("%w: SVNC token redemption failed", ErrAPIService)
+			}
+		} else if _, err1 := s.JmsService.GetConnectTokenInfo(token, true); err1 != nil {
 			logger.Errorf("Try to expire connect token err: %s", err1.Error())
 		}
 	}
 	sess, err := s.Create(ctx, opts...)
 	printersRedirect := connectToken.ConnectOptions.PrintersRedirect
+	sess.SVNC = transport.SVNC
 	sess.EnablePrinting = printersRedirect != nil && *printersRedirect
 	return sess, err
 }
@@ -311,7 +321,7 @@ func (s *Server) Create(ctx *gin.Context, opts ...TunnelOption) (sess TunnelSess
 	sessionProtocol := opt.Protocol
 	connectMethod := opt.authInfo.ConnectMethod.Type
 	if connectMethod != connectApplet && connectMethod != connectVirtualAPP &&
-		opt.Protocol != TypeRDP && opt.Protocol != TypeVNC && opt.appletOpt == nil {
+		opt.Protocol != TypeRDP && opt.Protocol != TypeVNC && opt.Protocol != TypeSVNC && opt.appletOpt == nil {
 		return TunnelSession{}, fmt.Errorf("%w: %s", ErrUnSupportedProtocol, opt.Protocol)
 	}
 	sessionAssetName := opt.Asset.String()
