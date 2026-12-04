@@ -163,7 +163,6 @@ func New(cliargs []string) ContextExecutor {
 				if err != nil {
 					return err
 				}
-				// Older KoKo versions send terminal messages over the control socket.
 				client, err := commandcontrol.NewClient(cmd.Context(), conn, func(msg string) { fmt.Fprintln(os.Stdout, msg) })
 				if err != nil {
 					return err

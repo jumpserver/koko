@@ -420,7 +420,6 @@ func databaseACLMetadata(aclID, groupID string) string {
 	return metadata
 }
 
-// Escape data interpolated into trusted terminal messages while keeping printable SQL readable.
 func terminalReviewText(text string) string {
 	quoted := strconv.QuoteToGraphic(text)
 	return quoted[1 : len(quoted)-1]
@@ -443,7 +442,6 @@ func (c *databaseController) display(ctx context.Context, text string, prompt *d
 	}
 }
 
-// The bridge stops reading keyboard input while it publishes this notice.
 func (c *databaseController) render(notice databaseNotice) []byte {
 	if notice.prompt != nil {
 		c.inputMu.Lock()
@@ -456,7 +454,6 @@ func (c *databaseController) render(notice databaseNotice) []byte {
 	return []byte(notice.text)
 }
 
-// The operator answers at the KoKo writer. Confirmation keys never enter the editor pipe.
 type databaseConfirmation struct {
 	actor       databaseActor
 	answer      chan struct{}
@@ -511,12 +508,11 @@ func (c *databaseController) filterConfirmationLocked(actor databaseActor, data 
 		return false, true
 	}
 	if actor.source == model.CommandSourceAI {
-		// Automated input can withdraw its own submission, but cannot confirm it.
+		// The agent may cancel its own submission. It cannot supply a human confirmation.
 		if p.actor.source != model.CommandSourceAI || !bytes.Equal(data, []byte{CtrlC}) {
 			return false, true
 		}
 	}
-	// Consume split paste chunks as a whole, including embedded control bytes.
 	// A separate interrupt must still work after a full read on a byte stream.
 	if fragment && len(data) > 1 {
 		return true, false
@@ -543,7 +539,6 @@ func (c *databaseController) filterConfirmationLocked(actor databaseActor, data 
 			return true, false
 		}
 	}
-	// Repeat the prompt for an unrecognized key. Coalesce pending redraws.
 	select {
 	case p.answer <- struct{}{}:
 	default:

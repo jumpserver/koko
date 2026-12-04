@@ -97,8 +97,8 @@ type Action string
 const (
 	Allow  Action = "allow"
 	Deny   Action = "deny"
-	Cancel Action = "cancel" // Withdraw this command and discard input through InputOffset.
-	Abort  Action = "abort"  // Terminate the session when execution cannot safely resume.
+	Cancel Action = "cancel"
+	Abort  Action = "abort"
 )
 
 type Decision struct {

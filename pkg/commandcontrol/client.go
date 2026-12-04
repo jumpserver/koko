@@ -139,16 +139,11 @@ func (c *Client) EditorInput(tty io.Reader, pipe io.ReadCloser) io.ReadCloser {
 	return c.editor
 }
 
-// Readline stops reading at the submitted newline. Bring every byte already
-// reserved by the bridge into its reader, including a write blocked in the
-// pipe. Only a command cancellation advances past these bytes.
 func (c *Client) syncEditorInput(through uint64, discard bool) error {
 	consumed := c.consumed.Load()
 	if through == consumed {
 		return nil
 	}
-	// Both the bridge and the reader are bounded. Reject an invalid offset
-	// before allocating from a wire value.
 	if through < consumed || through-consumed > 2*MaxCommandBytes || c.editor == nil {
 		return errProtocol
 	}
@@ -248,7 +243,6 @@ func (c *Client) Execute(ctx context.Context, req Request, run func(context.Cont
 	if parent != nil {
 		auth.ParentID = parent.id
 	}
-	// KoKo owns the approval deadline and the input boundary to discard on timeout.
 	decision, err := c.exchange(ctx, auth)
 	if err != nil {
 		return err

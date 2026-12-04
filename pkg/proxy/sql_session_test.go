@@ -75,7 +75,6 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 		t.Fatal("missing PostgreSQL port")
 	}
 	useNativeSQLTestBinary(t, binary)
-	// Load the same catalogs as a running KoKo, from the repository root.
 	previous := config.GlobalConfig
 	config.GlobalConfig = &config.Config{RootPath: "../.."}
 	i18n.Initial()
@@ -168,8 +167,6 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 		data := strings.ReplaceAll(step.sql, "\n", "\r") + "\r"
 		switch {
 		case step.reviewKey != 0:
-			// Paste across multiple terminal packets. Both the same-line tail
-			// and unread lines would drop the table used by the next step.
 			paste := step.sql + " DROP TABLE koko_audit;\r" + strings.Repeat("DROP TABLE koko_audit;\r", 900)
 			written := make(chan error, 1)
 			go func() { _, err := io.WriteString(peer, paste); written <- err }()
@@ -197,7 +194,6 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 			memberInput(data)
 			if strings.HasPrefix(step.sql, "SELECT") {
 				expect("告警通知将发送给管理员。是否继续？[Y/N]")
-				// The primary operator cannot confirm a guest's command, with their own keystroke.
 				if _, err := io.WriteString(peer, "Y"); err != nil {
 					t.Fatal(err)
 				}

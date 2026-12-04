@@ -200,7 +200,6 @@ func TestNativeSQLConfirmationAndAudit(t *testing.T) {
 					return
 				case "N":
 					if !retried {
-						// A pasted line and its one-byte trailing fragment cannot confirm.
 						retried = true
 						controller.filterConfirmation(controller.owner, []byte("Y\r"))
 						_, _, _ = controller.reserveInput(controller.owner, []byte("Y"), true)
