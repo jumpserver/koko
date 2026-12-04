@@ -472,7 +472,7 @@ func parseAllowedEntries(raw string) []allowedEntry {
 	if addr, err := netip.ParseAddr(candidate); err == nil && addr.Is6() {
 		candidate = "[" + addr.Unmap().WithZone("").String() + "]"
 	}
-	parsed, err := url.Parse("http://" + candidate)
+	parsed, err := url.Parse("//" + candidate)
 	if err != nil || parsed.User != nil || parsed.Hostname() == "" {
 		return nil
 	}
