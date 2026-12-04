@@ -1510,6 +1510,20 @@ func TestAssetTUIMultiSessionShortcutMode(t *testing.T) {
 	default:
 		t.Fatal("input was not forwarded after leaving shortcut mode")
 	}
+	inputManager.commandMode = true
+	if leave, err = inputManager.handleCommand(assetTUIMultiPrefix); err != nil || leave ||
+		inputManager.commandMode {
+		t.Fatalf("second ctrl+b did not enter the current session: leave=%v err=%v command=%v",
+			leave, err, inputManager.commandMode)
+	}
+	select {
+	case data := <-input:
+		if !bytes.Equal(data, []byte{assetTUIMultiPrefix}) {
+			t.Fatalf("second ctrl+b forwarded unexpected input: %q", data)
+		}
+	default:
+		t.Fatal("second ctrl+b was not forwarded to the current session")
+	}
 	for sequence, want := range map[string]byte{
 		"\x1b[A": 'u', "\x1b[B": 'd', "\x1b[C": 'r', "\x1b[D": 'l',
 		"\x1bOA": 'u', "\x1bOB": 'd', "\x1bOC": 'r', "\x1bOD": 'l',

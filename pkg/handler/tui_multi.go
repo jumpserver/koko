@@ -885,7 +885,7 @@ func (m *assetTUIMultiSessionManager) handleCommand(value byte) (bool, error) {
 		m.openHelp()
 	case value == assetTUIMultiPrefix:
 		m.forward([]byte{assetTUIMultiPrefix})
-		m.redrawChrome()
+		m.setCommandMode(false)
 	default:
 		m.redrawChrome()
 	}
