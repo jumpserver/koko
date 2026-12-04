@@ -315,17 +315,25 @@ func (p *CoreProvider) recoverReplays() error {
 	if err := p.spool.claimReplays(entries); err != nil {
 		return err
 	}
-	enqueue := func(id, path string) error {
+	enqueue := func(id, path string, entry os.DirEntry) error {
 		if pending[path] {
 			return nil
 		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		end := info.ModTime()
 		req := &replayRequest{SessionID: id, Path: path}
 		if req.isArchive() {
 			if _, err := p.replays.legacyArchive(id); err != nil {
 				return err
 			}
+		} else {
+			end = replay.LastActivity(filepath.Join(p.spool.dir, path), end)
 		}
-		if err := p.spool.put(envelope{Replay: req, Finish: &finishRequest{SessionID: id, DateEnd: time.Now().Unix()}}); err != nil {
+		finish := &finishRequest{SessionID: id, DateEnd: end.Unix(), Recovered: true}
+		if err := p.spool.put(envelope{Replay: req, Finish: finish}); err != nil {
 			return err
 		}
 		pending[path] = true
@@ -347,7 +355,7 @@ func (p *CoreProvider) recoverReplays() error {
 			id := session.Name()
 			if session.IsDir() && replaySessionID.MatchString(id) {
 				path := replay.SessionRecordingsDir + "/" + day.Name() + "/" + id
-				if err := enqueue(id, path); err != nil {
+				if err := enqueue(id, path, session); err != nil {
 					return err
 				}
 			}
@@ -362,7 +370,7 @@ func (p *CoreProvider) recoverReplays() error {
 		if !replaySessionID.MatchString(id) {
 			return errors.New("invalid_replay_session_id")
 		}
-		if err := enqueue(id, id+".cast.gz"); err != nil {
+		if err := enqueue(id, id+".cast.gz", entry); err != nil {
 			return err
 		}
 	}

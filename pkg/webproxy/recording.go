@@ -33,7 +33,11 @@ const (
 	maxRecordingTimeMS  = int64((24 * time.Hour) / time.Millisecond)
 )
 
-var errInvalidWebSessionID = errors.New("invalid Web session_id: create a Web session before starting recording")
+var (
+	errInvalidWebSessionID = errors.New("invalid Web session_id: create a Web session before starting recording")
+	errRecordingNotFound   = errors.New("recording not found")
+	errEmptyRecording      = errors.New("recording has no frames")
+)
 
 type recordingManager struct {
 	mu         sync.Mutex
@@ -131,7 +135,7 @@ func (m *recordingManager) frame(id string, timestampMS int64, jpeg []byte) (boo
 	recording := m.sessions[id]
 	m.mu.Unlock()
 	if recording == nil {
-		return false, 0, errors.New("recording not found")
+		return false, 0, errRecordingNotFound
 	}
 	return recording.addFrame(timestampMS, jpeg)
 }
@@ -144,7 +148,7 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 	}
 	m.mu.Unlock()
 	if recording == nil {
-		return recordingResult{}, errors.New("recording not found")
+		return recordingResult{}, errRecordingNotFound
 	}
 
 	recording.mu.Lock()
@@ -159,7 +163,7 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 	staging := filepath.Dir(recording.dir)
 	if len(recording.frames) == 0 && recording.chunkCount == 0 {
 		_ = os.RemoveAll(staging)
-		return recordingResult{}, errors.New("recording has no frames")
+		return recordingResult{}, errEmptyRecording
 	}
 	if recording.format == "" {
 		if err := writeFrameTimeline(recording.dir, recording.frames, durationMS); err != nil {
@@ -221,7 +225,7 @@ func (m *recordingManager) cancel(id string) (string, error) {
 	}
 	m.mu.Unlock()
 	if recording == nil {
-		return "", errors.New("recording not found")
+		return "", errRecordingNotFound
 	}
 	recording.mu.Lock()
 	recording.closed = true
@@ -364,13 +368,22 @@ func (s *Server) serveRecording(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancelRecording(w http.ResponseWriter, id string) {
-	_, err := s.recordings.cancel(id)
+	sessionID, err := s.recordings.cancel(id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 
+	s.releaseRecording(sessionID, id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) releaseRecording(sessionID, id string) {
+	s.auth.mu.Lock()
+	defer s.auth.mu.Unlock()
+	if owner := s.auth.sessions[sessionID]; owner != nil && owner.recordingID == id {
+		owner.recordingID = ""
+	}
 }
 
 func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionID string) {
@@ -411,15 +424,22 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 		return
 	}
 	s.auth.mu.Lock()
-	if s.auth.sessions[sessionID] == nil {
+	owner := s.auth.sessions[sessionID]
+	if owner == nil {
 		s.auth.mu.Unlock()
 		requireProxyAuth(w)
+		return
+	}
+	if owner.recordingID != "" {
+		s.auth.mu.Unlock()
+		http.Error(w, "this proxy session already has a recording", http.StatusConflict)
 		return
 	}
 	recording, err := s.recordings.start(request.SessionID, request.TargetURL, request.Width, request.Height)
 	if err == nil {
 		recording.format = request.Format
-		recording.session = &s.auth.sessions[sessionID].session
+		recording.session = &owner.session
+		owner.recordingID = recording.id
 	}
 	s.auth.mu.Unlock()
 	if err != nil {
@@ -478,7 +498,14 @@ func (s *Server) finishRecording(w http.ResponseWriter, r *http.Request, id stri
 	}
 
 	result, err := s.recordings.finish(r.Context(), id, request.DurationMS)
+	if errors.Is(err, errRecordingNotFound) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
+		if errors.Is(err, errEmptyRecording) {
+			s.releaseRecording(sessionID, id)
+		}
 		logger.Errorf("Finish Web recording %s for session %s failed: %s", id, sessionID, err)
 		_, _ = s.coreService.SessionReplayFailed(sessionID, model.SessionReplayErrConvertFailed)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -495,30 +522,23 @@ func (s *Server) finishRecording(w http.ResponseWriter, r *http.Request, id stri
 
 // A revoked or abandoned proxy session cannot send a final authenticated request.
 // Preserve and upload the frames already received when the shared session closes.
-func (s *Server) finishSessionRecordings(sessionID string) {
-	if s.recordings == nil {
+func (s *Server) finishSessionRecording(sessionID, id string) {
+	if id == "" || s.recordings == nil {
 		return
 	}
-	s.recordings.mu.Lock()
-	var ids []string
-	for id, recording := range s.recordings.sessions {
-		if recording.sessionID == sessionID {
-			ids = append(ids, id)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	result, err := s.recordings.finish(ctx, id, 0)
+	cancel()
+	if errors.Is(err, errRecordingNotFound) {
+		return // The client already claimed finalization or cancelled the recording.
 	}
-	s.recordings.mu.Unlock()
-	for _, id := range ids {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		result, err := s.recordings.finish(ctx, id, 0)
-		cancel()
-		if err != nil {
-			_, _ = s.coreService.SessionReplayFailed(sessionID, model.SessionReplayErrConvertFailed)
-		} else {
-			err = s.uploadRecording(result)
-		}
-		if err != nil {
-			logger.Errorf("Finish Web recording %s on session close failed: %s", id, err)
-		}
+	if err != nil {
+		_, _ = s.coreService.SessionReplayFailed(sessionID, model.SessionReplayErrConvertFailed)
+	} else {
+		err = s.uploadRecording(result)
+	}
+	if err != nil {
+		logger.Errorf("Finish Web recording %s on session close failed: %s", id, err)
 	}
 }
 

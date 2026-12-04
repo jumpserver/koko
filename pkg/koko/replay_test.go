@@ -2,6 +2,7 @@ package koko
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/config"
+	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 )
 
 func replayTestRoot(t *testing.T) string {
@@ -26,6 +28,11 @@ func replayTestRoot(t *testing.T) string {
 	t.Cleanup(func() { config.GlobalConfig = previous })
 	return cfg.DataFolderPath
 }
+
+type failingManifestStorage func(string, string) error
+
+func (s failingManifestStorage) TypeName() string                 { return "s3" }
+func (s failingManifestStorage) Upload(path, target string) error { return s(path, target) }
 
 func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 	const id = "01234567-89ab-4cde-8fab-0123456789ab"
@@ -86,8 +93,27 @@ func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, manifest)); err != nil || !closed {
 		t.Fatal("failed upload must retain the replay and close the session", err)
 	}
+	if _, err := recoverReplayBundle(client, recorderstorage.NewNullStorage(), dir); err == nil || len(uploads) != 4 {
+		t.Fatal("disabled storage uploaded the recording", uploads, err)
+	}
 	storageDown = false
-	uploadRemainReplay(client, time.Now().Add(time.Second), 0)
+	var backendFiles []string
+	backend := failingManifestStorage(func(path, _ string) error {
+		name := filepath.Base(path)
+		backendFiles = append(backendFiles, name)
+		if name == manifest {
+			return errors.New("object storage unavailable")
+		}
+		return nil
+	})
+	recordings := collectRemainingRecordings(client, filepath.Dir(filepath.Dir(dir)), time.Now().Add(time.Second))
+	if len(recordings) != 1 {
+		t.Fatal(recordings)
+	}
+	uploadRemainingRecording(client, backend, recordings[0])
+	if !slices.Equal(backendFiles, []string{part, manifest, manifest, manifest, manifest}) {
+		t.Fatal(backendFiles)
+	}
 	if !slices.Equal(uploads, []string{part, part, part, part, part, manifest, manifest}) {
 		t.Fatal(uploads)
 	}
@@ -124,6 +150,18 @@ func TestRemainingReplayFormats(t *testing.T) {
 	var uploads []string
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch {
+			var update map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+				t.Error(err)
+			}
+			if update["is_finished"] == true {
+				if r.URL.Query().Get("is_finished") != "false" {
+					t.Error("unconditional close during recovery", r.URL)
+				}
+				w.WriteHeader(http.StatusNotFound) // Already closed; still upload.
+			}
+		}
 		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 			f, h, err := r.FormFile("file")
 			if err != nil {

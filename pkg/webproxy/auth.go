@@ -28,6 +28,9 @@ type proxySession struct {
 	locked   bool
 	lastSeen time.Time
 	timer    *time.Timer
+
+	// A nonempty recording keeps this reservation even after upload.
+	recordingID string
 }
 
 type proxyAuth struct {
@@ -146,7 +149,7 @@ func (s *Server) closeProxySession(id string) error {
 	s.credentials.mu.Unlock()
 	if s.coreService != nil {
 		_, err := s.coreService.SessionDisconnect(id)
-		s.finishSessionRecordings(id)
+		s.finishSessionRecording(id, current.recordingID)
 		return err
 	}
 	return nil

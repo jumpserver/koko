@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,10 +13,10 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 	sessionreplay "github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/pkg/session"
 )
 
 // The configuration is loaded once per flush so newly selected storage takes
@@ -79,14 +77,14 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	}
 	if e.Finish != nil && (e.Replay == nil || e.Replay.Confirmed) {
 		f := e.Finish
-		data := map[string]any{"is_finished": true, "date_end": common.ParseUnixTime(f.DateEnd), "is_success": f.Connected}
-		if f.ConnectionFailed {
-			data["error_reason"] = model.SessionReplayErrConnectFailed
+		data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd)}
+		if !f.Recovered {
+			data["is_success"] = f.Connected
+			if f.ConnectionFailed {
+				data["error_reason"] = model.SessionReplayErrConnectFailed
+			}
 		}
-		resp, err := p.client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID), data, nil)
-		// A compensating finish is also queued if session creation had an
-		// unknown outcome. A missing session has no remaining Core resource.
-		if err != nil && (resp == nil || resp.StatusCode != http.StatusNotFound) {
+		if err := session.FinishIfOpen(p.client, f.SessionID, data); err != nil {
 			pending = errors.Join(pending, err)
 		} else {
 			e.Finish = nil

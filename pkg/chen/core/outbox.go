@@ -36,6 +36,7 @@ type lifecycleRequest struct {
 }
 
 type finishRequest struct {
+	Recovered        bool   `json:"recovered,omitempty"`
 	SessionID        string `json:"session_id"`
 	DateEnd          int64  `json:"date_end"`
 	Connected        bool   `json:"connected"`

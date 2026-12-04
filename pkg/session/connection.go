@@ -2,6 +2,8 @@ package session
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 
 	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
@@ -37,4 +39,14 @@ func BindConnection(client *service.JMService, sessionID string, token *model.Co
 		FaceMonitorToken: token.FaceMonitorToken,
 		SessionId:        sessionID,
 	})
+}
+
+// FinishIfOpen applies the close only while Core still considers the session open.
+func FinishIfOpen(client *service.JMService, id string, fields map[string]any) error {
+	fields["is_finished"] = true
+	resp, err := client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, id), fields, nil, map[string]string{"is_finished": "false"})
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil // Already closed or absent.
+	}
+	return err
 }

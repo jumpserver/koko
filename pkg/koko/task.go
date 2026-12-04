@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +82,7 @@ func collectLegacyReplayFiles(client *service.JMService, legacyDir, recordingsDi
 			return nil
 		}
 		if item, ok := parseReplayFilename(info.Name()); ok && info.ModTime().Before(cutoff) {
-			if _, err := client.SessionFinished(item.Id, common.NewUTCTime(info.ModTime())); err != nil {
+			if err := finishRecoveredSession(client, item.Id, info.ModTime()); err != nil {
 				logger.Errorf("Close recovered session %s: %v", item.Id, err)
 				return nil
 			}
@@ -167,8 +166,8 @@ func collectRemainingRecordings(client *service.JMService, recordingsDir string,
 				return nil
 			}
 		} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
-			lastActivity := info.ModTime()
-			closeErr := finishOpenReplaySession(client, path, lastActivity)
+			lastActivity := replay.LastActivity(path, info.ModTime())
+			closeErr := finishRecoveredSession(client, info.Name(), lastActivity)
 			if closeErr != nil {
 				logger.Errorf("Close recovered session %s: %v", info.Name(), closeErr)
 			}
@@ -191,7 +190,8 @@ func uploadRemainingRecording(client *service.JMService, storage proxy.ReplaySto
 		recordReplayLifecycle(client, id, model.ReplayUploadSuccess, "")
 	}
 	if recording.retryClose {
-		if err := finishOpenReplaySession(client, recording.dir, recording.lastActivity); err != nil {
+		end := replay.LastActivity(recording.dir, recording.lastActivity)
+		if err := finishRecoveredSession(client, id, end); err != nil {
 			logger.Errorf("Close recovered session %s: %v", id, err)
 			return
 		}
@@ -201,21 +201,8 @@ func uploadRemainingRecording(client *service.JMService, storage proxy.ReplaySto
 	}
 }
 
-// Core filters and locks the session on PATCH. A closed session no longer
-// matches, so a replay retry preserves its actual disconnect time.
-func finishOpenReplaySession(client *service.JMService, dir string, lastActivity time.Time) error {
-	id := filepath.Base(dir)
-	if raw, err := os.Stat(filepath.Join(dir, id+".cast")); err == nil {
-		lastActivity = raw.ModTime()
-	} else if manifest, err := replay.Load(dir); err == nil && !manifest.DateEnd.IsZero() {
-		lastActivity = manifest.DateEnd
-	}
-	data := map[string]any{"is_finished": true, "date_end": common.NewUTCTime(lastActivity)}
-	resp, err := client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, id), data, nil, map[string]string{"is_finished": "false"})
-	if resp != nil && resp.StatusCode == http.StatusNotFound {
-		return nil
-	}
-	return err
+func finishRecoveredSession(client *service.JMService, id string, lastActivity time.Time) error {
+	return session.FinishIfOpen(client, id, map[string]any{"date_end": common.NewUTCTime(lastActivity)})
 }
 
 // Rebuild a missing manifest from the local recording before uploading the bundle.
@@ -242,13 +229,12 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 	if err != nil {
 		return false, err
 	}
-	send := storage.Upload
+	var size int64
 	if manifest.Type == "mp4" {
-		send = func(path, _ string) error { return client.UploadReplay(id, path, model.Version5) }
-	} else if storage.TypeName() == "null" {
-		return false, errors.New("replay storage is disabled")
+		size, err = replay.Upload(dir, func(path, _ string) error { return client.UploadReplay(id, path, model.Version5) })
+	} else {
+		size, err = proxy.UploadCastReplay(client, storage, dir)
 	}
-	size, err := replay.Upload(dir, send)
 	if err != nil {
 		return false, err
 	}

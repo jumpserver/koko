@@ -165,3 +165,14 @@ func Load(dir string) (Manifest, error) {
 	}
 	return m, nil
 }
+
+// LastActivity recovers the recording end from the raw journal or committed manifest.
+func LastActivity(dir string, fallback time.Time) time.Time {
+	if raw, err := os.Stat(filepath.Join(dir, filepath.Base(dir)+".cast")); err == nil {
+		return raw.ModTime()
+	}
+	if m, err := Load(dir); err == nil && !m.DateEnd.IsZero() {
+		return m.DateEnd
+	}
+	return fallback
+}

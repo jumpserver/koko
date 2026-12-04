@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -94,6 +95,10 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(localDir, g.ID+".0.part.cast.gz")); !os.IsNotExist(err) {
 		t.Fatal("close packaged the journal before outbox delivery", err)
 	}
+	lastWrite := g.created.Add(2 * time.Minute)
+	if err := os.Chtimes(filepath.Join(localDir, g.ID+".cast"), lastWrite, lastWrite); err != nil {
+		t.Fatal(err)
+	}
 	// Recover the closed journal before its upload request was persisted.
 	for range 2 {
 		if err := p.recoverReplays(); err != nil {
@@ -108,6 +113,9 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if err != nil || entry.Replay == nil || *entry.Replay != *req {
 		t.Fatal(entry.Replay, err)
 	}
+	if entry.Finish == nil || !entry.Finish.Recovered || entry.Finish.DateEnd != lastWrite.Unix() {
+		t.Fatal("lost recovery close metadata", entry.Finish)
+	}
 	dir, err := p.replays.prepare(entry.Replay)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +124,40 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	_, err = uploadPreparedReplay(dir, func(_, target string) error { targets = append(targets, target); return nil })
 	if err != nil || len(targets) != 2 || targets[0] != "2024-12-31/session/session.0.part.cast.gz" || targets[1] != "2024-12-31/session/session.replay.json" {
 		t.Fatalf("targets %v: %v", targets, err)
+	}
+}
+
+func TestDeliverFinishOnlyClosesOpenSession(t *testing.T) {
+	for _, recovered := range []bool{true, false} {
+		core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var data map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+				t.Error(err)
+			}
+			if r.Method != http.MethodPatch || r.URL.Query().Get("is_finished") != "false" || data["is_finished"] != true {
+				t.Error(r.Method, r.URL, data)
+			}
+			if value, ok := data["is_success"]; (recovered && ok) || (!recovered && value != true) {
+				t.Error("incorrect connection result", data)
+			}
+			if recovered {
+				w.WriteHeader(http.StatusNotFound) // A closed session no longer matches.
+			} else {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("{}"))
+			}
+		}))
+		client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := CoreProvider{client: client}
+		e := envelope{Finish: &finishRequest{SessionID: "session", DateEnd: 100, Recovered: recovered, Connected: !recovered}}
+		err = p.deliver(t.Context(), &e, nil)
+		core.Close()
+		if err != nil || e.Finish != nil {
+			t.Fatal(e.Finish, err)
+		}
 	}
 }
 

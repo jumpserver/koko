@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -270,11 +271,7 @@ func (r *ReplyRecorder) uploadReplay() {
 	var size int64
 	err := asciinema.PrepareReplay(dir)
 	if err == nil {
-		size, err = replay.Upload(dir, r.storage.Upload)
-		if err != nil && r.storage.TypeName() != "server" {
-			server := storage.ServerStorage{StorageType: "server", JmsService: r.jmsService}
-			size, err = replay.Upload(dir, server.Upload)
-		}
+		size, err = UploadCastReplay(r.jmsService, r.storage, dir)
 	}
 	if err == nil {
 		_, err = r.jmsService.FinishReplyWithSize(r.SessionID, size)
@@ -287,6 +284,19 @@ func (r *ReplyRecorder) uploadReplay() {
 	}
 	r.recordLifecycleLog(model.ReplayUploadSuccess, "")
 	_ = os.RemoveAll(dir)
+}
+
+// UploadCastReplay retries the entire V5 recording on Core if object storage fails.
+func UploadCastReplay(client *service.JMService, backend ReplayStorage, dir string) (int64, error) {
+	if backend.TypeName() == "null" {
+		return 0, errors.New("replay storage is disabled")
+	}
+	size, err := replay.Upload(dir, backend.Upload)
+	if err != nil && backend.TypeName() != "server" {
+		server := storage.ServerStorage{StorageType: "server", JmsService: client}
+		return replay.Upload(dir, server.Upload)
+	}
+	return size, err
 }
 
 func (r *ReplyRecorder) recordLifecycleLog(event model.LifecycleEvent, reason string) {
