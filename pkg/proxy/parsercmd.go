@@ -416,6 +416,7 @@ var passwordPromptRegexps = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\[sudo]\s*password\s*for\s+.*:`), // [sudo] password for user:
 	regexp.MustCompile(`(?i)enter\s+passphrase\s+for\s+.*:`), // SSH/GPG 私钥 passphrase
 	regexp.MustCompile(`(?i)passphrase\s+for\s+key\s+.*:`),   // git/ssh key 提示
+	regexp.MustCompile(`(?i)password\s+for\s+'.*':?$`),       // git: Password for 'https://user@host':
 	regexp.MustCompile(`(?i)请输入密码[:：]?$`),
 	regexp.MustCompile(`(?i)mot de passe[:：]?$`),
 	regexp.MustCompile(`(?i)contraseña[:：]?$`),
@@ -429,7 +430,7 @@ func IsPasswordPrompt(ps1 string) bool {
 			return true
 		}
 	}
-	return false
+	return isLocalizedPasswordPrompt(ps1)
 }
 
 var tmuxBar2Regx = regexp.MustCompile(`\[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+\x1b\(B`)

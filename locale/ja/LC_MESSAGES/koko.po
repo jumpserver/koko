@@ -1359,3 +1359,28 @@ msgstr "リクエストに失敗しました（HTTP %d）。"
 
 msgid "Invalid response from server."
 msgstr "サーバーからの応答が無効です。"
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"%s のパスワード:\n"
+"1 番目の要素 (現在のパスワード):\n"
+"1 番目の要素:\n"
+"2 番目の要素 (オプション):\n"
+"2 番目の要素:\n"
+"[sudo] %s のパスワード:\n"
+"PIN の入力:\n"
+"パスワード:\n"
+"ログインするには root のパスワードを入力してください:\n"
+"古いパスワード:\n"
+"新しい%sパスワード:\n"
+"新しい%sパスワードを再入力してください:\n"
+"新しいパスワード:\n"
+"新しいパスワードの再入力:\n"
+"新しいパスワードを再入力してください:\n"
+"新規パスワード:\n"
+"新規パスワード再入力:\n"
+"現在の%sパスワード:\n"
+"現在のパスワード:"
