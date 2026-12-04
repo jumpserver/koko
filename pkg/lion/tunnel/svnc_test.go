@@ -102,8 +102,14 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				_ = files.Serve()
 			}}
 		}
-		go srv.Serve(server.listen)
-		t.Cleanup(func() { srv.Close() })
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(server.listen) }()
+		t.Cleanup(func() {
+			srv.Close()
+			if err := <-done; !errors.Is(err, glider.ErrServerClosed) {
+				t.Errorf("SSH server stopped: %v", err)
+			}
+		})
 	}
 	for _, useGateway := range []bool{false, true} {
 		t.Run(fmt.Sprintf("gateway=%v", useGateway), func(t *testing.T) {
@@ -128,7 +134,9 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if err := c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			greeting := make([]byte, 12)
 			if _, err = io.ReadFull(c, greeting); err != nil || string(greeting) != "RFB 003.008\n" {
 				t.Fatalf("RFB greeting %q: %v", greeting, err)
@@ -225,7 +233,9 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer c.Close()
-				c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if err := c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
 				if _, err = io.ReadFull(c, greeting); err != nil || string(greeting) != "RFB 003.008\n" {
 					t.Fatalf("desktop-only RFB greeting %q: %v", greeting, err)
 				}

@@ -86,8 +86,14 @@ func TestManagedSVNCLogin(t *testing.T) {
 			}
 		}},
 	}
-	go server.Serve(ln)
-	t.Cleanup(func() { server.Close() })
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ln) }()
+	t.Cleanup(func() {
+		server.Close()
+		if err := <-done; !errors.Is(err, glider.ErrServerClosed) {
+			t.Errorf("SSH server stopped: %v", err)
+		}
+	})
 	client, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{User: "test", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey()), Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
