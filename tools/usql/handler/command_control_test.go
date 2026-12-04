@@ -177,6 +177,30 @@ func TestCanceledApprovalStopsReading(t *testing.T) {
 	}
 }
 
+func TestCanceledCommandsReturnToPromptSilently(t *testing.T) {
+	h, _ := openSessionHandler(t, "sqlserver")
+	terminal := h.l.(*rline.Rline)
+	var output strings.Builder
+	terminal.Err = &output
+	lines := []string{"SELECT 1; SELECT 2;", `\drivers`, `\unknown`}
+	terminal.N = func() ([]rune, error) {
+		if len(lines) == 0 {
+			return nil, io.EOF
+		}
+		line := lines[0]
+		lines = lines[1:]
+		return []rune(line), nil
+	}
+	var calls int
+	h.control = testExecute(func(context.Context, commandcontrol.Request, func(context.Context) error) error {
+		calls++
+		return commandcontrol.ErrCommandCanceled
+	})
+	if err := h.Run(); err != nil || calls != 3 || output.Len() != 0 {
+		t.Fatalf("got %d requests, stderr %q, error %v", calls, output.String(), err)
+	}
+}
+
 func TestManagedExplicitTransactionSpansRequests(t *testing.T) {
 	h, _ := openSessionHandler(t, "sqlserver")
 	h.control = testExecute(func(ctx context.Context, _ commandcontrol.Request, run func(context.Context) error) error {

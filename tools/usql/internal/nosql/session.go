@@ -249,8 +249,9 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 					return parseErr
 				}
 			}
-			r.lastErr = parseErr
-			fmt.Fprintln(terminal.Stderr(), "error:", parseErr)
+			if r.reportCommandError(parseErr) {
+				r.lastErr = parseErr
+			}
 		}
 		pending = ""
 		if errors.Is(readErr, io.EOF) {
@@ -305,7 +306,7 @@ func (r *runner) execute(statement string) error {
 	case "exit", "quit", "exit()", "quit()", `\q`:
 		if r.config.Control != nil {
 			if err := r.config.Control.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindMeta, Command: control}, func(context.Context) error { return nil }); err != nil {
-				fmt.Fprintln(r.terminal.Stderr(), "error:", err)
+				r.reportCommandError(err)
 				return err
 			}
 		}
@@ -315,9 +316,7 @@ func (r *runner) execute(statement string) error {
 			err := r.config.Control.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindMeta, Command: control}, func(context.Context) error {
 				return r.help()
 			})
-			if err != nil {
-				fmt.Fprintln(r.terminal.Stderr(), "error:", err)
-			}
+			r.reportCommandError(err)
 			return err
 		}
 		return r.help()
@@ -337,11 +336,18 @@ func (r *runner) execute(statement string) error {
 	} else {
 		err = run(ctx)
 	}
-	if err != nil {
+	if r.reportCommandError(err) {
 		r.lastErr = err
-		fmt.Fprintln(r.terminal.Stderr(), "error:", err)
 	}
 	return err
+}
+
+func (r *runner) reportCommandError(err error) bool {
+	if err == nil || errors.Is(err, commandcontrol.ErrCommandCanceled) {
+		return false
+	}
+	fmt.Fprintln(r.terminal.Stderr(), "error:", err)
+	return true
 }
 
 func (r *runner) help() error {

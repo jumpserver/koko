@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	version              = 4
-	ioTimeout            = 5 * time.Second
-	authorizationTimeout = 15 * time.Minute
-	MaxMessageBytes      = 4096
+	version         = 4
+	ioTimeout       = 5 * time.Second
+	MaxMessageBytes = 4096
 	// JSON can expand one byte to six (e.g. a control character). Enforce
 	// the wire limit before allocating and the command limit after decoding.
 	maxFrameBytes = 12*MaxCommandBytes + MaxMessageBytes
@@ -35,6 +34,8 @@ type message struct {
 	Oversized    bool              `json:"oversized,omitempty"`
 	Capabilities []string          `json:"capabilities,omitempty"`
 	Version      int               `json:"version"`
+	CanCancel    bool              `json:"can_cancel,omitempty"`
+	InputOffset  uint64            `json:"input_offset,omitempty"`
 	Consumed     uint64            `json:"consumed,omitempty"`
 	Fresh        bool              `json:"fresh,omitempty"`
 	ParentID     uint64            `json:"parent_id,omitempty"`

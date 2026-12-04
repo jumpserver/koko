@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
@@ -82,78 +83,159 @@ func TestNativeSQLConfirmationAndAudit(t *testing.T) {
 	}
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		// Let the virtual clock advance between Core requests.
+		w.Header().Set("Connection", "close")
 		switch r.URL.Path {
 		case service.AclCommandReviewURL:
 			var ticket map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&ticket); err != nil || r.Method != http.MethodPost || len(ticket) != 3 || ticket["session_id"] != "test" || ticket["cmd_filter_acl_id"] != "review" || ticket["run_command"] != "ALTER USER app PASSWORD '[redacted]'" {
 				t.Error("unexpected command review payload")
 			}
+			if ticketState.Load() == "submit-failed" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			tickets.Add(1)
 			_, _ = io.WriteString(w, `{"check_ticket_api":{"method":"get","url":"/status"},"close_ticket_api":{"method":"delete","url":"/cancel"}}`)
 		case "/status":
-			_ = json.NewEncoder(w).Encode(model.TicketState{State: model.LabelField(ticketState.Load().(string))})
+			state := model.LabelField(ticketState.Load().(string))
+			if state == "timeout" {
+				state = model.TicketOpen
+			}
+			_ = json.NewEncoder(w).Encode(model.TicketState{State: state, Processor: "reviewer"})
 		case "/cancel":
 			canceled.Add(1)
+			if ticketState.Load() == "review-d" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			_, _ = io.WriteString(w, "{}")
 		default:
 			t.Errorf("unexpected ticket request: %s", r.URL.Path)
 		}
 	}))
 	defer core.Close()
-	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-	token := &model.ConnectToken{Protocol: srvconn.ProtocolPostgresql, ExpireAt: model.ExpireInfo(time.Now().Add(time.Hour).Unix()), User: model.User{ID: "owner-id", Username: "owner"}}
-	s := &Server{
-		ID: "test", connOpts: &ConnectionOptions{authInfo: token}, account: &token.Account, jmsService: api,
-		backgroundRecorder: &CommandRecorder{queue: make(chan *model.Command, 1)},
-		commandACLs:        session.OrderedCommandACLs(rules),
-	}
 	const sql = "SELECT\n protected"
 	for _, tc := range []struct {
 		input, sql, status, acl string
 		risk                    int64
 		run                     bool
 	}{
-		{"y\r", sql, "canceled", "warn", model.WarningLevel, false},
+		{"N", sql, "canceled", "warn", model.WarningLevel, false},
+		{"ctrl-c", sql, "canceled", "warn", model.WarningLevel, false},
+		{"ctrl-d", sql, "canceled", "warn", model.WarningLevel, false},
+		{"no-answer", sql, "canceled", "warn", model.WarningLevel, false},
 		{"confirm", sql, "succeeded", "warn", model.WarningLevel, true},
-		{"review", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"n", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"review-d", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"review-c", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"submit-failed", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"closed", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
+		{"timeout", "ALTER USER app PASSWORD 'reviewed-secret'", "canceled", "review", model.ReviewCancel, false},
 		{"approved", "ALTER USER app PASSWORD 'reviewed-secret'", "succeeded", "review", model.ReviewAccept, true},
 		{"rejected", "ALTER USER app PASSWORD 'reviewed-secret'", "denied", "review", model.ReviewReject, false},
 		{"revoke", sql, "canceled", "warn", model.WarningLevel, false},
 	} {
-		t.Run(strings.TrimSpace(tc.input), func(t *testing.T) {
+		runCase := func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 16*time.Minute)
+			defer cancel()
+			api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := &model.ConnectToken{Protocol: srvconn.ProtocolPostgresql, ExpireAt: model.ExpireInfo(time.Now().Add(time.Hour).Unix()), User: model.User{ID: "owner-id", Username: "owner"}}
+			s := &Server{
+				ID: "test", connOpts: &ConnectionOptions{authInfo: token}, account: &token.Account, jmsService: api,
+				backgroundRecorder: &CommandRecorder{queue: make(chan *model.Command, 1)},
+				commandACLs:        session.OrderedCommandACLs(rules),
+			}
 			ticketState.Store(tc.input)
 			controller := testDatabaseController(s)
+			actor := controller.owner
+			const tail = "SELECT pending;\n"
+			controller.issued = uint64(len(tail))
 			parent, child := net.Pipe()
-			done := make(chan error, 1)
-			go func() { done <- commandcontrol.Serve(ctx, parent, controller) }()
-			client, err := commandcontrol.NewClient(ctx, child, func(message string) {
+			done := make(chan struct{})
+			go func() { defer close(done); _ = commandcontrol.Serve(ctx, parent, controller) }()
+			var retried bool
+			onNotice := func(notice databaseNotice) {
+				message := string(controller.render(notice))
+				if message == "" {
+					return
+				}
 				if strings.Contains(message, "reviewed-secret") {
 					t.Error("review prompt disclosed the password")
 				}
-				_, tail, prompt := strings.Cut(message, "? Type ")
-				if !prompt {
-					if tc.input == "review" && strings.HasPrefix(message, "Waiting for command review.") {
-						controller.filterConfirmation(controller.owner, []byte{CtrlC})
+				if strings.Contains(message, "CTRL+C") {
+					controller.filterConfirmation(controller.owner, []byte("n"))
+					controller.filterConfirmation(controller.owner, []byte("SELECT pending;\r"))
+					switch tc.input {
+					case "review-c", "review-d":
+						key := byte(CtrlC)
+						if tc.input == "review-d" {
+							key = CtrlD
+						}
+						controller.filterConfirmation(controller.owner, []byte{key})
+					}
+					return
+				}
+				if notice.prompt == nil {
+					want := "reviewer " + tc.input
+					switch tc.input {
+					case "submit-failed":
+						want = "Command review submission failed."
+					case "closed":
+						want = "The command review was closed."
+					case "timeout", "no-answer":
+						want = "Command approval timed out."
+					}
+					if !strings.Contains(message, want) {
+						t.Errorf("unexpected review result %q", message)
 					}
 					return
 				}
 				input := tc.input
 				switch tc.input {
-				case "confirm", "revoke", "review", "approved", "rejected":
+				case "no-answer":
+					return
+				case "N":
+					if !retried {
+						retried = true
+						controller.filterConfirmation(controller.owner, []byte("Y\r"))
+						_, _, _ = controller.reserveInput(controller.owner, []byte("Y"), true)
+						return
+					}
+				case "ctrl-c":
+					input = string([]byte{CtrlC})
+				case "ctrl-d":
+					input = string([]byte{CtrlD})
+				case "confirm":
+					_, _, _ = controller.reserveInput(controller.owner, []byte{CtrlC, 'Y'}, true)
+					input = "y"
+				case "revoke", "review-c", "review-d", "approved", "rejected", "submit-failed", "closed", "timeout":
 					if tc.input == "revoke" {
 						s.permission.Revoke(time.Now())
 					}
-					code, _, _ := strings.Cut(tail, " ")
-					input = code + "\r"
+					input = "Y"
 				}
 				if consumed, _ := controller.filterConfirmation(controller.owner, []byte(input)); !consumed {
 					t.Error("confirmation leaked to child")
 				}
+			}
+			go func() {
+				for {
+					select {
+					case notice := <-controller.notices:
+						onNotice(notice)
+					case <-ctx.Done():
+						return
+					case <-done:
+						return
+					}
+				}
+			}()
+			client, err := commandcontrol.NewClient(ctx, child, func(string) {
+				t.Error("approval text was sent to usql")
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -162,18 +244,26 @@ func TestNativeSQLConfirmationAndAudit(t *testing.T) {
 				_ = client.Close()
 				<-done
 			}()
+			editor := client.EditorInput(nil, io.NopCloser(strings.NewReader(tail)))
+			start := time.Now()
 			ran := false
 			err = client.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindSQL, Command: tc.sql}, func(runCtx context.Context) error {
 				commandcontrol.RowsReturned(runCtx, 0)
 				ran = true
 				return nil
 			})
-			wantErr := commandcontrol.ErrSessionCanceled
+			wantErr := commandcontrol.ErrCommandCanceled
+			if tc.input == "revoke" {
+				wantErr = commandcontrol.ErrSessionCanceled
+			}
 			if tc.input == "rejected" {
 				wantErr = commandcontrol.ErrDenied
 			}
 			if ran != tc.run || (tc.run && err != nil) || (!tc.run && !errors.Is(err, wantErr)) {
 				t.Fatalf("%q: ran=%t, error=%v", tc.input, ran, err)
+			}
+			if tc.input == "timeout" && time.Since(start) != 15*time.Minute {
+				t.Fatalf("command canceled after %s", time.Since(start))
 			}
 			select {
 			case record := <-s.backgroundRecorder.queue:
@@ -185,9 +275,27 @@ func TestNativeSQLConfirmationAndAudit(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("missing command audit")
 			}
-		})
+			if errors.Is(err, commandcontrol.ErrCommandCanceled) || errors.Is(err, commandcontrol.ErrDenied) {
+				if err := client.Ready(ctx, true); err != nil {
+					t.Fatal("editor did not resume", err)
+				}
+				if _, err := editor.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatal("editor retained input from the canceled or rejected command")
+				}
+			}
+			if tc.input == "timeout" {
+				const fresh = "SELECT 1"
+				if write, _, err := controller.reserveInput(actor, []byte(fresh+";\r"), false); !write || err != nil {
+					t.Fatal("editor refused fresh input", err)
+				}
+				if err := client.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindSQL, Command: fresh}, func(context.Context) error { return nil }); err != nil {
+					t.Fatal("fresh command failed after review timeout", err)
+				}
+			}
+		}
+		t.Run(tc.input, func(t *testing.T) { synctest.Test(t, runCase) })
 	}
-	if tickets.Load() != 3 || canceled.Load() != 1 {
+	if tickets.Load() != 6 || canceled.Load() != 3 {
 		t.Fatalf("submitted %d tickets, canceled %d", tickets.Load(), canceled.Load())
 	}
 }
@@ -244,7 +352,7 @@ func TestDatabaseInputOwnership(t *testing.T) {
 	c := newDatabaseController(&Server{})
 	a := databaseActor{terminal: "a", primary: true}
 	b := databaseActor{terminal: "b"}
-	if write, _, err := c.reserveInput(a, []byte("one\rtwo\r")); !write || err != nil {
+	if write, _, err := c.reserveInput(a, []byte("one\rtwo\r"), false); !write || err != nil {
 		t.Fatal(err)
 	}
 	for _, boundary := range []struct {
@@ -254,14 +362,14 @@ func TestDatabaseInputOwnership(t *testing.T) {
 		if err := c.Ready(t.Context(), boundary.fresh, boundary.offset); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := c.reserveInput(b, []byte("x")); !errors.Is(err, errEditorBusy) {
+		if _, _, err := c.reserveInput(b, []byte("x"), false); !errors.Is(err, errEditorBusy) {
 			t.Fatal("transferred a pending edit")
 		}
 	}
 	if err := c.Ready(t.Context(), true, 8); err != nil {
 		t.Fatal(err)
 	}
-	if write, _, err := c.reserveInput(b, []byte("x")); !write || err != nil {
+	if write, _, err := c.reserveInput(b, []byte("x"), false); !write || err != nil {
 		t.Fatal("second writer never acquired editor")
 	}
 	if c.Ready(t.Context(), true, 10) == nil {
@@ -270,19 +378,12 @@ func TestDatabaseInputOwnership(t *testing.T) {
 }
 
 func TestDatabaseWriterStopsOnInterruptedReservation(t *testing.T) {
-	for _, paused := range []bool{false, true} {
-		c := &databaseController{}
-		session := &SwitchSession{}
-		if paused {
-			session.pausedStatus.Store(true)
-		} else {
-			c.prompt = &databaseConfirmation{}
-		}
-		requests, failures := startSessionWriter(sessionWriterTestConnection{}, t.Context().Done(), session.filterUserInput)
-		requests <- sessionWriteRequest{data: []byte("pending"), policy: c}
-		if err := <-failures; !errors.Is(err, errInterruptedDatabaseWrite) {
-			t.Fatalf("paused %t: %v", paused, err)
-		}
+	session := &SwitchSession{}
+	session.pausedStatus.Store(true)
+	requests, failures := startSessionWriter(sessionWriterTestConnection{}, t.Context().Done(), session.filterUserInput)
+	requests <- sessionWriteRequest{data: []byte("pending"), reserved: true}
+	if err := <-failures; !errors.Is(err, errInterruptedDatabaseWrite) {
+		t.Fatal(err)
 	}
 }
 

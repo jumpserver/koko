@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
+	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
 
@@ -73,7 +75,11 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 		t.Fatal("missing PostgreSQL port")
 	}
 	useNativeSQLTestBinary(t, binary)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	previous := config.GlobalConfig
+	config.GlobalConfig = &config.Config{RootPath: "../.."}
+	i18n.Initial()
+	config.GlobalConfig = previous
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	password, _ := u.User.Password()
 	conn, err := srvconn.NewUSQLConnection(srvconn.SqlSchema("postgres"), srvconn.SqlHost(u.Hostname()), srvconn.SqlPort(port),
@@ -88,9 +94,10 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 	user := &sqlPTYOwner{bridgeUSQLUser: bridgeUSQLUser{Conn: owner, ctx: ctx}}
 	token := &model.ConnectToken{Protocol: srvconn.ProtocolPostgresql, ExpireAt: model.ExpireInfo(time.Now().Add(time.Hour).Unix()), User: model.User{ID: "owner", Username: "owner"}}
 	audit := make(chan *model.Command, 1)
-	server := &Server{ID: user.ID(), UserConn: user, jmsService: api, connOpts: &ConnectionOptions{authInfo: token}, account: &token.Account,
+	server := &Server{ID: user.ID(), UserConn: user, jmsService: api, connOpts: &ConnectionOptions{authInfo: token, i18nLang: "zh-cn"}, account: &token.Account,
 		terminalConf: &model.TerminalConfig{ReplayStorage: model.ReplayConfig{TypeName: "null"}},
 		commandACLs: model.CommandACLs{
+			{ID: "review-delete", Action: model.ActionReview, CommandGroups: []model.CommandFilterItem{{RePattern: "^DELETE"}}},
 			{ID: "no-insert", Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{RePattern: "^INSERT"}}},
 			{ID: "count-warning", Action: model.ActionWarning, CommandGroups: []model.CommandFilterItem{{RePattern: "^SELECT count"}}},
 			{ID: "confirm-read", Action: model.ActionNotifyAndWarn, CommandGroups: []model.CommandFilterItem{{RePattern: "^SELECT"}}},
@@ -138,11 +145,19 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 	memberInput := func(data string) {
 		room.Receive(&exchange.RoomMessage{Event: exchange.DataEvent, Body: []byte(data), Meta: member})
 	}
-	for _, step := range []struct{ sql, output, actor string }{
-		{"CREATE TEMP TABLE koko_audit (value int);", "succeeded", "owner"},
-		{"INSERT INTO koko_audit\nVALUES (1);", "denied", "guest"},
-		{"SELECT value\nFROM koko_audit;", "rows returned: 0", "guest"},
-		{"SELECT count(*) FROM koko_audit;", "rows returned: 1", "AI"},
+	for _, step := range []struct {
+		sql, output, actor string
+		reviewKey          byte
+	}{
+		{"CREATE TEMP TABLE koko_audit (value int);", "succeeded", "owner", 0},
+		{"INSERT INTO koko_audit\nVALUES (1);", "denied", "guest", 0},
+		{"SELECT value\nFROM koko_audit;", "rows returned: 0", "guest", 0},
+		{"DELETE FROM koko_audit;", "canceled", "owner", 'n'},
+		{"DELETE FROM koko_audit;", "canceled", "owner", CtrlC},
+		{"DELETE FROM koko_audit;", "canceled", "owner", CtrlD},
+		{"DELETE FROM koko_audit;", "denied", "owner", 'Y'},
+		{"SELECT count(*) FROM koko_audit;", "rows returned: 1", "owner", 0},
+		{"SELECT count(*) FROM koko_audit;", "rows returned: 1", "AI", 0},
 	} {
 		if step.actor == "AI" {
 			user.source.Store(model.CommandSourceAI)
@@ -150,24 +165,45 @@ func TestLiveNativeSQLPostgres(t *testing.T) {
 			server.AuthorizeAgentToolCommand(step.sql, &rule)
 		}
 		data := strings.ReplaceAll(step.sql, "\n", "\r") + "\r"
-		if step.actor == "guest" {
+		switch {
+		case step.reviewKey != 0:
+			paste := step.sql + " DROP TABLE koko_audit;\r" + strings.Repeat("DROP TABLE koko_audit;\r", 900)
+			written := make(chan error, 1)
+			go func() { _, err := io.WriteString(peer, paste); written <- err }()
+			expect("需要复核，是否继续？[Y/N]")
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			if step.reviewKey != 'n' {
+				if _, err := io.WriteString(peer, "Y"); err != nil {
+					t.Fatal(err)
+				}
+				expect("工单审核人：DBA")
+				expect("可复制审核地址，通知审核人：/tickets/1")
+				expect("取消按 CTRL+C 或 CTRL+D。")
+				if _, err := io.WriteString(peer, "DROP TABLE koko_audit;\r"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step.reviewKey == 'Y' {
+				expect("DBA 审核拒绝")
+			} else if _, err := peer.Write([]byte{step.reviewKey}); err != nil {
+				t.Fatal(err)
+			}
+		case step.actor == "guest":
 			memberInput(data)
-		} else if _, err := io.WriteString(peer, data); err != nil {
-			t.Fatal(err)
-		}
-		if step.actor == "guest" && strings.HasPrefix(step.sql, "SELECT") {
-			expect("Confirm risky command? Type ")
-			answer, err := reader.ReadSlice(' ')
-			if err != nil {
+			if strings.HasPrefix(step.sql, "SELECT") {
+				expect("告警通知将发送给管理员。是否继续？[Y/N]")
+				if _, err := io.WriteString(peer, "Y"); err != nil {
+					t.Fatal(err)
+				}
+				expect("只有提交该命令的操作者才能回答此提示。")
+				memberInput("y")
+			}
+		default:
+			if _, err := io.WriteString(peer, data); err != nil {
 				t.Fatal(err)
 			}
-			code := strings.TrimSuffix(string(answer), " ") + "\r"
-			// The primary operator cannot confirm a guest's command, even with the code.
-			if _, err := io.WriteString(peer, code); err != nil {
-				t.Fatal(err)
-			}
-			expect(errEditorBusy.Error())
-			memberInput(code)
 		}
 		// The result can arrive before usql acknowledges the next fresh
 		// boundary. Wait for its rendered empty prompt before switching writers.
@@ -261,7 +297,7 @@ func TestLiveNativeSQLDrivers(t *testing.T) {
 				{`\dt koko_native_fixture_absent`, "[succeeded]", "rows returned: 0"},
 			} {
 				line := []byte(step.sql + "\r")
-				if ok, _, err := controller.reserveInput(actor, line); !ok || err != nil {
+				if ok, _, err := controller.reserveInput(actor, line, false); !ok || err != nil {
 					t.Fatal("could not reserve database input")
 				}
 				if _, err := conn.Write(line); err != nil {

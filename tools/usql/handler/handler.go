@@ -268,7 +268,7 @@ var helpQuitExitRE = regexp.MustCompile(fmt.Sprintf(`(?im)^(%s|%s|%s)\s*$`, text
 
 // Run executes queries and commands.
 func (h *Handler) Run() error {
-	stdout, stderr, iactive := h.l.Stdout(), h.l.Stderr(), h.l.Interactive()
+	stdout, iactive := h.l.Stdout(), h.l.Interactive()
 	// display welcome info
 	if iactive && env.Get("QUIET") == "off" {
 		// logo
@@ -282,6 +282,17 @@ func (h *Handler) Run() error {
 		fmt.Fprintln(stdout)
 	}
 	var lastErr error
+	for {
+		err := h.runStatements(&lastErr)
+		if !errors.Is(err, commandcontrol.ErrCommandCanceled) || h.control == nil || h.control.Closed() {
+			return err
+		}
+		h.discardPending()
+	}
+}
+
+func (h *Handler) runStatements(lastErr *error) error {
+	stdout, stderr, iactive := h.l.Stdout(), h.l.Stderr(), h.l.Interactive()
 	for {
 		var execute bool
 		// set prompt
@@ -310,7 +321,7 @@ func (h *Handler) Run() error {
 			return h.control.Execute(context.Background(), commandcontrol.Request{Kind: commandcontrol.KindSQL, Oversized: true}, denyOversized)
 		case err != nil:
 			if err == io.EOF {
-				return lastErr
+				return *lastErr
 			}
 			return err
 		}
@@ -325,11 +336,11 @@ func (h *Handler) Run() error {
 					h.discardPending()
 					cause := err
 					err = h.authorize(context.Background(), commandcontrol.KindMeta, "[unsupported SQL client command]", "", func(context.Context) error { return cause })
-					if h.controlEnded(err) {
+					if h.controlInterrupted(err) {
 						return err
 					}
 				}
-				lastErr = WrapErr(cmd, err)
+				*lastErr = WrapErr(cmd, err)
 				switch {
 				case err == text.ErrUnknownCommand:
 					fmt.Fprintln(stderr, fmt.Sprintf(text.InvalidCommand, cmd))
@@ -342,14 +353,14 @@ func (h *Handler) Run() error {
 			}
 			// run
 			opt, err = h.runMeta(cmd, params, r)
-			if err != nil && h.controlEnded(err) {
+			if err != nil && h.controlInterrupted(err) {
 				return err
 			}
 			if err != nil && err != rline.ErrInterrupt {
 				if h.control != nil {
 					h.discardPending()
 				}
-				lastErr = WrapErr(cmd, err)
+				*lastErr = WrapErr(cmd, err)
 				fmt.Fprintln(stderr, "error:", err)
 				continue
 			}
@@ -392,10 +403,10 @@ func (h *Handler) Run() error {
 							err = h.control.Execute(ctx, req, func(context.Context) error { return nil })
 							stop()
 							if err != nil {
-								if h.controlEnded(err) {
+								if h.controlInterrupted(err) {
 									return err
 								}
-								lastErr = err
+								*lastErr = err
 								fmt.Fprintln(stderr, "error:", err)
 								h.discardPending()
 								continue
@@ -423,13 +434,13 @@ func (h *Handler) Run() error {
 				switch {
 				case h.batch && batch:
 					err = fmt.Errorf("cannot perform %s in existing batch", typ)
-					lastErr = WrapErr(h.buf.String(), err)
+					*lastErr = WrapErr(h.buf.String(), err)
 					fmt.Fprintln(stderr, "error:", err)
 					continue
 				// cannot use \g* while accumulating statements for batch queries
 				case h.batch && typ != h.batchEnd && opt.Exec != metacmd.ExecNone:
 					err = errors.New("cannot force batch execution")
-					lastErr = WrapErr(h.buf.String(), err)
+					*lastErr = WrapErr(h.buf.String(), err)
 					fmt.Fprintln(stderr, "error:", err)
 					continue
 				case batch:
@@ -480,14 +491,13 @@ func (h *Handler) Run() error {
 					raw = strings.Join(h.input.lines, "\n")
 					h.input.boundary = true
 				}
-				if err = h.execute(ctx, out, opt, h.lastPrefix, h.last, raw, forceBatch, h.unbind()...); err != nil {
-					if h.controlEnded(err) {
-						// Readline and the kernel may have already buffered additional
-						// pasted lines. End this session at the cancellation boundary.
-						stop()
+				err = h.execute(ctx, out, opt, h.lastPrefix, h.last, raw, forceBatch, h.unbind()...)
+				stop()
+				if err != nil {
+					if h.controlInterrupted(err) {
 						return err
 					}
-					lastErr = WrapErr(h.last, err)
+					*lastErr = WrapErr(h.last, err)
 					if h.control != nil {
 						h.discardPending()
 					}
@@ -497,14 +507,12 @@ func (h *Handler) Run() error {
 							h.buf.Reset([]rune{}) // empty the buffer so no other statements are run
 							continue
 						} else {
-							stop()
 							return err
 						}
 					} else {
 						fmt.Fprintln(stderr, "error:", err)
 					}
 				}
-				stop()
 			}
 		}
 	}

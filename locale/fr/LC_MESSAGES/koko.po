@@ -1401,3 +1401,15 @@ msgstr "[numéro] Sélectionner un actif"
 
 msgid "[number] View assets in this node"
 msgstr "[numéro] Voir les actifs de ce nœud"
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "Seule la personne qui a soumis la commande peut répondre à cette question."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "Une autre personne saisit une commande de base de données. Attendez la prochaine invite."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "La demande de validation a été clôturée. La commande n’a pas été exécutée."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "Le délai d’approbation de la commande a expiré. La commande n’a pas été exécutée."

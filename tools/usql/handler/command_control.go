@@ -26,8 +26,8 @@ var (
 	errCommandTooLong = errors.New("SQL input exceeds the command control limit")
 )
 
-func (h *Handler) controlEnded(err error) bool {
-	return h.control != nil && (h.control.Closed() || errors.Is(err, commandcontrol.ErrSessionCanceled))
+func (h *Handler) controlInterrupted(err error) bool {
+	return h.control != nil && (h.control.Closed() || errors.Is(err, commandcontrol.ErrSessionCanceled) || errors.Is(err, commandcontrol.ErrCommandCanceled))
 }
 
 func (h *Handler) discardPending() {

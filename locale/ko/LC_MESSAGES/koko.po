@@ -1359,3 +1359,15 @@ msgstr "요청에 실패했습니다(HTTP %d)."
 
 msgid "Invalid response from server."
 msgstr "서버 응답이 올바르지 않습니다."
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "이 명령을 제출한 사용자만 이 질문에 응답할 수 있습니다."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "다른 사용자가 데이터베이스 명령을 입력하고 있습니다. 다음 프롬프트가 표시될 때까지 기다리세요."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "명령 승인 요청이 종료되었습니다. 명령은 실행되지 않았습니다."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "명령 승인 시간이 초과되었습니다. 명령이 실행되지 않았습니다."

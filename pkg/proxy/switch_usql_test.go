@@ -53,6 +53,14 @@ func setupUSQLBridge(t *testing.T) *service.JMService {
 	t.Helper()
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == service.AclCommandReviewURL {
+			_, _ = io.WriteString(w, `{"ticket_detail_page_url":"/tickets/1","assignees":["DBA"],"check_ticket_api":{"method":"get","url":"/status"},"close_ticket_api":{"method":"delete","url":"/cancel"}}`)
+			return
+		}
+		if r.URL.Path == "/status" {
+			_, _ = io.WriteString(w, `{"state":"rejected","processor":"DBA"}`)
+			return
+		}
 		_, _ = w.Write([]byte("{}"))
 	}))
 	t.Cleanup(core.Close)
