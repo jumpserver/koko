@@ -2,10 +2,13 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/i18n"
+	"github.com/jumpserver/koko/pkg/utils"
 )
 
 const (
@@ -124,4 +127,29 @@ func stripNewLine(cmd string) string {
 	cmd = strings.ReplaceAll(cmd, "\r", "")
 	cmd = strings.ReplaceAll(cmd, "\n", "")
 	return cmd
+}
+
+func commandWarningPrompt(lang i18n.LanguageCode) string {
+	return lang.T("The command you executed is risky and an alert notification will be sent to the administrator. Do you want to continue?[Y/N]")
+}
+
+func commandReviewPrompt(lang i18n.LanguageCode, command string) string {
+	return fmt.Sprintf(lang.T("The command '%s' requires review. Continue or not [Y/n]?"), command)
+}
+
+func commandReviewWaiting(lang i18n.LanguageCode, command, reviewers, detailURL string) string {
+	lines := []string{
+		lang.T("Need ticket confirm to execute command, already send email to the reviewers"),
+		fmt.Sprintf(lang.T("Ticket Reviewers: %s"), reviewers),
+		fmt.Sprintf(lang.T("Could copy website URL to notify reviewers: %s"), detailURL),
+		fmt.Sprintf(lang.T("Please waiting for the reviewers to confirm command `%s`, cancel by CTRL+C or CTRL+D."), command),
+	}
+	return utils.WrapperString(utils.CharNewLine+strings.Join(lines, utils.CharNewLine)+utils.CharNewLine, utils.Green)
+}
+
+func commandReviewResult(lang i18n.LanguageCode, processor string, approved bool) string {
+	if approved {
+		return utils.WrapperString(fmt.Sprintf(lang.T("%s approved"), processor), utils.Green)
+	}
+	return utils.WrapperString(fmt.Sprintf(lang.T("%s rejected"), processor), utils.Red)
 }

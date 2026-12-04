@@ -43,14 +43,27 @@ type progressKey struct{}
 // Progress sends a policy prompt or review status to the managed client.
 // Call it synchronously from Authorize, using the context supplied by Serve.
 func Progress(ctx context.Context, text string) error {
-	send, ok := ctx.Value(progressKey{}).(func(string) error)
+	return progress(ctx, text, 0)
+}
+
+// HoldEditorInput lets the reader finish outstanding pipe writes before the
+// user is asked to confirm. The bytes stay available if approval succeeds.
+func HoldEditorInput(ctx context.Context, through uint64) error {
+	if through == 0 {
+		return nil
+	}
+	return progress(ctx, "", through)
+}
+
+func progress(ctx context.Context, text string, through uint64) error {
+	send, ok := ctx.Value(progressKey{}).(func(string, uint64) error)
 	if !ok {
 		return errors.New("missing command control session")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return send(text)
+	return send(text, through)
 }
 
 func Serve(ctx context.Context, conn net.Conn, controller Controller) error {
@@ -123,7 +136,7 @@ func (s *Session) acceptRequest(ctx context.Context, msgs <-chan incoming, c Con
 		return err
 	}
 	*last = m.ID
-	return s.serveRequest(ctx, msgs, c, req, last)
+	return s.serveRequest(ctx, msgs, c, req, last, m.CanCancel)
 }
 
 func (s *Session) acknowledgeCancel(id uint64) error {
@@ -135,7 +148,7 @@ type authorization struct {
 	err error
 }
 
-func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, controller Controller, req Request, last *uint64) (err error) {
+func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, controller Controller, req Request, last *uint64, canCancel bool) (err error) {
 	result := Result{ID: req.ID, Status: Canceled}
 	var items []ExecutionStatus
 	command, _, _ := strings.Cut(req.Command, "\n")
@@ -158,10 +171,13 @@ func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, contro
 		}
 	}()
 
-	authCtx, cancel := context.WithTimeout(ctx, authorizationTimeout)
+	authCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	authCtx = context.WithValue(authCtx, progressKey{}, func(text string) error {
-		return writeMessage(s.conn, message{Type: "progress", ID: req.ID, Message: text})
+	authCtx = context.WithValue(authCtx, progressKey{}, func(text string, through uint64) error {
+		if through != 0 && !canCancel {
+			return nil
+		}
+		return writeMessage(s.conn, message{Type: "progress", ID: req.ID, Message: text, InputOffset: through})
 	})
 	decision := make(chan authorization, 1)
 	go func() {
@@ -172,17 +188,13 @@ func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, contro
 	var d authorization
 	select {
 	case d = <-decision:
-		if authCtx.Err() != nil {
-			d.err = authCtx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		cancel()
-	case <-authCtx.Done():
-		cancel()
+	case <-ctx.Done():
 		<-decision
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		d.err = context.DeadlineExceeded
+		return ctx.Err()
 	case m := <-msgs:
 		cancel()
 		<-decision
@@ -211,16 +223,25 @@ func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, contro
 		result.Status = Denied
 	case Allow:
 		result.Status = Unknown
-	case Abort:
+	case Cancel, Abort:
 		result.Status = Canceled
 	default:
 		return errProtocol
 	}
-	err = writeMessage(s.conn, message{Type: "decision", ID: req.ID, Action: d.Action, Message: d.Message})
-	if d.Action == Abort {
+	reply := message{Type: "decision", ID: req.ID, Action: d.Action, Message: d.Message, InputOffset: d.InputOffset}
+	if d.Action == Deny && d.InputOffset != 0 {
+		// Clients already understand Cancel as a request to discard this paste.
+		// Keep the review rejection distinct in the result and the audit.
+		reply.Action, reply.Status = Cancel, Denied
+	}
+	if reply.Action == Cancel && !canCancel {
+		reply.Action = Abort // Older clients cannot discard their unread editor input.
+	}
+	err = writeMessage(s.conn, reply)
+	if reply.Action == Abort {
 		return errors.Join(ErrSessionCanceled, err)
 	}
-	if d.Action == Deny || err != nil {
+	if d.Action != Allow || err != nil {
 		return err
 	}
 	for {

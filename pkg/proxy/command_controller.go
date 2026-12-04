@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,12 +11,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/pkg/utils"
 )
 
 // The bridge derives this identity from authenticated room input. The raw
@@ -47,7 +46,8 @@ type databaseCommand struct {
 }
 
 type databaseController struct {
-	server *Server
+	server  *Server
+	notices chan databaseNotice
 	// Serve serializes callbacks. A MongoDB script or Redis cluster command
 	// can have one operation pending beneath its own execution record.
 	pending     map[uint64]*databaseCommand
@@ -60,11 +60,12 @@ type databaseController struct {
 	fresh            bool
 	owner            databaseActor
 	prompt           *databaseConfirmation
-	inputChanged     chan struct{}
 }
 
+const databaseApprovalTimeout = 15 * time.Minute
+
 func newDatabaseController(s *Server) *databaseController {
-	return &databaseController{server: s, pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand), inputChanged: make(chan struct{}, 1)}
+	return &databaseController{server: s, notices: make(chan databaseNotice), pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand)}
 }
 
 // Existing ACLs can match text as originally typed, including one line of a
@@ -120,7 +121,7 @@ func (s *Server) matchDatabaseACL(representations ...string) (CommandACLDecision
 	return best, conflict
 }
 
-func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.Request) (commandcontrol.Decision, error) {
+func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.Request) (decision commandcontrol.Decision, err error) {
 	deny := func(message string) (commandcontrol.Decision, error) {
 		return commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Deny, Message: message}, nil
 	}
@@ -227,9 +228,28 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 			}
 			reviewText = parent.Command
 		}
-		approvalCtx, stop := context.WithCancel(ctx)
+		cancelRisk := item.RiskLevel
+		deadline := time.Now().Add(databaseApprovalTimeout)
+		approvalCtx, stop := context.WithDeadline(ctx, deadline)
 		defer stop()
-		defer c.clearPrompt()
+		defer func() {
+			// Check the deadline even if a concurrent approval beat the timer callback.
+			timedOut := !time.Now().Before(deadline) && approvalCtx.Err() != context.Canceled && ctx.Err() == nil
+			if timedOut {
+				message := s.connOpts.getLang().T("Command approval timed out. The command was not executed.")
+				_ = c.display(ctx, utils.WrapperString(message, utils.Red)+utils.CharNewLine, nil)
+			}
+			c.inputMu.Lock()
+			defer c.inputMu.Unlock()
+			if ctx.Err() == nil && (timedOut || c.prompt != nil && c.prompt.interrupted) {
+				item.RiskLevel = cancelRisk
+				decision = commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Cancel}
+			}
+			if decision.Action == commandcontrol.Cancel || decision.Action == commandcontrol.Deny {
+				decision.InputOffset = c.issued
+			}
+			c.prompt = nil
+		}()
 		if err := c.confirm(approvalCtx, stop, item.actor, reviewText, rule.Action); err != nil {
 			return abort(err.Error())
 		}
@@ -242,18 +262,35 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 			rule, err = s.reviewDisplayCommand(approvalCtx, rule, reviewText, func(update CommandACLDecision) {
 				if !shown {
 					shown = true
-					if err := commandcontrol.Progress(approvalCtx, "Waiting for command review. "+strconv.QuoteToGraphic(update.DetailURL)); err != nil {
+					message := commandReviewWaiting(s.connOpts.getLang(), terminalReviewText(reviewText),
+						terminalReviewText(strings.Join(update.Reviewers, ", ")), terminalReviewText(update.DetailURL))
+					if err := c.display(approvalCtx, message, nil); err != nil {
 						stop()
 					}
 				}
 			}, item.actor.user.UserId)
-			if err != nil {
+			if err != nil || rule.ReviewClosed {
+				if cause := approvalCtx.Err(); cause != nil {
+					return abort(cause.Error())
+				}
+				if cause := s.CheckAgentToolExecution(); cause != nil {
+					return abort(cause.Error())
+				}
+				message := s.connOpts.getLang().T("The command review was closed. The command was not executed.")
+				if err != nil {
+					message = terminalReviewText(err.Error())
+				}
+				if err := c.display(approvalCtx, utils.WrapperString(message, utils.Red)+utils.CharNewLine, nil); err != nil {
+					return abort(err.Error())
+				}
+				return commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Cancel}, nil
+			}
+			approved := rule.Action == model.ActionAccept
+			result := commandReviewResult(s.connOpts.getLang(), terminalReviewText(rule.Processor), approved)
+			if err := c.display(approvalCtx, result+utils.CharNewLine, nil); err != nil {
 				return abort(err.Error())
 			}
-			if rule.ReviewClosed {
-				return abort("command review closed")
-			}
-			if rule.Action != model.ActionAccept {
+			if !approved {
 				item.RiskLevel = model.ReviewReject
 				return deny("command review rejected")
 			}
@@ -383,77 +420,89 @@ func databaseACLMetadata(aclID, groupID string) string {
 	return metadata
 }
 
-// The confirmation is consumed at the Koko writer, before the child PTY.
-// A new unpredictable challenge binds the answer to this prompt even when
-// terminal packets from a paste are still queued.
-type databaseConfirmation struct {
-	actor    databaseActor
-	code     string
-	response string
-	answer   chan bool
-	cancel   context.CancelFunc
+// Escape data interpolated into trusted terminal messages while keeping printable SQL readable.
+func terminalReviewText(text string) string {
+	quoted := strconv.QuoteToGraphic(text)
+	return quoted[1 : len(quoted)-1]
 }
 
-func (c *databaseController) confirm(ctx context.Context, cancel context.CancelFunc, actor databaseActor, sql string, action model.CommandAction) error {
-	answer := make(chan bool, 1)
-	prompt := &databaseConfirmation{actor: actor, code: rand.Text()[:8], answer: answer, cancel: cancel}
-	c.inputMu.Lock()
-	c.prompt = prompt
-	c.inputMu.Unlock()
-	select {
-	case c.inputChanged <- struct{}{}:
-	default:
-	}
-	// Escape terminal controls in the SQL, including embedded prompts, and
-	// send the full statement before presenting its one-time challenge.
-	label := "Confirm risky command"
-	if action == model.ActionReview {
-		label = "Submit command for review"
-	}
-	for quoted := strconv.QuoteToGraphic(sql); quoted != ""; {
-		n := min(len(quoted), commandcontrol.MaxMessageBytes)
-		for n < len(quoted) && !utf8.RuneStart(quoted[n]) {
-			n--
-		}
-		if err := commandcontrol.Progress(ctx, quoted[:n]); err != nil {
-			return errors.New("command confirmation could not be displayed")
-		}
-		quoted = quoted[n:]
-	}
-	message := fmt.Sprintf("%s? Type %s and press Enter to continue. A different answer or Ctrl+C cancels and closes this database session.", label, prompt.code)
-	if err := commandcontrol.Progress(ctx, message); err != nil {
-		return errors.New("command confirmation could not be displayed")
+type databaseNotice struct {
+	text   string
+	prompt *databaseConfirmation
+}
+
+func (c *databaseController) display(ctx context.Context, text string, prompt *databaseConfirmation) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	select {
-	case ok := <-answer:
-		if ok {
-			return nil
-		}
+	case c.notices <- databaseNotice{text: text, prompt: prompt}:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return context.Canceled
 }
 
-func (c *databaseController) confirming() bool {
-	c.inputMu.Lock()
-	defer c.inputMu.Unlock()
-	return c.prompt != nil
+// The bridge stops reading keyboard input while it publishes this notice.
+func (c *databaseController) render(notice databaseNotice) []byte {
+	if notice.prompt != nil {
+		c.inputMu.Lock()
+		defer c.inputMu.Unlock()
+		if notice.prompt != c.prompt || notice.prompt.interrupted || notice.prompt.answer == nil {
+			return nil
+		}
+		notice.prompt.visible = true
+	}
+	return []byte(notice.text)
 }
 
-func (c *databaseController) clearPrompt() {
+// The operator answers at the KoKo writer. Confirmation keys never enter the editor pipe.
+type databaseConfirmation struct {
+	actor       databaseActor
+	answer      chan struct{}
+	visible     bool
+	cancel      context.CancelFunc
+	interrupted bool
+}
+
+func (c *databaseController) confirm(ctx context.Context, cancel context.CancelFunc, actor databaseActor, sql string, action model.CommandAction) error {
+	answer := make(chan struct{}, 1)
+	prompt := &databaseConfirmation{actor: actor, cancel: cancel, answer: answer}
 	c.inputMu.Lock()
-	c.prompt = nil
+	c.prompt = prompt
+	through := c.issued
 	c.inputMu.Unlock()
+	if err := commandcontrol.HoldEditorInput(ctx, through); err != nil {
+		return err
+	}
+	lang := c.server.connOpts.getLang()
+	command := terminalReviewText(sql)
+	message := command + utils.CharNewLine + commandWarningPrompt(lang)
+	if action == model.ActionReview {
+		message = commandReviewPrompt(lang, command)
+	}
+	for {
+		if err := c.display(ctx, utils.CharNewLine+message+utils.CharNewLine, prompt); err != nil {
+			return err
+		}
+		select {
+		case _, retry := <-answer:
+			if !retry {
+				return ctx.Err()
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (c *databaseController) filterConfirmation(actor databaseActor, data []byte) (consumed, busy bool) {
 	c.inputMu.Lock()
 	defer c.inputMu.Unlock()
-	return c.filterConfirmationLocked(actor, data)
+	return c.filterConfirmationLocked(actor, data, false)
 }
 
-func (c *databaseController) filterConfirmationLocked(actor databaseActor, data []byte) (consumed, busy bool) {
+func (c *databaseController) filterConfirmationLocked(actor databaseActor, data []byte, fragment bool) (consumed, busy bool) {
 	p := c.prompt
 	if p == nil {
 		return false, false
@@ -462,32 +511,42 @@ func (c *databaseController) filterConfirmationLocked(actor databaseActor, data 
 		return false, true
 	}
 	if actor.source == model.CommandSourceAI {
-		// The agent may cancel its own submission. It cannot supply a human confirmation.
-		if p.actor.source == model.CommandSourceAI && bytes.Equal(data, []byte{CtrlC}) {
-			p.cancel()
-			return true, false
+		// Automated input can withdraw its own submission, but cannot confirm it.
+		if p.actor.source != model.CommandSourceAI || !bytes.Equal(data, []byte{CtrlC}) {
+			return false, true
 		}
-		return false, true
+	}
+	// Consume split paste chunks as a whole, including embedded control bytes.
+	// A separate interrupt must still work after a full read on a byte stream.
+	if fragment && len(data) > 1 {
+		return true, false
 	}
 	if bytes.IndexByte(data, CtrlC) >= 0 || bytes.IndexByte(data, CtrlD) >= 0 {
+		p.interrupted = true
 		p.cancel()
 		return true, false
 	}
-	if c.server.operationPaused.Load() {
+	if !p.visible || p.answer == nil || p.interrupted {
 		return true, false
 	}
-	for _, b := range data {
-		switch b {
-		case '\r', '\n':
-			if p.answer != nil {
-				p.answer <- p.response == p.code
+	if !fragment && len(data) == 1 {
+		switch data[0] {
+		case 'n', 'N':
+			p.interrupted = true
+			p.cancel()
+			return true, false
+		case 'y', 'Y':
+			if !c.server.operationPaused.Load() {
+				close(p.answer)
 				p.answer = nil
 			}
-		default:
-			if p.answer != nil && len(p.response) <= len(p.code) {
-				p.response += string([]byte{b})
-			}
+			return true, false
 		}
+	}
+	// Repeat the prompt for an unrecognized key. Coalesce pending redraws.
+	select {
+	case p.answer <- struct{}{}:
+	default:
 	}
 	return true, false
 }
@@ -513,16 +572,20 @@ func (c *databaseController) releaseEditor() {
 }
 
 var errEditorBusy = errors.New("another input source owns the current database command; resubmit at the next prompt")
+var errConfirmationOwner = errors.New("only the operator who submitted the command can answer this prompt")
 
 // reserveInput runs before the nonblocking bridge hands the write to its
 // worker. A short write terminates the session, so a child can never claim
 // bytes for a future writer. No IPC or pipe I/O occurs under this lock.
-func (c *databaseController) reserveInput(actor databaseActor, data []byte) (write, interrupt bool, err error) {
+func (c *databaseController) reserveInput(actor databaseActor, data []byte, fragment bool) (write, interrupt bool, err error) {
 	c.inputMu.Lock()
 	defer c.inputMu.Unlock()
-	if consumed, busy := c.filterConfirmationLocked(actor, data); consumed {
+	if consumed, busy := c.filterConfirmationLocked(actor, data, fragment); consumed {
 		return false, false, nil
 	} else if busy {
+		if !fragment && len(data) == 1 && strings.ContainsRune("YyNn", rune(data[0])) {
+			return false, false, errConfirmationOwner
+		}
 		return false, false, errEditorBusy
 	}
 	if c.owner.terminal != "" && c.owner != actor {

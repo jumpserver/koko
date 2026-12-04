@@ -751,10 +751,11 @@ func (h *tty) JoinRoom(c *Client, roomID string) {
 		h.ws.RecordLifecycleLog(roomID, model.UserJoinSession, logObj)
 		for {
 			buf := make([]byte, 1024)
-			nr, source, err := c.ReadWithSource(buf)
+			nr, source, fragment, err := c.ReadTerminalInput(buf)
 			if nr > 0 && writable {
 				inputMeta := meta
 				inputMeta.Source = source
+				inputMeta.InputFragment = fragment
 				room.Receive(&exchange.RoomMessage{
 					Event: exchange.DataEvent, Body: buf[:nr],
 					Meta: inputMeta})

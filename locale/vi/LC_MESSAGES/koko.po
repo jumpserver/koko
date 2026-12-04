@@ -1328,3 +1328,15 @@ msgstr "Yêu cầu thất bại (HTTP %d)."
 
 msgid "Invalid response from server."
 msgstr "Phản hồi từ máy chủ không hợp lệ."
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "Chỉ người đã gửi lệnh mới có thể trả lời lời nhắc này."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "Một người khác đang nhập lệnh cơ sở dữ liệu. Vui lòng đợi lời nhắc tiếp theo."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "Yêu cầu phê duyệt lệnh đã đóng. Lệnh chưa được thực thi."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "Đã hết thời gian chờ phê duyệt lệnh. Lệnh chưa được thực thi."

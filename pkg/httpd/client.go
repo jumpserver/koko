@@ -21,8 +21,9 @@ import (
 const sessionReadyIdle = 500 * time.Millisecond
 
 type inputSource struct {
-	remaining int
-	source    int
+	fragmented bool
+	remaining  int
+	source     int
 }
 
 type Client struct {
@@ -158,19 +159,28 @@ func (c *Client) Read(p []byte) (n int, err error) {
 }
 
 func (c *Client) ReadWithSource(p []byte) (int, int, error) {
+	n, source, _, err := c.ReadTerminalInput(p)
+	return n, source, err
+}
+
+// ReadTerminalInput preserves the WebSocket input boundary across short pipe reads.
+func (c *Client) ReadTerminalInput(p []byte) (int, int, bool, error) {
 	c.Lock()
 	defer c.Unlock()
 	n, err := c.UserRead.Read(p)
 	source := model.CommandSourceManual
+	var fragment bool
 	c.inputMu.Lock()
 	if n > 0 && len(c.inputSources) > 0 {
 		input := c.inputSources[0]
 		source = input.source
+		fragment = input.fragmented || n < input.remaining
+		input.fragmented = fragment
 		input.remaining -= n
 		c.trimInputSources()
 	}
 	c.inputMu.Unlock()
-	return n, source, err
+	return n, source, fragment, err
 }
 
 // 向客户端发送数据进行1毫秒的防抖处理

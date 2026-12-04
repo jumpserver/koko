@@ -95,15 +95,18 @@ func (r Request) validate() error {
 type Action string
 
 const (
-	Allow Action = "allow"
-	Deny  Action = "deny"
-	Abort Action = "abort" // Canceled approval: discard all queued input and terminate the session.
+	Allow  Action = "allow"
+	Deny   Action = "deny"
+	Cancel Action = "cancel" // Withdraw this command and discard input through InputOffset.
+	Abort  Action = "abort"  // Terminate the session when execution cannot safely resume.
 )
 
 type Decision struct {
-	ID      uint64
-	Action  Action
-	Message string
+	// A reviewed denial or cancellation discards editor input through this byte offset.
+	InputOffset uint64
+	ID          uint64
+	Action      Action
+	Message     string
 }
 
 type ExecutionStatus string
@@ -192,6 +195,7 @@ type Controller interface {
 
 var (
 	ErrOutcomeUnknown  = errors.New("database command outcome unknown")
+	ErrCommandCanceled = errors.New("command approval canceled")
 	ErrDenied          = errors.New("command authorization denied")
 	ErrBusy            = errors.New("command already in progress")
 	ErrSessionCanceled = errors.New("command approval canceled; database session closed")

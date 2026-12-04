@@ -359,7 +359,9 @@ func (s *Server) reviewDisplayCommand(
 		return true
 	})
 	if err != nil {
-		_ = s.jmsService.CancelConfirmByRequestInfo(ticket.CloseReq)
+		if closeErr := s.jmsService.CancelConfirmByRequestInfo(ticket.CloseReq); closeErr != nil {
+			logger.Errorf("Session %s: failed to withdraw command review ticket: %s", s.ID, closeErr)
+		}
 		if contextErr := ctx.Err(); contextErr != nil {
 			err = contextErr
 		}

@@ -24,6 +24,7 @@ type Client struct {
 	last      uint64
 	editing   atomic.Bool
 	consumed  atomic.Uint64
+	editor    *editorInput
 
 	reportsConnection bool
 }
@@ -118,7 +119,12 @@ func (c *Client) exchange(ctx context.Context, m message) (message, error) {
 			if m.Type != "authorize" {
 				return message{}, c.fail(errProtocol)
 			}
-			if c.progress != nil {
+			if reply.InputOffset != 0 {
+				if err := c.syncEditorInput(reply.InputOffset, false); err != nil {
+					return message{}, c.fail(err)
+				}
+			}
+			if c.progress != nil && reply.Message != "" {
 				c.progress(reply.Message)
 			}
 		}
@@ -129,7 +135,37 @@ func (c *Client) exchange(ctx context.Context, m message) (message, error) {
 // pipe on the first Ready. Count bytes consumed by readline, including escape
 // sequences. Bytes prefetched into our buffer still belong to the same writer.
 func (c *Client) EditorInput(tty io.Reader, pipe io.ReadCloser) io.ReadCloser {
-	return &editorInput{client: c, tty: tty, pipe: pipe, data: bufio.NewReader(pipe)}
+	c.editor = &editorInput{client: c, tty: tty, pipe: pipe, data: bufio.NewReader(pipe)}
+	return c.editor
+}
+
+// Readline stops reading at the submitted newline. Bring every byte already
+// reserved by the bridge into its reader, including a write blocked in the
+// pipe. Only a command cancellation advances past these bytes.
+func (c *Client) syncEditorInput(through uint64, discard bool) error {
+	consumed := c.consumed.Load()
+	if through == consumed {
+		return nil
+	}
+	// Both the bridge and the reader are bounded. Reject an invalid offset
+	// before allocating from a wire value.
+	if through < consumed || through-consumed > 2*MaxCommandBytes || c.editor == nil {
+		return errProtocol
+	}
+	n := int(through - consumed)
+	r := c.editor
+	if discard {
+		if _, err := r.data.Discard(n); err != nil {
+			return err
+		}
+		c.consumed.Add(uint64(n))
+		return nil
+	}
+	if n > r.data.Size() {
+		r.data = bufio.NewReaderSize(r.data, 2*MaxCommandBytes)
+	}
+	_, err := r.data.Peek(n)
+	return err
 }
 
 type editorInput struct {
@@ -208,13 +244,12 @@ func (c *Client) Execute(ctx context.Context, req Request, run func(context.Cont
 		}
 		c.mu.Unlock()
 	}()
-	auth := message{Type: "authorize", ID: active.id, Kind: req.Kind, Command: req.Command, Raw: req.Raw, Oversized: req.Oversized, Blocked: req.Blocked}
+	auth := message{Type: "authorize", CanCancel: true, ID: active.id, Kind: req.Kind, Command: req.Command, Raw: req.Raw, Oversized: req.Oversized, Blocked: req.Blocked}
 	if parent != nil {
 		auth.ParentID = parent.id
 	}
-	authCtx, cancel := context.WithTimeout(ctx, authorizationTimeout)
-	decision, err := c.exchange(authCtx, auth)
-	cancel()
+	// KoKo owns the approval deadline and the input boundary to discard on timeout.
+	decision, err := c.exchange(ctx, auth)
 	if err != nil {
 		return err
 	}
@@ -222,6 +257,14 @@ func (c *Client) Execute(ctx context.Context, req Request, run func(context.Cont
 		return c.fail(errProtocol)
 	}
 	switch decision.Action {
+	case Cancel:
+		if err := c.syncEditorInput(decision.InputOffset, true); err != nil {
+			return c.fail(err)
+		}
+		if decision.Status != Denied {
+			return ErrCommandCanceled
+		}
+		fallthrough
 	case Deny, Abort:
 		e := ErrDenied
 		if decision.Action == Abort {
@@ -267,6 +310,8 @@ func (c *Client) Execute(ctx context.Context, req Request, run func(context.Cont
 	switch {
 	case errors.Is(err, ErrOutcomeUnknown):
 		status = Unknown
+	case errors.Is(err, ErrCommandCanceled):
+		status = Canceled
 	case runCtx.Err() != nil:
 		status = Canceled
 		if err == nil {

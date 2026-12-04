@@ -99,7 +99,7 @@ func (s *mongoSession) operation(ctx context.Context, database string, command b
 	}
 	req := commandcontrol.Request{Kind: commandcontrol.KindMongoOperation, Command: text, Raw: commandcontrol.MongoOperationLabel(command[0].Key)}
 	err = s.control.Execute(ctx, req, run)
-	if err != nil && (s.control.Closed() || errors.Is(err, commandcontrol.ErrDenied) || errors.Is(err, commandcontrol.ErrSessionCanceled)) {
+	if err != nil && (s.control.Closed() || errors.Is(err, commandcontrol.ErrDenied) || errors.Is(err, commandcontrol.ErrCommandCanceled) || errors.Is(err, commandcontrol.ErrSessionCanceled)) {
 		// A JavaScript catch handler must not resume a denied or canceled
 		// program, including when the lazy cursor is printed after RunProgram.
 		s.controlErr = err
