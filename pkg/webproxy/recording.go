@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 const (
@@ -39,10 +40,10 @@ type recordingManager struct {
 	root       string
 	ffmpegPath string
 	sessions   map[string]*webRecording
-	encode     func(context.Context, *webRecording) error
 }
 
 type webRecording struct {
+	session       *model.Session
 	mu            sync.Mutex
 	id            string
 	sessionID     string
@@ -68,18 +69,13 @@ type recordedFrame struct {
 	TimestampMS int64  `json:"timestamp_ms"`
 }
 
+// The closed inputs and these settings are sufficient to repeat an interrupted encode.
 type recordingMetadata struct {
-	ID         string          `json:"id"`
-	TargetURL  string          `json:"target_url,omitempty"`
-	Width      int             `json:"width"`
-	Height     int             `json:"height"`
-	StartedAt  time.Time       `json:"started_at"`
-	DurationMS int64           `json:"duration_ms"`
-	Frames     []recordedFrame `json:"frames"`
-	Format     string          `json:"format,omitempty"`
-	ChunkCount int             `json:"chunk_count,omitempty"`
-	VideoBytes int64           `json:"video_bytes,omitempty"`
-	Resized    bool            `json:"resized,omitempty"`
+	Width     int       `json:"width"`
+	Height    int       `json:"height"`
+	StartedAt time.Time `json:"started_at"`
+	Format    string    `json:"format,omitempty"`
+	Resized   bool      `json:"resized,omitempty"`
 }
 
 type recordingResult struct {
@@ -92,9 +88,6 @@ type recordingResult struct {
 }
 
 func newRecordingManager(root, ffmpegPath string) (*recordingManager, error) {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("create Web recording root: %w", err)
 	}
@@ -103,7 +96,6 @@ func newRecordingManager(root, ffmpegPath string) (*recordingManager, error) {
 		ffmpegPath: ffmpegPath,
 		sessions:   make(map[string]*webRecording),
 	}
-	manager.encode = manager.encodeMP4
 	return manager, nil
 }
 
@@ -115,7 +107,7 @@ func (m *recordingManager) start(sessionID, targetURL string, width, height int)
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(m.root, "web", id)
+	dir := filepath.Join(m.root, ".tmp", "web", id, "source")
 	if err = os.MkdirAll(filepath.Join(dir, "frames"), 0o700); err != nil {
 		return nil, fmt.Errorf("create Web recording directory: %w", err)
 	}
@@ -161,52 +153,54 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 		durationMS = recording.lastTimestamp
 	}
 	recording.lastTimestamp = durationMS
-	metadata := recordingMetadata{
-		ID:         recording.id,
-		TargetURL:  recording.targetURL,
-		Width:      recording.width,
-		Height:     recording.height,
-		StartedAt:  recording.startedAt,
-		DurationMS: durationMS,
-		Frames:     append([]recordedFrame(nil), recording.frames...),
-		Format:     recording.format,
-		ChunkCount: recording.chunkCount,
-		VideoBytes: recording.videoBytes,
-		Resized:    recording.resized,
-	}
+	metadata := recordingMetadata{Width: recording.width, Height: recording.height,
+		StartedAt: recording.startedAt, Format: recording.format, Resized: recording.resized}
 	recording.mu.Unlock()
-	if len(metadata.Frames) == 0 && metadata.ChunkCount == 0 {
-		_ = os.RemoveAll(recording.dir)
+	staging := filepath.Dir(recording.dir)
+	if len(recording.frames) == 0 && recording.chunkCount == 0 {
+		_ = os.RemoveAll(staging)
 		return recordingResult{}, errors.New("recording has no frames")
 	}
-
-	metadataJSON, err := json.MarshalIndent(metadata, "", "  ")
+	if recording.format == "" {
+		if err := writeFrameTimeline(recording.dir, recording.frames, durationMS); err != nil {
+			return recordingResult{}, err
+		}
+	}
+	metadataJSON, err := json.Marshal(metadata)
 	if err != nil {
 		return recordingResult{}, err
 	}
-	if err = os.WriteFile(filepath.Join(recording.dir, "recording.json"), metadataJSON, 0o600); err != nil {
-		return recordingResult{}, fmt.Errorf("write Web recording metadata: %w", err)
-	}
-	if err = m.encode(ctx, recording); err != nil {
+	if err = os.WriteFile(filepath.Join(recording.dir, "recording.json"), metadataJSON, 0600); err != nil {
 		return recordingResult{}, err
 	}
-	replayDir := filepath.Join(m.root, recording.startedAt.Format("2006-01-02"))
+	if err = replay.SaveSessionLabels(staging, recording.session); err != nil {
+		return recordingResult{}, err
+	}
+	day := recording.startedAt
+	if recording.session != nil && !recording.session.DateStart.IsZero() {
+		day = recording.session.DateStart.Time
+	}
+	replayDir := filepath.Join(m.root, day.UTC().Format(time.DateOnly))
 	if err = os.MkdirAll(replayDir, 0o700); err != nil {
 		return recordingResult{}, fmt.Errorf("create Web replay directory: %w", err)
 	}
-	replayPath := filepath.Join(replayDir, recording.sessionID+model.SuffixReplayMP4)
-	if err = os.Rename(filepath.Join(recording.dir, "recording.mp4"), replayPath); err != nil {
-		return recordingResult{}, fmt.Errorf("store Web replay: %w", err)
+	dir := filepath.Join(replayDir, recording.sessionID)
+	// Hand off all closed inputs together. From here startup recovery can repeat
+	// encoding and publish the same part even if this process stops.
+	if err = os.Rename(staging, dir); err != nil {
+		return recordingResult{}, fmt.Errorf("publish Web recording inputs: %w", err)
 	}
-	_ = os.RemoveAll(recording.dir)
-
+	if err = metadata.finalize(ctx, dir, m.ffmpegPath); err != nil {
+		return recordingResult{}, err
+	}
+	replayPath := filepath.Join(dir, recording.sessionID+".replay.json")
 	return recordingResult{
 		ID:         id,
 		SessionID:  recording.sessionID,
 		Path:       replayPath,
-		FrameCount: len(metadata.Frames),
+		FrameCount: len(recording.frames),
 		DurationMS: durationMS,
-		ChunkCount: metadata.ChunkCount,
+		ChunkCount: recording.chunkCount,
 	}, nil
 }
 
@@ -232,7 +226,7 @@ func (m *recordingManager) cancel(id string) (string, error) {
 	recording.mu.Lock()
 	recording.closed = true
 	recording.mu.Unlock()
-	return recording.sessionID, os.RemoveAll(recording.dir)
+	return recording.sessionID, os.RemoveAll(filepath.Dir(recording.dir))
 }
 
 func (r *webRecording) addFrame(timestampMS int64, frameData []byte) (bool, int, error) {
@@ -276,15 +270,7 @@ func (r *webRecording) addFrame(timestampMS int64, frameData []byte) (bool, int,
 	return true, len(r.frames), nil
 }
 
-func (m *recordingManager) encodeMP4(ctx context.Context, recording *webRecording) error {
-	if recording.format != "" {
-		return m.encodeVideoMP4(ctx, recording)
-	}
-	recording.mu.Lock()
-	frames := append([]recordedFrame(nil), recording.frames...)
-	durationMS := recording.lastTimestamp
-	recording.mu.Unlock()
-
+func writeFrameTimeline(dir string, frames []recordedFrame, durationMS int64) error {
 	var concat strings.Builder
 	for index, frame := range frames {
 		frameDurationMS := durationMS - frame.TimestampMS
@@ -297,33 +283,42 @@ func (m *recordingManager) encodeMP4(ctx context.Context, recording *webRecordin
 		fmt.Fprintf(&concat, "file 'frames/%s'\nduration %.3f\n", frame.Name, float64(frameDurationMS)/1000)
 	}
 	fmt.Fprintf(&concat, "file 'frames/%s'\n", frames[len(frames)-1].Name)
-	if err := os.WriteFile(filepath.Join(recording.dir, "frames.ffconcat"), []byte(concat.String()), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "frames.ffconcat"), []byte(concat.String()), 0o600); err != nil {
 		return fmt.Errorf("write Web recording timeline: %w", err)
+	}
+	return nil
+}
+
+func (m recordingMetadata) encodeMP4(ctx context.Context, dir, ffmpegPath string) error {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	if m.Format != "" {
+		return m.encodeVideoMP4(ctx, dir, ffmpegPath)
 	}
 
 	encodeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(
 		encodeCtx,
-		m.ffmpegPath,
-		"-y",
+		ffmpegPath,
+		"-nostdin", "-loglevel", "error", "-y",
+		"-threads", "2", "-filter_threads", "1",
 		"-f", "concat",
-		"-safe", "0",
+		"-safe", "1",
 		"-i", "frames.ffconcat",
 		"-an",
 		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264",
+		"-c:v", "libx264", "-threads", "2",
 		"-pix_fmt", "yuv420p",
 		"-movflags", "+faststart",
 		"recording.mp4",
 	)
-	cmd.Dir = recording.dir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if len(output) > 4096 {
-			output = output[len(output)-4096:]
-		}
-		return fmt.Errorf("generate Web recording MP4: %w: %s", err, strings.TrimSpace(string(output)))
+	cmd.Dir = dir
+	var diagnostics recordingErrorBuffer
+	cmd.Stderr = &diagnostics
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("generate Web recording MP4: %w: %s", err, diagnostics.data)
 	}
 	return nil
 }
@@ -424,6 +419,7 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 	recording, err := s.recordings.start(request.SessionID, request.TargetURL, request.Width, request.Height)
 	if err == nil {
 		recording.format = request.Format
+		recording.session = &s.auth.sessions[sessionID].session
 	}
 	s.auth.mu.Unlock()
 	if err != nil {
@@ -527,21 +523,19 @@ func (s *Server) finishSessionRecordings(sessionID string) {
 }
 
 func (s *Server) uploadRecording(result recordingResult) error {
-	info, err := os.Stat(result.Path)
-	if err != nil {
-		return fmt.Errorf("stat Web replay: %w", err)
-	}
+	dir := filepath.Dir(result.Path)
 	s.recordReplayLifecycle(result.SessionID, model.ReplayUploadStart, "")
-	if err = s.coreService.UploadReplay(result.SessionID, result.Path, model.Version4); err != nil {
+	size, err := replay.Upload(dir, func(path, _ string) error { return s.coreService.UploadReplay(result.SessionID, path, model.Version5) })
+	if err != nil {
 		s.recordReplayUploadFailure(result.SessionID, err)
 		return fmt.Errorf("upload Web replay to Core: %w", err)
 	}
-	if _, err = s.coreService.FinishReplyWithSize(result.SessionID, info.Size()); err != nil {
+	if _, err = s.coreService.FinishReplyWithSize(result.SessionID, size); err != nil {
 		s.recordReplayUploadFailure(result.SessionID, err)
 		return fmt.Errorf("finish Core Web replay: %w", err)
 	}
 	s.recordReplayLifecycle(result.SessionID, model.ReplayUploadSuccess, "")
-	if err = os.Remove(result.Path); err != nil {
+	if err = os.RemoveAll(dir); err != nil {
 		logger.Warnf("Remove uploaded Web replay %s failed: %s", result.Path, err)
 	}
 	logger.Infof("Web recording %s uploaded to Core for session %s", result.ID, result.SessionID)

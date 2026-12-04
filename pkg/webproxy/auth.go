@@ -20,6 +20,7 @@ import (
 const proxySessionIdleTimeout = 5 * time.Minute
 
 type proxySession struct {
+	session  model.Session
 	id       string
 	ticket   string
 	ctx      context.Context
@@ -46,7 +47,7 @@ func (s *Server) registerProxySession(apiSession *model.Session, ticketID string
 		return errors.New("too many Web proxy sessions")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	current := &proxySession{id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now()}
+	current := &proxySession{session: *apiSession, id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now()}
 	s.auth.sessions[current.id] = current
 	var expire func()
 	expire = func() {

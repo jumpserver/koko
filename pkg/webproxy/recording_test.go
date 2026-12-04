@@ -37,9 +37,10 @@ func TestRecordingWithSlimFFmpeg(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	manager := &recordingManager{ffmpegPath: ffmpeg}
-	recording := &webRecording{dir: dir, lastTimestamp: 1000, frames: []recordedFrame{{Name: "00000001.jpg", TimestampMS: 0}, {Name: "00000002.jpg", TimestampMS: 400}}}
-	if err := manager.encodeMP4(context.Background(), recording); err != nil {
+	if err := writeFrameTimeline(dir, []recordedFrame{{Name: "00000001.jpg", TimestampMS: 0}, {Name: "00000002.jpg", TimestampMS: 400}}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := (recordingMetadata{}).encodeMP4(context.Background(), dir, ffmpeg); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "recording.mp4"))

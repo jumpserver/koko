@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/replay"
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 )
@@ -42,11 +43,17 @@ type finishRequest struct {
 	ConnectionFailed bool   `json:"connection_failed,omitempty"`
 }
 
-type replayRequest struct {
+type replayKey struct {
 	SessionID string `json:"session_id"`
-	Uploaded  bool   `json:"uploaded,omitempty"`
-	Confirmed bool   `json:"confirmed,omitempty"`
-	Size      int64  `json:"size,omitempty"`
+	// New paths start with session_recordings/. Older paths resolve in the legacy replay directory.
+	Path string `json:"path,omitempty"`
+}
+
+type replayRequest struct {
+	replayKey
+	Uploaded  bool  `json:"uploaded,omitempty"`
+	Confirmed bool  `json:"confirmed,omitempty"`
+	Size      int64 `json:"size,omitempty"`
 }
 
 const nativeOutboxVersion = 2
@@ -117,7 +124,7 @@ func (o *outbox) claimReplays(replayFiles []os.DirEntry) error {
 			return nil
 		}
 		for _, file := range replayFiles {
-			if strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
+			if file.IsDir() && file.Name() != replay.NestedV5Dir && replaySessionID.MatchString(file.Name()) || strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
 				return errLegacyOutbox
 			}
 		}
@@ -277,7 +284,7 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				p.report("audit_spool_checkpoint_failed")
 				return
 			}
-			if err := p.replays.remove(entry.Replay.SessionID); err != nil {
+			if err := p.replays.remove(entry.Replay.replayKey); err != nil {
 				p.report("audit_replay_cleanup_deferred")
 				continue
 			}

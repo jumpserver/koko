@@ -126,7 +126,7 @@ func (b *recordingErrorBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (m *recordingManager) encodeVideoMP4(ctx context.Context, recording *webRecording) error {
+func (m recordingMetadata) encodeVideoMP4(ctx context.Context, dir, ffmpegPath string) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	select {
@@ -136,20 +136,20 @@ func (m *recordingManager) encodeVideoMP4(ctx context.Context, recording *webRec
 		return ctx.Err()
 	}
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-		"-threads", "2", "-max_pixels", "2073600", "-i", "video." + recording.format,
+		"-threads", "2", "-max_pixels", "2073600", "-i", "video." + m.Format,
 		"-map", "0:v:0", "-an", "-map_metadata", "-1"}
-	if recording.format == "mp4" && !recording.resized {
+	if m.Format == "mp4" && !m.Resized {
 		// Chromium's avc3 recording can be remuxed without decoding and re-encoding.
 		args = append(args, "-c:v", "copy")
 	} else {
-		width, height := max(2, recording.width/2*2), max(2, recording.height/2*2)
+		width, height := max(2, m.Width/2*2), max(2, m.Height/2*2)
 		filter := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1", width, height, width, height)
 		args = append(args, "-filter_threads", "1", "-vf", filter,
 			"-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p")
 	}
 	args = append(args, "-movflags", "+faststart", "recording.mp4")
-	cmd := exec.CommandContext(ctx, m.ffmpegPath, args...)
-	cmd.Dir = recording.dir
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd.Dir = dir
 	var diagnostics recordingErrorBuffer
 	cmd.Stderr = &diagnostics
 	if err := cmd.Run(); err != nil {

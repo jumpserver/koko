@@ -1,7 +1,11 @@
 package koko
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,16 +17,20 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
 
+	"github.com/jumpserver/koko/pkg/asciinema"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
+	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/pkg/webproxy"
 )
 
 // uploadRemainReplay 上传遗留的录像
-func uploadRemainReplay(jmsService *service.JMService) {
-	replayDir := config.GetConf().ReplayFolderPath
+func uploadRemainReplay(jmsService *service.JMService, cutoff time.Time, delay time.Duration) {
+	cfg := config.GetConf()
+	replayDir := cfg.ReplayFolderPath
 	conf, err := jmsService.GetTerminalConfig()
 	if err != nil {
 		logger.Error(err)
@@ -30,19 +38,23 @@ func uploadRemainReplay(jmsService *service.JMService) {
 	}
 	replayStorage := proxy.NewReplayStorage(jmsService, &conf)
 	allRemainFiles := make(map[string]RemainReplay)
-	_ = filepath.Walk(replayDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
+	retryClose := make(map[string]time.Time)
+	recordingsDir := filepath.Join(cfg.DataFolderPath, replay.SessionRecordingsDir)
+	walkRemainingReplays(replayDir, recordingsDir, cutoff, func(path string, info os.FileInfo, item RemainReplay) {
+		var closeErr error
+		if item.Version == model.Version5 {
+			closeErr = finishOpenReplaySession(jmsService, path, info.ModTime())
+		} else {
+			_, closeErr = jmsService.SessionFinished(item.Id, common.NewUTCTime(info.ModTime()))
 		}
-		if replayInfo, ok := parseReplayFilename(info.Name()); ok {
-			finishedTime := common.NewUTCTime(info.ModTime())
-			if _, err2 := jmsService.SessionFinished(replayInfo.Id, finishedTime); err2 != nil {
-				logger.Error(err2)
-				return nil
+		if closeErr != nil {
+			logger.Errorf("Close recovered session %s: %v", item.Id, closeErr)
+			if item.Version != model.Version5 {
+				return
 			}
-			allRemainFiles[path] = replayInfo
+			retryClose[path] = info.ModTime()
 		}
-		return nil
+		allRemainFiles[path] = item
 	})
 
 	recordLifecycleLog := func(id string, event model.LifecycleEvent, reason string) {
@@ -56,10 +68,31 @@ func uploadRemainReplay(jmsService *service.JMService) {
 		return
 	}
 
-	logger.Infof("Start upload remain %d replay files 10 min later ", len(allRemainFiles))
-	time.Sleep(10 * time.Minute)
+	logger.Infof("Upload %d remaining replays after %s", len(allRemainFiles), delay)
+	time.Sleep(delay)
 
 	for absPath, remainReplay := range allRemainFiles {
+		if remainReplay.Version == model.Version5 {
+			uploaded, err := recoverReplayBundle(jmsService, replayStorage, absPath)
+			if err != nil {
+				logger.Errorf("Recover session %s replay: %v", remainReplay.Id, err)
+				recordLifecycleLog(remainReplay.Id, model.ReplayUploadFailure, err.Error())
+				continue
+			}
+			if uploaded {
+				recordLifecycleLog(remainReplay.Id, model.ReplayUploadSuccess, "")
+			}
+			if lastActivity, pending := retryClose[absPath]; pending {
+				if err := finishOpenReplaySession(jmsService, absPath, lastActivity); err != nil {
+					logger.Errorf("Close recovered session %s: %v", remainReplay.Id, err)
+					continue
+				}
+			}
+			if err := os.RemoveAll(absPath); err != nil {
+				logger.Errorf("Remove recovered replay %s: %v", absPath, err)
+			}
+			continue
+		}
 		absGzPath := absPath
 		if !remainReplay.IsGzip {
 			switch remainReplay.Version {
@@ -113,6 +146,116 @@ func uploadRemainReplay(jmsService *service.JMService) {
 		logger.Infof("Upload remain replay file %s success", absGzPath)
 	}
 	logger.Info("Upload remain replay done")
+}
+
+// A V5 upload owns its entire session directory. The legacy uploader handles
+// individual files and keeps their original paths and replay versions.
+func walkRemainingReplays(legacyDir, recordingsDir string, cutoff time.Time, visit func(string, os.FileInfo, RemainReplay)) {
+	legacyDir = filepath.Clean(legacyDir)
+	walkSessions := func(root string) {
+		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil || path == root || !info.IsDir() {
+				return nil
+			}
+			if filepath.Dir(path) == root {
+				if _, err := time.Parse(time.DateOnly, info.Name()); err == nil {
+					return nil
+				}
+			} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
+				visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
+			}
+			return filepath.SkipDir
+		})
+	}
+	walkSessions(recordingsDir)
+
+	_ = filepath.Walk(legacyDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.IsDir() {
+			switch path {
+			case recordingsDir, filepath.Join(legacyDir, "web"):
+				return filepath.SkipDir
+			case filepath.Join(legacyDir, replay.NestedV5Dir):
+				walkSessions(path)
+				return filepath.SkipDir
+			}
+			// The earliest V5 layout used a session directory directly under the day.
+			day := filepath.Dir(path)
+			if filepath.Dir(day) == legacyDir && common.IsUUID(info.Name()) {
+				if _, err := time.Parse(time.DateOnly, filepath.Base(day)); err == nil {
+					if info.ModTime().Before(cutoff) {
+						visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
+					}
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if item, ok := parseReplayFilename(info.Name()); ok && info.ModTime().Before(cutoff) {
+			visit(path, info, item)
+		}
+		return nil
+	})
+}
+
+// Core filters and locks the session on PATCH. A closed session no longer
+// matches, so a replay retry preserves its actual disconnect time.
+func finishOpenReplaySession(client *service.JMService, dir string, lastActivity time.Time) error {
+	id := filepath.Base(dir)
+	if raw, err := os.Stat(filepath.Join(dir, id+".cast")); err == nil {
+		lastActivity = raw.ModTime()
+	} else if manifest, err := replay.Load(dir); err == nil && !manifest.DateEnd.IsZero() {
+		lastActivity = manifest.DateEnd
+	}
+	data := map[string]any{"is_finished": true, "date_end": common.NewUTCTime(lastActivity)}
+	resp, err := client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, id), data, nil, map[string]string{"is_finished": "false"})
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+// Keep legacy V2–V4 files on their original upload path. V5 directories are
+// recovered as a unit; a numbered cast part must never be uploaded as V3.
+func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage, dir string) (bool, error) {
+	id := filepath.Base(dir)
+	manifest, err := replay.Load(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		video, videoErr := webproxy.RecoverVideoReplay(context.Background(), dir, config.GetConf().WebProxyFFmpegPath)
+		if videoErr != nil {
+			return false, videoErr
+		}
+		if !video {
+			if raw, statErr := os.Stat(filepath.Join(dir, id+".cast")); statErr == nil && raw.Size() == 0 {
+				// The original recorder creates an empty file until the first output.
+				return false, nil
+			}
+			err = asciinema.PrepareReplay(dir)
+			if err != nil {
+				return false, err
+			}
+		}
+		manifest, err = replay.Load(dir)
+	}
+	if err != nil {
+		return false, err
+	}
+	send := storage.Upload
+	if manifest.Type == "mp4" {
+		send = func(path, _ string) error { return client.UploadReplay(id, path, model.Version5) }
+	} else if storage.TypeName() == "null" {
+		return false, errors.New("replay storage is disabled")
+	}
+	size, err := replay.Upload(dir, send)
+	if err != nil {
+		return false, err
+	}
+	if _, err = client.FinishReplyWithSize(id, size); err != nil {
+		return false, fmt.Errorf("confirm replay: %w", err)
+	}
+	return true, nil
 }
 
 // uploadRemainFTPFile 上传遗留的上传下载文件
@@ -374,6 +517,9 @@ func isGzipFile(filename string) bool {
 }
 
 func isReplayFile(filename string) (id string, version model.ReplayVersion, ok bool) {
+	if strings.HasSuffix(filename, ".part.cast.gz") {
+		return "", model.UnKnown, false
+	}
 	suffixesMap := map[string]model.ReplayVersion{
 		model.SuffixCast:      model.Version3,
 		model.SuffixCastGz:    model.Version3,

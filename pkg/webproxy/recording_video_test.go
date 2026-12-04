@@ -3,10 +3,15 @@ package webproxy
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 func TestVideoChunksAreOrderedAndIdempotent(t *testing.T) {
@@ -32,6 +37,25 @@ func TestVideoChunksAreOrderedAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestMovieDurationFromExtendedHeader(t *testing.T) {
+	// A 64-bit moov with a version 1 mvhd. Size zero extends mvhd to its parent end.
+	var data [56]byte
+	binary.BigEndian.PutUint32(data[:4], 1)
+	copy(data[4:8], "moov")
+	binary.BigEndian.PutUint64(data[8:16], uint64(len(data)))
+	copy(data[20:24], "mvhd")
+	data[24] = 1
+	binary.BigEndian.PutUint32(data[44:48], 1_000_000)
+	binary.BigEndian.PutUint64(data[48:], 4_500_123_000)
+	r := io.NewSectionReader(bytes.NewReader(data[:]), 0, int64(len(data)))
+	if ms, err := movieDurationMS(r); err != nil || ms != 4_500_123 {
+		t.Fatalf("movie duration = %d ms, error = %v", ms, err)
+	}
+	if _, err := movieDurationMS(io.NewSectionReader(r, 0, r.Size()-1)); err == nil {
+		t.Fatal("accepted a truncated movie")
+	}
+}
+
 func TestNativeVideoFinalization(t *testing.T) {
 	input, ffmpeg := os.Getenv("KOKO_TEST_VIDEO"), os.Getenv("KOKO_TEST_FFMPEG")
 	if input == "" || ffmpeg == "" {
@@ -42,7 +66,8 @@ func TestNativeVideoFinalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, resized := range []bool{false, true} {
-		m, err := newRecordingManager(t.TempDir(), ffmpeg)
+		root := filepath.Join(t.TempDir(), "session_recordings")
+		m, err := newRecordingManager(root, ffmpeg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,16 +75,44 @@ func TestNativeVideoFinalization(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if r.dir != filepath.Join(root, ".tmp", "web", r.id, "source") {
+			t.Fatal(r.dir)
+		}
+		r.startedAt = r.startedAt.Truncate(time.Second)
 		r.format = filepath.Ext(input)[1:]
 		if _, err := r.addVideoChunk(0, data, resized); err != nil {
 			t.Fatal(err)
 		}
-		result, err := m.finish(context.Background(), r.id, 4000)
-		if err != nil {
-			t.Fatal(err)
+		dir := filepath.Join(root, r.startedAt.UTC().Format(time.DateOnly), r.sessionID)
+		if resized {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := m.finish(ctx, r.id, 4000); err == nil {
+				t.Fatal("interrupted encoder published a recording")
+			}
+			if err := os.WriteFile(filepath.Join(dir, "source", "recording.mp4"), []byte("partial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if found, err := RecoverVideoReplay(t.Context(), dir, ffmpeg); !found || err != nil {
+				t.Fatal("recover interrupted encode", found, err)
+			}
+		} else {
+			result, err := m.finish(t.Context(), r.id, 4000)
+			if err != nil || filepath.Dir(result.Path) != dir || result.ChunkCount != 1 {
+				t.Fatal(result, err)
+			}
 		}
-		if info, err := os.Stat(result.Path); err != nil || info.Size() == 0 || result.ChunkCount != 1 {
-			t.Fatalf("missing MP4: %v", err)
+		manifest, err := replay.Load(dir)
+		if err != nil || !manifest.DateStart.Equal(r.startedAt) || manifest.Type != "mp4" || len(manifest.Files) != 1 {
+			t.Fatalf("manifest %+v: %v", manifest, err)
+		}
+		part := manifest.Files[0]
+		if part.Duration <= 0 || part.Size <= 0 {
+			t.Fatal(part)
+		}
+		cmd := exec.CommandContext(t.Context(), ffmpeg, "-loglevel", "error", "-xerror", "-threads", "1", "-i", filepath.Join(dir, part.Name), "-frames:v", "1", "-c:v", "libx264", "-threads", "1", "-y", filepath.Join(t.TempDir(), "decoded.mp4"))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("decode complete video: %v: %s", err, output)
 		}
 	}
 }

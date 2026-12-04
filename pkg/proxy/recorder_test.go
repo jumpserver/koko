@@ -1,15 +1,20 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	sdkcommon "github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/common"
+	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 )
 
@@ -96,5 +101,34 @@ func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {
 		if !common.ValidUUIDString(event.ID) || event.ID != retry[i].ID {
 			t.Fatal("event ID changed after an unconfirmed write")
 		}
+	}
+}
+
+func TestTerminalCastKeepsOriginalRows(t *testing.T) {
+	cfg := config.GetConf()
+	cfg.DataFolderPath = t.TempDir()
+	cfg.ReplayFolderPath = filepath.Join(cfg.DataFolderPath, "replays")
+	previous := config.GlobalConfig
+	config.GlobalConfig = &cfg
+	t.Cleanup(func() { config.GlobalConfig = previous })
+
+	start := time.Now()
+	sessionStart := sdkcommon.NewUTCTime(start.AddDate(0, 0, -1))
+	info := &ReplyInfo{TimeStamp: start, Width: 80, Height: 24, Session: &model.Session{DateStart: sessionStart}}
+	const id = "01234567-89ab-4cde-8fab-0123456789ab"
+	r, err := NewReplayRecord(id, nil, recorderstorage.ServerStorage{StorageType: "server"}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.file.Close()
+	path := filepath.Join(cfg.DataFolderPath, "session_recordings", sessionStart.Format(time.DateOnly), id, id+".cast")
+	if stat, err := os.Stat(path); err != nil || stat.Size() != 0 {
+		t.Fatalf("expected an empty file before the first terminal output: %v", err)
+	}
+	output := bytes.Repeat([]byte("x"), 70<<10)
+	r.Record(output)
+	raw, err := os.ReadFile(path)
+	if err != nil || bytes.Count(raw, []byte{'\n'}) != 2 || !bytes.Contains(raw, output) || r.Writer.Timestamp != start {
+		t.Fatalf("expected one header and one complete event on the recorder's original clock: %v", err)
 	}
 }
