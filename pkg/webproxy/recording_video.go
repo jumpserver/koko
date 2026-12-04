@@ -60,9 +60,7 @@ func (s *Server) addRecordingVideoChunk(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "video chunk exceeds size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
-	s.recordings.mu.Lock()
-	recording := s.recordings.sessions[id]
-	s.recordings.mu.Unlock()
+	recording := s.recordings.lookup(id)
 	if recording == nil {
 		http.NotFound(w, r)
 		return

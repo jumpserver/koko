@@ -96,6 +96,7 @@ func TestNativeVideoFinalization(t *testing.T) {
 				t.Fatal("recover interrupted encode", found, err)
 			}
 		} else {
+			failRecordingMetadataWrite(t, m, r)
 			result, err := m.finish(t.Context(), r.id, 4000)
 			if err != nil || filepath.Dir(result.Path) != dir || result.ChunkCount != 1 {
 				t.Fatal(result, err)

@@ -116,49 +116,20 @@ func (m *recordingManager) start(sessionID, targetURL, format string, width, hei
 }
 
 func (m *recordingManager) finish(ctx context.Context, id string, durationMS int64) (recordingResult, error) {
-	m.mu.Lock()
-	recording := m.sessions[id]
-	if recording != nil {
-		delete(m.sessions, id)
-	}
-	m.mu.Unlock()
-	if recording == nil {
-		return recordingResult{}, errRecordingNotFound
-	}
-
-	recording.mu.Lock()
-	recording.closed = true
-	metadata := recordingMetadata{Width: recording.width, Height: recording.height,
-		StartedAt: recording.startedAt, Format: recording.format, Resized: recording.resized}
-	recording.mu.Unlock()
-	staging := filepath.Dir(recording.dir)
-	if recording.chunkCount == 0 {
-		_ = os.RemoveAll(staging)
-		return recordingResult{}, errEmptyRecording
-	}
-	metadataJSON, err := json.Marshal(metadata)
+	recording, err := m.lockRecording(id)
 	if err != nil {
 		return recordingResult{}, err
 	}
-	if err = os.WriteFile(filepath.Join(recording.dir, "recording.json"), metadataJSON, 0600); err != nil {
+	recording.closed = true
+	metadata := recordingMetadata{Width: recording.width, Height: recording.height,
+		StartedAt: recording.startedAt, Format: recording.format, Resized: recording.resized}
+	dir, err := recording.publish(m.root, metadata)
+	if err == nil || errors.Is(err, errEmptyRecording) {
+		m.forget(id)
+	}
+	recording.mu.Unlock()
+	if err != nil {
 		return recordingResult{}, err
-	}
-	if err = replay.SaveSessionLabels(staging, recording.session); err != nil {
-		return recordingResult{}, err
-	}
-	day := recording.startedAt
-	if recording.session != nil && !recording.session.DateStart.IsZero() {
-		day = recording.session.DateStart.Time
-	}
-	replayDir := filepath.Join(m.root, day.UTC().Format(time.DateOnly))
-	if err = os.MkdirAll(replayDir, 0o700); err != nil {
-		return recordingResult{}, fmt.Errorf("create Web replay directory: %w", err)
-	}
-	dir := filepath.Join(replayDir, recording.sessionID)
-	// Hand off all closed inputs together. From here startup recovery can repeat
-	// encoding and publish the same part even if this process stops.
-	if err = os.Rename(staging, dir); err != nil {
-		return recordingResult{}, fmt.Errorf("publish Web recording inputs: %w", err)
 	}
 	if err = metadata.finalize(ctx, dir, m.ffmpegPath); err != nil {
 		return recordingResult{}, err
@@ -173,27 +144,85 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 	}, nil
 }
 
-func (m *recordingManager) sessionID(id string) string {
+// A failed handoff leaves the closed chunks in staging for another finish attempt.
+func (recording *webRecording) publish(root string, metadata recordingMetadata) (string, error) {
+	staging := filepath.Dir(recording.dir)
+	if recording.chunkCount == 0 {
+		_ = os.RemoveAll(staging)
+		return "", errEmptyRecording
+	}
+	metadataJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return "", err
+	}
+	if err = os.WriteFile(filepath.Join(recording.dir, "recording.json"), metadataJSON, 0600); err != nil {
+		return "", err
+	}
+	if err = replay.SaveSessionLabels(staging, recording.session); err != nil {
+		return "", err
+	}
+	day := recording.startedAt
+	if recording.session != nil && !recording.session.DateStart.IsZero() {
+		day = recording.session.DateStart.Time
+	}
+	replayDir := filepath.Join(root, day.UTC().Format(time.DateOnly))
+	if err = os.MkdirAll(replayDir, 0o700); err != nil {
+		return "", fmt.Errorf("create Web replay directory: %w", err)
+	}
+	dir := filepath.Join(replayDir, recording.sessionID)
+	// Hand off all closed inputs together. From here startup recovery can repeat
+	// encoding and publish the same part even if this process stops.
+	if err = os.Rename(staging, dir); err != nil {
+		return "", fmt.Errorf("publish Web recording inputs: %w", err)
+	}
+	return dir, nil
+}
+
+func (m *recordingManager) lookup(id string) *webRecording {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if recording := m.sessions[id]; recording != nil {
+	return m.sessions[id]
+}
+
+func (m *recordingManager) sessionID(id string) string {
+	if recording := m.lookup(id); recording != nil {
 		return recording.sessionID
 	}
 	return ""
 }
 
-func (m *recordingManager) cancel(id string) (string, error) {
-	m.mu.Lock()
-	recording := m.sessions[id]
-	if recording != nil {
-		delete(m.sessions, id)
-	}
-	m.mu.Unlock()
+// Serialize finish and cancel for this recording without blocking other sessions.
+func (m *recordingManager) lockRecording(id string) (*webRecording, error) {
+	recording := m.lookup(id)
 	if recording == nil {
-		return "", errRecordingNotFound
+		return nil, errRecordingNotFound
 	}
 	recording.mu.Lock()
+	if m.lookup(id) != recording {
+		// A preceding finish or cancel removed it while we waited.
+		recording.mu.Unlock()
+		return nil, errRecordingNotFound
+	}
+	return recording, nil
+}
+
+func (m *recordingManager) forget(id string) {
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
+}
+
+func (m *recordingManager) cancel(id string) (string, error) {
+	recording, err := m.lockRecording(id)
+	if err != nil {
+		return "", err
+	}
+	if recording.closed {
+		recording.mu.Unlock()
+		return "", errRecordingNotFound
+	}
 	recording.closed = true
+	m.forget(id)
 	recording.mu.Unlock()
 	return recording.sessionID, os.RemoveAll(filepath.Dir(recording.dir))
 }
@@ -369,6 +398,8 @@ func (s *Server) finishSessionRecording(sessionID, id string) {
 		return // The client already claimed finalization or cancelled the recording.
 	}
 	if err != nil {
+		// The proxy session is gone, so no client can retry this recording.
+		s.recordings.forget(id)
 		_, _ = s.coreService.SessionReplayFailed(sessionID, model.SessionReplayErrConvertFailed)
 	} else {
 		err = s.uploadRecording(result)

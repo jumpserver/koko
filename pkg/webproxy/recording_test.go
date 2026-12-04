@@ -1,12 +1,14 @@
 package webproxy
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 )
@@ -59,5 +61,50 @@ func TestProxySessionOwnsOneRecording(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, current.startedAt.Format("2006-01-02"), sessionID, "source", "video.mp4")); err != nil {
 		t.Fatal("recoverable inputs were lost", err)
+	}
+}
+
+func TestFinishRetriesAfterMetadataWriteFailure(t *testing.T) {
+	root := t.TempDir()
+	manager, err := newRecordingManager(root, filepath.Join(root, "missing-ffmpeg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recording, err := manager.start("01234567-89ab-4cde-8fab-0123456789ab", "", "mp4", 10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chunk = "....ftyp...."
+	if _, err := recording.addVideoChunk(0, []byte(chunk), false); err != nil {
+		t.Fatal(err)
+	}
+	failRecordingMetadataWrite(t, manager, recording)
+	// The retry must hand the original video to recovery before attempting FFmpeg.
+	_, err = manager.finish(t.Context(), recording.id, 1000)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry should reach the missing encoder, got %v", err)
+	}
+	video := filepath.Join(root, recording.startedAt.Format(time.DateOnly), recording.sessionID, "source", "video.mp4")
+	if data, err := os.ReadFile(video); err != nil || string(data) != chunk {
+		t.Fatalf("published video = %q, err = %v", data, err)
+	}
+}
+
+func failRecordingMetadataWrite(t *testing.T, manager *recordingManager, recording *webRecording) {
+	t.Helper()
+	metadata := filepath.Join(recording.dir, "recording.json")
+	if err := os.Mkdir(metadata, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := manager.finish(t.Context(), recording.id, 1000)
+	var writeErr *os.PathError
+	if !errors.As(err, &writeErr) || writeErr.Path != metadata {
+		t.Fatalf("expected metadata write failure, got %v", err)
+	}
+	if manager.sessionID(recording.id) != recording.sessionID {
+		t.Fatal("finish retry lost its proxy session")
+	}
+	if err := os.Remove(metadata); err != nil {
+		t.Fatal(err)
 	}
 }
