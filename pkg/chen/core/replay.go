@@ -72,35 +72,25 @@ func isReplayDay(name string) bool {
 
 func (k replayKey) isArchive() bool { return k.Path == k.SessionID+".cast.gz" }
 
-// Validate persisted paths before opening or removing them. A date bucket
-// itself must never be treated as an undated session directory.
+// Validate the persisted location before opening or removing a recording.
 func (r *replayStore) diskPath(k replayKey) (string, error) {
-	root := r.legacyDir
 	if !replaySessionID.MatchString(k.SessionID) {
 		return "", errors.New("invalid_replay_session_id")
 	}
-	if k.isArchive() || (k.Path == k.SessionID && k.Path != replay.NestedV5Dir && !isReplayDay(k.Path)) {
-		return filepath.Join(root, k.Path), nil
+	if k.isArchive() {
+		return filepath.Join(r.legacyDir, k.Path), nil
 	}
-	path := k.Path
-	if relative, ok := strings.CutPrefix(path, replay.SessionRecordingsDir+"/"); ok {
-		root, path = r.recordingsDir, relative
-	} else if relative, ok := strings.CutPrefix(path, replay.NestedV5Dir+"/"); ok {
-		path = relative
-		root = filepath.Join(root, replay.NestedV5Dir)
-	}
-	if root != r.legacyDir {
-		if info, err := os.Lstat(root); err == nil && !info.IsDir() {
-			return "", errors.New("invalid_v5_replay_directory")
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-	}
-	day, id, ok := strings.Cut(path, "/")
-	if !ok || !isReplayDay(day) || id != k.SessionID {
+	relative, ok := strings.CutPrefix(k.Path, replay.SessionRecordingsDir+"/")
+	day, id, dated := strings.Cut(relative, "/")
+	if !ok || !dated || !isReplayDay(day) || id != k.SessionID {
 		return "", errors.New("invalid_replay_path")
 	}
-	parent := filepath.Join(root, day)
+	if info, err := os.Lstat(r.recordingsDir); err == nil && !info.IsDir() {
+		return "", errors.New("invalid_v5_replay_directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent := filepath.Join(r.recordingsDir, day)
 	info, err := os.Lstat(parent)
 	if err == nil && !info.IsDir() {
 		return "", errors.New("invalid_replay_date_directory")
@@ -282,37 +272,10 @@ func (r *replayStore) prepare(key replayKey) (string, error) {
 	return dir, asciinema.PrepareReplay(dir)
 }
 
-// Older outbox entries recorded only a session ID. They may own an undated V5
-// directory instead of a flat archive, but never a dated recording.
-func (r *replayStore) resolveOldRequest(req *replayRequest) error {
-	id := req.SessionID
-	req.Path = id + ".cast.gz"
-	archive, err := r.diskPath(req.replayKey)
-	if err != nil {
-		return err
-	}
-	for _, file := range []string{archive, strings.TrimSuffix(archive, ".gz")} {
-		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if id != replay.NestedV5Dir && !isReplayDay(id) {
-		info, err := os.Lstat(filepath.Join(r.legacyDir, id))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if info != nil && info.IsDir() {
-			req.Path = id
-		}
-	}
-	return nil
-}
-
 // Recover locally durable casts after an unclean process exit. Existing outbox
 // entries own their files already; do not enqueue a second upload for them.
 func (p *CoreProvider) recoverReplays() error {
 	pending := map[replayKey]bool{}
-	bindings := map[string]envelope{}
 	entries, err := os.ReadDir(p.spool.dir)
 	if err != nil {
 		return err
@@ -326,12 +289,6 @@ func (p *CoreProvider) recoverReplays() error {
 			return err
 		}
 		if e.Replay != nil {
-			if e.Replay.Path == "" {
-				if err := p.replays.resolveOldRequest(e.Replay); err != nil {
-					return err
-				}
-				bindings[entry.Name()] = e
-			}
 			pending[e.Replay.replayKey] = true
 		}
 	}
@@ -341,12 +298,6 @@ func (p *CoreProvider) recoverReplays() error {
 	}
 	if err := p.spool.claimReplays(entries); err != nil {
 		return err
-	}
-	// Bind old checkpoints only after the full queue and its ownership are verified.
-	for name, e := range bindings {
-		if err := p.spool.write(name, e); err != nil {
-			return err
-		}
 	}
 	enqueue := func(key replayKey) error {
 		if pending[key] {
@@ -364,61 +315,39 @@ func (p *CoreProvider) recoverReplays() error {
 		pending[key] = true
 		return nil
 	}
-	enqueueDay := func(dir, dayPath string) error {
-		sessions, err := os.ReadDir(dir)
+	days, err := os.ReadDir(p.replays.recordingsDir)
+	if err != nil {
+		return err
+	}
+	for _, day := range days {
+		if !day.IsDir() || !isReplayDay(day.Name()) {
+			continue
+		}
+		sessions, err := os.ReadDir(filepath.Join(p.replays.recordingsDir, day.Name()))
 		if err != nil {
 			return err
 		}
 		for _, session := range sessions {
-			if session.IsDir() && replaySessionID.MatchString(session.Name()) {
-				if err := enqueue(replayKey{SessionID: session.Name(), Path: dayPath + "/" + session.Name()}); err != nil {
+			id := session.Name()
+			if session.IsDir() && replaySessionID.MatchString(id) {
+				path := replay.SessionRecordingsDir + "/" + day.Name() + "/" + id
+				if err := enqueue(replayKey{SessionID: id, Path: path}); err != nil {
 					return err
 				}
 			}
 		}
-		return nil
-	}
-	enqueueDays := func(root, prefix string) error {
-		days, err := os.ReadDir(root)
-		if err != nil {
-			return err
-		}
-		for _, day := range days {
-			if day.IsDir() && isReplayDay(day.Name()) {
-				if err := enqueueDay(filepath.Join(root, day.Name()), prefix+"/"+day.Name()); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := enqueueDays(p.replays.recordingsDir, replay.SessionRecordingsDir); err != nil {
-		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		path := filepath.Join(p.replays.legacyDir, name)
-		switch {
-		case entry.IsDir() && name == replay.NestedV5Dir:
-			if err := enqueueDays(path, name); err != nil {
-				return err
-			}
-		case entry.IsDir() && isReplayDay(name):
-			if err := enqueueDay(path, name); err != nil {
-				return err
-			}
-		case entry.IsDir() && replaySessionID.MatchString(name):
-			if err := enqueue(replayKey{SessionID: name, Path: name}); err != nil {
-				return err
-			}
-		case entry.Type().IsRegular() && (strings.HasSuffix(name, ".cast") || strings.HasSuffix(name, ".cast.gz")):
-			id := strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), ".cast")
-			if !replaySessionID.MatchString(id) {
-				return errors.New("invalid_replay_session_id")
-			}
-			if err := enqueue(replayKey{SessionID: id, Path: id + ".cast.gz"}); err != nil {
-				return err
-			}
+		if !entry.Type().IsRegular() || (!strings.HasSuffix(name, ".cast") && !strings.HasSuffix(name, ".cast.gz")) {
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), ".cast")
+		if !replaySessionID.MatchString(id) {
+			return errors.New("invalid_replay_session_id")
+		}
+		if err := enqueue(replayKey{SessionID: id, Path: id + ".cast.gz"}); err != nil {
+			return err
 		}
 	}
 	return nil

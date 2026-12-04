@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver/koko/pkg/replay"
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 )
@@ -45,7 +44,7 @@ type finishRequest struct {
 
 type replayKey struct {
 	SessionID string `json:"session_id"`
-	// New paths start with session_recordings/. Older paths resolve in the legacy replay directory.
+	// V5 directories start with session_recordings/. Legacy archives use their filename.
 	Path string `json:"path,omitempty"`
 }
 
@@ -124,7 +123,7 @@ func (o *outbox) claimReplays(replayFiles []os.DirEntry) error {
 			return nil
 		}
 		for _, file := range replayFiles {
-			if file.IsDir() && file.Name() != replay.NestedV5Dir && replaySessionID.MatchString(file.Name()) || strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
+			if strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
 				return errLegacyOutbox
 			}
 		}
@@ -163,6 +162,13 @@ func readEnvelope(path string) (envelope, error) {
 		}
 	default:
 		return entry, fmt.Errorf("unsupported Chen audit outbox version %d", header.Version)
+	}
+	// Before V5 the outbox stored only the session ID for its flat cast archive.
+	if entry.Replay != nil && entry.Replay.Path == "" {
+		if !replaySessionID.MatchString(entry.Replay.SessionID) {
+			return entry, errors.New("invalid_replay_session_id")
+		}
+		entry.Replay.Path = entry.Replay.SessionID + ".cast.gz"
 	}
 	return entry, nil
 }

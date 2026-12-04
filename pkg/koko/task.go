@@ -151,43 +151,35 @@ func uploadRemainReplay(jmsService *service.JMService, cutoff time.Time, delay t
 // A V5 upload owns its entire session directory. The legacy uploader handles
 // individual files and keeps their original paths and replay versions.
 func walkRemainingReplays(legacyDir, recordingsDir string, cutoff time.Time, visit func(string, os.FileInfo, RemainReplay)) {
-	legacyDir = filepath.Clean(legacyDir)
-	walkSessions := func(root string) {
-		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || path == root || !info.IsDir() {
+	recordingsDir = filepath.Clean(recordingsDir)
+	_ = filepath.Walk(recordingsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || path == recordingsDir || !info.IsDir() {
+			return nil
+		}
+		if filepath.Dir(path) == recordingsDir {
+			if _, err := time.Parse(time.DateOnly, info.Name()); err == nil {
 				return nil
 			}
-			if filepath.Dir(path) == root {
-				if _, err := time.Parse(time.DateOnly, info.Name()); err == nil {
-					return nil
-				}
-			} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
-				visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
-			}
-			return filepath.SkipDir
-		})
-	}
-	walkSessions(recordingsDir)
+		} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
+			visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
+		}
+		return filepath.SkipDir
+	})
 
+	legacyDir = filepath.Clean(legacyDir)
 	_ = filepath.Walk(legacyDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
 		if info.IsDir() {
+			// A staged .cast must never be uploaded as a standalone V3 replay.
 			switch path {
-			case recordingsDir, filepath.Join(legacyDir, "web"):
-				return filepath.SkipDir
-			case filepath.Join(legacyDir, replay.NestedV5Dir):
-				walkSessions(path)
+			case recordingsDir, filepath.Join(legacyDir, "web"), filepath.Join(legacyDir, "v5"):
 				return filepath.SkipDir
 			}
-			// The earliest V5 layout used a session directory directly under the day.
 			day := filepath.Dir(path)
 			if filepath.Dir(day) == legacyDir && common.IsUUID(info.Name()) {
 				if _, err := time.Parse(time.DateOnly, filepath.Base(day)); err == nil {
-					if info.ModTime().Before(cutoff) {
-						visit(path, info, RemainReplay{Id: info.Name(), Version: model.Version5})
-					}
 					return filepath.SkipDir
 				}
 			}

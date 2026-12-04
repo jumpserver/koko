@@ -38,9 +38,6 @@ func SaveSessionLabels(dir string, session *model.Session) error {
 // SessionRecordingsDir holds complete recordings and their upload manifests.
 const SessionRecordingsDir = "session_recordings"
 
-// NestedV5Dir was used inside the legacy replay directory by earlier builds.
-const NestedV5Dir = "v5"
-
 // MaxParts bounds recovery of recordings created by older multipart writers.
 const MaxParts = 16_384
 
@@ -122,16 +119,10 @@ func Upload(dir string, send func(path, target string) error) (int64, error) {
 	}
 	id := m.ID
 	manifestName := m.Filename()
-	day := m.DateStart.UTC().Format(time.DateOnly)
-	// Core looks up objects by the session start day. Recording can start
-	// after midnight even when the session was opened the previous day.
-	parent := filepath.Dir(dir)
-	if root := filepath.Base(filepath.Dir(parent)); root == SessionRecordingsDir || root == NestedV5Dir {
-		bucket := filepath.Base(parent)
-		if _, err := time.Parse(time.DateOnly, bucket); err != nil {
-			return 0, err
-		}
-		day = bucket
+	// The directory uses the Core session start day even if capture started after midnight.
+	day := filepath.Base(filepath.Dir(dir))
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return 0, err
 	}
 	targetDir := filepath.Join(day, id)
 	uploadFile := func(name string) error {

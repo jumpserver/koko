@@ -221,38 +221,27 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// An undated V5 replay already has an old-style pending request.
+	// A pre-V5 checkpoint and a V5 recording can have the same session ID.
 	const id = "session"
-	if err = spool.put(envelope{Replay: &replayRequest{replayKey: replayKey{SessionID: id}, Uploaded: true, Size: 123}}); err != nil {
-		t.Fatal(err)
-	}
-	const firstDay, secondDay = "2024-12-31/" + id, "2025-01-01/" + id
+	const archive = id + ".cast.gz"
+	const day = "2024-12-31"
 	locations := map[string]string{
-		id:                               filepath.Join(store.legacyDir, id),
-		firstDay:                         filepath.Join(store.legacyDir, firstDay),
-		secondDay:                        filepath.Join(store.legacyDir, secondDay),
-		"v5/" + firstDay:                 filepath.Join(store.legacyDir, "v5", firstDay),
-		"session_recordings/" + firstDay: filepath.Join(store.recordingsDir, firstDay),
+		archive:                                filepath.Join(store.legacyDir, archive),
+		"session_recordings/" + day + "/" + id: filepath.Join(store.recordingsDir, day, id),
 	}
-	nested := "v5/" + firstDay
-	if err := spool.put(envelope{Replay: &replayRequest{replayKey: replayKey{SessionID: id, Path: nested}, Uploaded: true, Size: 456}}); err != nil {
+	if err := spool.put(envelope{Replay: &replayRequest{replayKey: replayKey{SessionID: id}, Uploaded: true, Size: 123}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range locations {
-		if err = os.MkdirAll(path, 0700); err != nil {
+	if err := os.WriteFile(locations[archive], nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ignored := filepath.Join(store.legacyDir, "v5", day, id)
+	for _, path := range []string{filepath.Join(store.recordingsDir, day, id), ignored} {
+		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = p.recoverReplays(); err != nil {
-		t.Fatal(err)
-	}
-	// A flat archive with the same ID must get its own request and cleanup.
-	archive := id + ".cast.gz"
-	locations[archive] = filepath.Join(store.legacyDir, archive)
-	if err = os.WriteFile(locations[archive], nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = p.recoverReplays(); err != nil {
+	if err := p.recoverReplays(); err != nil {
 		t.Fatal(err)
 	}
 	files, err := filepath.Glob(filepath.Join(spool.dir, "*.json"))
@@ -267,11 +256,8 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 		}
 		got[entry.Replay.Path] = entry.Replay
 	}
-	if old := got[id]; old == nil || !old.Uploaded || old.Size != 123 {
+	if old := got[archive]; old == nil || !old.Uploaded || old.Size != 123 {
 		t.Fatal("lost legacy upload checkpoint", old)
-	}
-	if old := got[nested]; old == nil || !old.Uploaded || old.Size != 456 {
-		t.Fatal("lost nested V5 upload checkpoint", old)
 	}
 	for key, path := range locations {
 		req := got[key]
@@ -287,6 +273,12 @@ func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
 		if _, err = os.Stat(path); !os.IsNotExist(err) {
 			t.Fatal("replay not removed", path, err)
 		}
+	}
+	if _, err := os.Stat(ignored); err != nil {
+		t.Fatal("cleanup touched an unrelated directory", err)
+	}
+	if _, err := store.diskPath(replayKey{SessionID: id, Path: "v5/" + day + "/" + id}); err == nil {
+		t.Fatal("accepted a V5 path outside session_recordings")
 	}
 }
 

@@ -100,12 +100,14 @@ func TestRemainingReplayFormats(t *testing.T) {
 	root := replayTestRoot(t)
 	const id = "01234567-89ab-4cde-8fab-0123456789ab"
 	const nested = "01234567-89ab-4cde-8fab-0123456789ad"
+	const legacy = "01234567-89ab-4cde-8fab-0123456789ae"
 	const empty = "01234567-89ab-4cde-8fab-0123456789ac"
 	const cast = "{\"version\":2,\"timestamp\":123}\n[1,\"o\",\"recorded\"]\n"
 	for path, data := range map[string]string{
 		"replays/1970-01-01/" + id:                                       "{}",
 		"replays/1970-01-01/" + id + ".cast":                             cast,
 		"replays/1970-01-01/" + id + ".replay.mp4":                       "video",
+		"replays/archive/1970-01-01/" + legacy + ".cast":                 cast,
 		"replays/v5/1970-01-01/" + nested + "/" + nested + ".cast":       cast,
 		"session_recordings/1970-01-01/" + id + "/" + id + ".cast":       cast,
 		"session_recordings/1970-01-01/" + empty + "/" + empty + ".cast": "",
@@ -140,7 +142,7 @@ func TestRemainingReplayFormats(t *testing.T) {
 	}
 	uploadRemainReplay(client, time.Now().Add(time.Second), 0)
 	slices.Sort(uploads)
-	want := []string{"2/" + id + ".replay.gz", "3/" + id + ".cast.gz", "4/" + id + ".replay.mp4", "5/" + id + ".0.part.cast.gz", "5/" + id + ".replay.json", "5/" + nested + ".0.part.cast.gz", "5/" + nested + ".replay.json"}
+	want := []string{"2/" + id + ".replay.gz", "3/" + id + ".cast.gz", "3/" + legacy + ".cast.gz", "4/" + id + ".replay.mp4", "5/" + id + ".0.part.cast.gz", "5/" + id + ".replay.json"}
 	if !slices.Equal(uploads, want) {
 		t.Fatalf("uploads %v, want %v", uploads, want)
 	}
