@@ -1093,18 +1093,11 @@ func (p *Parser) ParseServerOutput(b []byte) []byte {
 // IsMatchCommandRule 判断命令是不是在过滤规则中
 func (p *Parser) IsMatchCommandRule(command string) (CommandRule,
 	string, bool) {
-	for i := range p.cmdFilterACLs {
-		rule := p.cmdFilterACLs[i]
-		item, allowed, cmd := rule.Match(command)
-		switch allowed {
-		case model.ActionAccept, model.ActionWarning, model.ActionNotifyAndWarn:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		case model.ActionReview, model.ActionReject:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		default:
-		}
+	match := session.MatchTerminalCommandACL(p.cmdFilterACLs, command, session.UsesShellACL(p.protocolType, p.platform))
+	if match.ACL == nil {
+		return CommandRule{}, "", false
 	}
-	return CommandRule{}, "", false
+	return CommandRule{Acl: match.ACL, Item: match.Item}, match.Text, true
 }
 
 type CommandRule struct {
