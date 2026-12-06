@@ -237,18 +237,19 @@ func validateDatabaseACLs(rules model.CommandACLs) error {
 }
 
 func (s *Server) MatchCommandACL(command string) CommandACLDecision {
-	for index := range s.commandACLs {
-		rule := &s.commandACLs[index]
-		item, action, matched := rule.Match(command)
-		if action == model.ActionUnknown {
-			continue
-		}
-		return CommandACLDecision{
-			Action: action, ACLID: rule.ID, ItemID: item.ID,
-			Name: rule.Name, Matched: matched,
-		}
+	var shell bool
+	if s.connOpts != nil && s.connOpts.authInfo != nil {
+		token := s.connOpts.authInfo
+		shell = session.UsesShellACL(token.Protocol, &token.Platform)
 	}
-	return CommandACLDecision{Action: model.ActionUnknown}
+	match := session.MatchCommandACL(s.commandACLs, command, shell)
+	if match.ACL == nil {
+		return CommandACLDecision{Action: model.ActionUnknown}
+	}
+	return CommandACLDecision{
+		Action: match.ACL.Action, ACLID: match.ACL.ID, ItemID: match.Item.ID,
+		Name: match.ACL.Name, Matched: match.Text,
+	}
 }
 
 func (s *Server) AuthorizeAgentToolCommand(
