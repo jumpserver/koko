@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -23,6 +24,17 @@ type MySQLOptions struct {
 	MaxAllowedPacket                   int
 	Autocommit                         string
 	Timeout, ReadTimeout, WriteTimeout time.Duration
+}
+
+// MySQLTLS12CipherSuites includes the RSA AES-GCM suites used by older MySQL-compatible servers.
+func MySQLTLS12CipherSuites() []uint16 {
+	var suites []uint16
+	for _, suite := range tls.CipherSuites() {
+		if slices.Contains(suite.SupportedVersions, tls.VersionTLS12) {
+			suites = append(suites, suite.ID)
+		}
+	}
+	return append(suites, tls.TLS_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_RSA_WITH_AES_256_GCM_SHA384)
 }
 
 func MySQLConnector(c Config, options MySQLOptions) (driver.Connector, error) {

@@ -40,6 +40,9 @@ func (pool databasePool) openDatabase(c core.ConnectionConfig, max int) (*sql.DB
 	var db *sql.DB
 	switch dialect.ID(strings.ToLower(c.Dialect)) {
 	case dialect.MySQL, dialect.MariaDB:
+		if t != nil {
+			t.CipherSuites = dbconn.MySQLTLS12CipherSuites()
+		}
 		c.DialContext = databaseDialer{dial: c.DialContext}.DialContext
 		connector, e := dbconn.MySQLConnector(c, dbconn.MySQLOptions{
 			TLS: t, ParseTime: false, ClientFoundRows: true,
