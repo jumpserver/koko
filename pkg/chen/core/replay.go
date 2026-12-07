@@ -13,52 +13,134 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/pkg/asciinema"
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 // Replay contains the SQL and the masked result content supplied by the
 // execution owner. Command audit retains its separate status summary.
 type replayStore struct {
-	dir      string
-	mu       sync.Mutex
-	transfer *replayTransfer // accessed only by the serialized outbox flush
+	legacyDir     string
+	recordingsDir string
+	mu            sync.Mutex
+	transfer      *replayTransfer // accessed only by the serialized outbox flush
 }
 
 var replaySessionID = regexp.MustCompile(`^[a-zA-Z0-9-]{1,64}$`)
 
-func newReplayStore(dir string) (*replayStore, error) {
-	dir, err := filepath.Abs(dir)
+func newReplayStore(outboxDir, legacyDir string) (*replayStore, error) {
+	root, err := filepath.Abs(outboxDir)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if legacyDir == "" {
+		legacyDir = filepath.Join(root, "replays")
+	}
+	legacyDir, err = filepath.Abs(legacyDir)
+	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("invalid_replay_directory")
+	recordingsDir := filepath.Join(root, replay.SessionRecordingsDir)
+	if legacyDir == recordingsDir {
+		return nil, errors.New("overlapping_replay_directories")
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		return nil, err
+	for _, path := range []string{legacyDir, recordingsDir} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return nil, err
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() {
+			return nil, errors.New("invalid_replay_directory")
+		}
+		if err := os.Chmod(path, 0700); err != nil {
+			return nil, err
+		}
 	}
-	return &replayStore{dir: dir}, nil
+	return &replayStore{legacyDir: legacyDir, recordingsDir: recordingsDir}, nil
+}
+
+func replayStart(g *Grant) time.Time {
+	if g.session != nil && !g.session.DateStart.IsZero() {
+		return g.session.DateStart.Time
+	}
+	return g.created
+}
+
+func isReplayDay(name string) bool {
+	_, err := time.Parse(time.DateOnly, name)
+	return err == nil
+}
+
+var errInvalidReplayPath = errors.New("invalid_replay_path")
+
+func (req *replayRequest) isArchive() bool { return req.Path == req.SessionID+".cast.gz" }
+
+// recordingDay validates the session's relative path. Legacy archives have no date directory.
+func (req *replayRequest) recordingDay() (string, error) {
+	if !replaySessionID.MatchString(req.SessionID) {
+		return "", errInvalidReplayPath
+	}
+	if req.isArchive() {
+		return "", nil
+	}
+	relative, ok := strings.CutPrefix(req.Path, replay.SessionRecordingsDir+"/")
+	day, id, dated := strings.Cut(relative, "/")
+	if !ok || !dated || !isReplayDay(day) || id != req.SessionID {
+		return "", errInvalidReplayPath
+	}
+	return day, nil
+}
+
+func (r *replayStore) diskPath(req *replayRequest) (string, error) {
+	day, err := req.recordingDay()
+	if err != nil {
+		return "", err
+	}
+	if day == "" {
+		return filepath.Join(r.legacyDir, req.Path), nil
+	}
+	if info, err := os.Lstat(r.recordingsDir); err == nil && !info.IsDir() {
+		return "", errors.New("invalid_v5_replay_directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent := filepath.Join(r.recordingsDir, day)
+	info, err := os.Lstat(parent)
+	if err == nil && !info.IsDir() {
+		return "", errors.New("invalid_replay_date_directory")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return filepath.Join(parent, req.SessionID), nil
 }
 
 func (r *replayStore) start(g *Grant) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !replaySessionID.MatchString(g.ID) {
-		return errors.New("invalid_replay_session_id")
-	}
-	f, err := os.OpenFile(filepath.Join(r.dir, g.ID+".cast"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// Core serializes session starts at whole-second precision for command seeks.
+	start := replayStart(g).Truncate(time.Second)
+	relative := start.UTC().Format(time.DateOnly) + "/" + g.ID
+	dir, err := r.diskPath(&replayRequest{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + relative})
 	if err != nil {
 		return err
 	}
-	// The SDK serializes Core's session start at whole-second precision. Use
-	// the same epoch for the header, cast markers and command history seeks.
-	g.replayEpoch = g.created.Truncate(time.Second)
-	if g.session != nil && !g.session.DateStart.IsZero() {
-		g.replayEpoch = g.session.DateStart.Time.Truncate(time.Second)
+	dayDir := filepath.Dir(dir)
+	if err := os.MkdirAll(dayDir, 0700); err != nil {
+		return err
 	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	if err := replay.SaveSessionLabels(dir, g.session); err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, g.ID+".cast"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	g.replayEpoch = start
 	var frame bytes.Buffer
 	writer := asciinema.NewWriter(&frame, asciinema.WithTimestamp(g.replayEpoch), asciinema.WithWidth(replayWidth),
 		asciinema.WithHeight(32), asciinema.WithTitle("Chen session"), asciinema.WithEnvShell("chen"))
@@ -72,9 +154,14 @@ func (r *replayStore) start(g *Grant) error {
 	if err == nil {
 		_, err = f.Write(frame.Bytes())
 	}
-	err = errors.Join(err, f.Sync(), f.Close(), syncDirectory(r.dir))
-	g.replayOpen = err == nil
-	return err
+	err = errors.Join(err, f.Sync(), f.Close(), syncDirectory(dir), syncDirectory(dayDir), syncDirectory(r.recordingsDir), syncDirectory(filepath.Dir(r.recordingsDir)))
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	g.replayPath = relative
+	g.replayOpen = true
+	return nil
 }
 
 func (r *replayStore) event(g *Grant, record AuditRecord, begin bool) error {
@@ -123,7 +210,7 @@ func (r *replayStore) appendFrame(g *Grant, elapsed time.Duration, text, marker 
 			return err
 		}
 	}
-	f, err := os.OpenFile(filepath.Join(r.dir, g.ID+".cast"), os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(filepath.Join(r.recordingsDir, g.replayPath, g.ID+".cast"), os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -134,12 +221,16 @@ func (r *replayStore) appendFrame(g *Grant, elapsed time.Duration, text, marker 
 	return err
 }
 
-// The close path may retry after compression or outbox persistence fails.
-func (r *replayStore) disconnect(g *Grant, connected bool, reason string) error {
+// Seal the journal once. The outbox packages it after the close is durable.
+func (r *replayStore) disconnect(g *Grant, connected bool, reason string) (*replayRequest, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if g.replayPath == "" {
+		return nil, nil
+	}
+	req := &replayRequest{SessionID: g.ID, Path: replay.SessionRecordingsDir + "/" + g.replayPath}
 	if !g.replayOpen {
-		return nil // Initialization can also fail before a cast exists.
+		return req, nil // Retry after the close envelope could not be persisted.
 	}
 	label := "Disconnected"
 	if !connected {
@@ -147,50 +238,50 @@ func (r *replayStore) disconnect(g *Grant, connected bool, reason string) error 
 	}
 	elapsed := max(g.replayElapsed, time.Since(g.replayEpoch))
 	if err := r.appendFrame(g, elapsed, replayLine(g.replayEpoch.Add(elapsed), 0, "1", label+"  "+g.replayText(reason)), ""); err != nil {
-		return err
+		return nil, err
 	}
 	g.replayOpen = false
-	return nil
+	return req, nil
 }
 
-func (r *replayStore) finish(id string) (*replayRequest, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !replaySessionID.MatchString(id) {
-		return nil, errors.New("invalid_replay_session_id")
-	}
-	path := filepath.Join(r.dir, id+".cast")
-	gzPath := path + ".gz"
-	if _, err := os.Stat(gzPath); err == nil {
-		return &replayRequest{SessionID: id}, nil
+// Pre-V5 recordings use one flat archive. Prefer the existing gzip bytes;
+// an interrupted legacy session may still need its original compression step.
+func (r *replayStore) legacyArchive(id string) (string, error) {
+	path := filepath.Join(r.legacyDir, id+".cast")
+	archive := path + ".gz"
+	if _, err := os.Stat(archive); !errors.Is(err, os.ErrNotExist) {
+		return archive, err
 	}
 	src, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} // Failed before replay initialization.
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer src.Close()
-	dst, err := os.CreateTemp(r.dir, ".compress-")
+	dst, err := os.CreateTemp(r.legacyDir, ".compress-")
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer os.Remove(dst.Name())
 	w := gzip.NewWriter(dst)
 	_, copyErr := io.Copy(w, src)
-	err = errors.Join(copyErr, w.Close(), dst.Sync(), dst.Close())
+	if err := errors.Join(copyErr, w.Close(), dst.Sync(), dst.Close()); err != nil {
+		return "", err
+	}
+	if err := os.Rename(dst.Name(), archive); err != nil {
+		return "", err
+	}
+	return archive, syncDirectory(r.legacyDir)
+}
+
+func (r *replayStore) prepare(req *replayRequest) (string, error) {
+	dir, err := r.diskPath(req)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if err := os.Rename(dst.Name(), gzPath); err != nil {
-		return nil, err
+	if req.isArchive() {
+		return r.legacyArchive(req.SessionID)
 	}
-	if err := syncDirectory(r.dir); err != nil {
-		return nil, err
-	}
-	// Keep both files until Core acknowledges the uploaded replay.
-	return &replayRequest{SessionID: id}, nil
+	return dir, asciinema.PrepareReplay(dir)
 }
 
 // Recover locally durable casts after an unclean process exit. Existing outbox
@@ -206,52 +297,103 @@ func (p *CoreProvider) recoverReplays() error {
 			continue
 		}
 		e, err := readEnvelope(filepath.Join(p.spool.dir, entry.Name()))
+		if errors.Is(err, errInvalidReplayPath) {
+			p.report("audit_spool_file_invalid")
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if e.Replay != nil {
-			pending[e.Replay.SessionID] = true
+			pending[e.Replay.Path] = true
 		}
 	}
-	entries, err = os.ReadDir(p.replays.dir)
+	entries, err = os.ReadDir(p.replays.legacyDir)
 	if err != nil {
 		return err
 	}
 	if err := p.spool.claimReplays(entries); err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || (!strings.HasSuffix(name, ".cast") && !strings.HasSuffix(name, ".cast.gz")) {
-			continue
+	enqueue := func(id, path string, entry os.DirEntry) error {
+		if pending[path] {
+			return nil
 		}
-		id := strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), ".cast")
-		if pending[id] {
-			continue
-		}
-		request, err := p.replays.finish(id)
+		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		if request == nil {
-			continue
+		end := info.ModTime()
+		req := &replayRequest{SessionID: id, Path: path}
+		if req.isArchive() {
+			if _, err := p.replays.legacyArchive(id); err != nil {
+				return err
+			}
+		} else {
+			end = replay.LastActivity(filepath.Join(p.spool.dir, path), end)
 		}
-		if err := p.spool.put(envelope{Replay: request, Finish: &finishRequest{SessionID: id, DateEnd: time.Now().Unix()}}); err != nil {
+		finish := &finishRequest{SessionID: id, DateEnd: end.Unix(), Recovered: true}
+		if err := p.spool.put(envelope{Replay: req, Finish: finish}); err != nil {
 			return err
 		}
-		pending[id] = true
+		pending[path] = true
+		return nil
+	}
+	days, err := os.ReadDir(p.replays.recordingsDir)
+	if err != nil {
+		return err
+	}
+	for _, day := range days {
+		if !day.IsDir() || !isReplayDay(day.Name()) {
+			continue
+		}
+		sessions, err := os.ReadDir(filepath.Join(p.replays.recordingsDir, day.Name()))
+		if err != nil {
+			return err
+		}
+		for _, session := range sessions {
+			id := session.Name()
+			if session.IsDir() && replaySessionID.MatchString(id) {
+				path := replay.SessionRecordingsDir + "/" + day.Name() + "/" + id
+				if err := enqueue(id, path, session); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || (!strings.HasSuffix(name, ".cast") && !strings.HasSuffix(name, ".cast.gz")) {
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), ".cast")
+		if !replaySessionID.MatchString(id) {
+			return errors.New("invalid_replay_session_id")
+		}
+		if err := enqueue(id, id+".cast.gz", entry); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (r *replayStore) remove(id string) error {
-	if !replaySessionID.MatchString(id) {
-		return errors.New("invalid_replay_session_id")
+func (r *replayStore) remove(req *replayRequest) error {
+	path, err := r.diskPath(req)
+	if err != nil {
+		return err
 	}
-	for _, suffix := range []string{".cast.gz", ".cast"} {
-		if err := os.Remove(filepath.Join(r.dir, id+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	if req.isArchive() {
+		for _, file := range []string{path, strings.TrimSuffix(path, ".gz")} {
+			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
+	} else if err := os.RemoveAll(path); err != nil {
+		return err
 	}
-	return syncDirectory(r.dir)
+	err = syncDirectory(filepath.Dir(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }

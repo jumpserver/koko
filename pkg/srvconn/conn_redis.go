@@ -11,11 +11,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/jumpserver/koko/internal/dbconn"
-	"github.com/jumpserver/koko/pkg/localcommand"
-)
-
-const (
-	redisPrompt = "Enter password:"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 )
 
 var (
@@ -23,10 +19,6 @@ var (
 )
 
 func NewRedisConnection(ops ...SqlOption) (*RedisConn, error) {
-	var (
-		lCmd *localcommand.LocalCommand
-		err  error
-	)
 	args := &sqlOption{
 		Username:   os.Getenv("USER"),
 		Password:   os.Getenv("PASSWORD"),
@@ -47,51 +39,19 @@ func NewRedisConnection(ops ...SqlOption) (*RedisConn, error) {
 	}
 
 	if err := checkRedisAccount(args); err != nil {
-		return nil, err
-	}
-	lCmd, err = startRedisCommand(args)
-
-	if err != nil {
-		return nil, err
-	}
-	err = lCmd.SetWinSize(args.win.Width, args.win.Height)
-	if err != nil {
-		_ = lCmd.Close()
-		return nil, err
-	}
-	return &RedisConn{LocalCommand: lCmd}, nil
-}
-
-type RedisConn struct {
-	*localcommand.LocalCommand
-}
-
-func (conn *RedisConn) KeepAlive() error {
-	return nil
-}
-
-func (conn *RedisConn) Close() error {
-	return conn.LocalCommand.Close()
-}
-
-func startRedisCommand(opt *sqlOption) (lcmd *localcommand.LocalCommand, err error) {
-	cmd := opt.RedisCommandArgs()
-	lcmd, err = opt.launchUSQL(cmd, nil)
-	if err != nil {
-		return nil, err
-	}
-	if opt.Password != "" {
-		lcmd, err = MatchLoginPrefix(redisPrompt, "Redis", lcmd)
-		if err != nil {
-			return lcmd, err
+		if result := commandcontrol.DatabaseTLSResult(err); result != "" {
+			return nil, result
 		}
-		lcmd, err = doNoSQLLogin(opt, lcmd)
-		if err != nil {
-			return lcmd, err
-		}
+		return nil, err
 	}
-	return lcmd, nil
+	conn, err := startManagedNoSQL(args, "Redis", args.RedisCommandArgs(), args.UseSSL)
+	if err != nil {
+		return nil, err
+	}
+	return &RedisConn{conn}, nil
 }
+
+type RedisConn struct{ *USQLConn }
 
 func (opt *sqlOption) RedisCommandArgs() []string {
 	u := &url.URL{Scheme: "redis", Host: net.JoinHostPort(opt.Host, strconv.Itoa(opt.Port)), Path: "/" + opt.DBName}

@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
+	"github.com/gohxs/readline"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/tools/usql/feature"
 	"github.com/jumpserver/koko/tools/usql/handler"
 	"github.com/jumpserver/koko/tools/usql/internal/nosql"
@@ -61,6 +64,10 @@ func New(cliargs []string) ContextExecutor {
 			return nil
 		},
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			// Managed sessions accept only the parent process's explicit flags.
+			if cmd.Flags().Changed("command-control-fd") {
+				return nil
+			}
 			commandUpper := text.CommandUpper()
 			configFile := strings.TrimSpace(os.Getenv(commandUpper + "_CONFIG"))
 			cmd.Flags().VisitAll(func(f *pflag.Flag) {
@@ -84,7 +91,7 @@ func New(cliargs []string) ContextExecutor {
 			v.SetEnvPrefix(commandUpper)
 			v.AutomaticEnv()
 			cmd.Flags().VisitAll(func(f *pflag.Flag) {
-				if f.Name == "config" {
+				if f.Name == "config" || f.Name == "command-control-fd" || f.Name == "command-input-fd" {
 					return
 				}
 				_ = v.BindEnv(f.Name, commandUpper+"_"+strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_")))
@@ -132,6 +139,38 @@ func New(cliargs []string) ContextExecutor {
 			if len(cliargs) > 0 {
 				args.DSN = cliargs[0]
 			}
+			if cmd.Flags().Changed("command-control-fd") != cmd.Flags().Changed("command-input-fd") {
+				return errors.New("managed client requires both control and input descriptors")
+			}
+			if args.reportConnection && !cmd.Flags().Changed("command-control-fd") {
+				return errors.New("database connection reporting requires command control")
+			}
+			if cmd.Flags().Changed("command-control-fd") {
+				if args.controlFD < 3 || args.inputFD < 3 || args.inputFD == args.controlFD {
+					return errors.New("invalid command control descriptor")
+				}
+				syscall.CloseOnExec(args.inputFD)
+				args.editorPipe = os.NewFile(uintptr(args.inputFD), "managed editor input")
+				if args.editorPipe == nil {
+					return errors.New("invalid editor input descriptor")
+				}
+				defer args.editorPipe.Close()
+				stat, err := args.editorPipe.Stat()
+				if err != nil || stat.Mode()&os.ModeNamedPipe == 0 {
+					return errors.New("managed editor input requires a pipe")
+				}
+				conn, err := commandcontrol.InheritedConn(uintptr(args.controlFD))
+				if err != nil {
+					return err
+				}
+				client, err := commandcontrol.NewClient(cmd.Context(), conn, func(msg string) { fmt.Fprintln(os.Stdout, msg) })
+				if err != nil {
+					return err
+				}
+				defer client.Close()
+				args.controller = client
+				args.reportConnection = args.reportConnection || client.ReportsDatabaseConnection()
+			}
 			return Run(cmd.Context(), args, v.GetStringMap("connections"), v.GetString("init"))
 		},
 	}
@@ -142,6 +181,12 @@ func New(cliargs []string) ContextExecutor {
 
 	flags := c.Flags()
 	flags.SortFlags = false
+	flags.IntVar(&args.controlFD, "command-control-fd", -1, "inherited command control socket")
+	flags.Lookup("command-control-fd").Hidden = true
+	flags.IntVar(&args.inputFD, "command-input-fd", -1, "inherited command input pipe")
+	flags.Lookup("command-input-fd").Hidden = true
+	flags.BoolVar(&args.reportConnection, "report-database-connection", false, "report initial database connection on the control socket")
+	flags.Lookup("report-database-connection").Hidden = true
 
 	// completions / short circuits
 	flags.BoolVar(&bashCompletion, "completion-script-bash", false, "output bash completion script and exit")
@@ -294,6 +339,14 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 		}
 	*/
 
+	managed := args.controller != nil
+	if managed {
+		if args.Out != "" || len(args.CommandOrFiles) != 0 || args.SingleTransaction || (args.ForcePassword && !nosql.IsDSN(args.DSN)) || len(args.Cvars) != 0 {
+			return errors.New("managed client requires an interactive asset connection")
+		}
+		args.NoInit = true
+	}
+
 	// configured named connections
 	for name, v := range connections {
 		if err := setConn(name, v); err != nil && !forceNonInteractive && interactive {
@@ -347,8 +400,23 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 			}
 		}
 	}
+	history := env.HistoryFile(u)
+	if managed {
+		history = ""
+		// A pager can start arbitrary local processes, including an interactive shell.
+		if err := env.Set("PAGER", ""); err != nil {
+			return err
+		}
+	}
 	// create input/output
-	l, err := rline.New(interactive, cygwin, forceNonInteractive, args.Out, env.HistoryFile(u))
+	l, err := func() (rline.IO, error) {
+		if managed {
+			previous := readline.Stdin
+			readline.Stdin = args.controller.EditorInput(previous, args.editorPipe)
+			defer func() { readline.Stdin = previous }()
+		}
+		return rline.New(interactive, cygwin, forceNonInteractive, args.Out, history)
+	}()
 	if err != nil {
 		return err
 	}
@@ -370,6 +438,12 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 			JSON: format == "json", Quiet: env.Get("QUIET") == "on",
 			StopOnError: env.Get("ON_ERROR_STOP") == "on",
 		}
+		if args.controller != nil {
+			config.Control = args.controller
+		}
+		if args.reportConnection {
+			config.ReportConnection = args.reportDatabaseConnection
+		}
 		for _, input := range args.CommandOrFiles {
 			config.Inputs = append(config.Inputs, nosql.Input{Command: input.Command, Value: input.Value})
 		}
@@ -379,7 +453,7 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 		return nosql.Run(ctx, l, config)
 	}
 	// create handler
-	h := handler.New(l, u, wd, args.NoPassword)
+	h := handler.NewWithCommandControl(l, u, wd, args.NoPassword, args.controller)
 	defer func() {
 		_ = h.Rollback()
 		_ = h.Close()
@@ -432,7 +506,11 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 	}
 
 	// open dsn
-	if err = h.Open(ctx, dsn); err != nil {
+	err = h.Open(ctx, dsn)
+	if args.reportConnection {
+		err = args.reportDatabaseConnection(err)
+	}
+	if err != nil {
 		return err
 	}
 	// start transaction
@@ -472,8 +550,25 @@ func Run(ctx context.Context, args *Args, connections map[string]interface{}, in
 	return nil
 }
 
+// Report only fixed diagnostics on the control socket and managed terminal.
+func (args *Args) reportDatabaseConnection(err error) error {
+	result := databaseConnectionResult(err)
+	if reportErr := args.controller.ReportDatabaseConnection(result); reportErr != nil {
+		return reportErr
+	}
+	if err != nil {
+		return result
+	}
+	return nil
+}
+
 // Args are the command line arguments.
 type Args struct {
+	reportConnection  bool
+	inputFD           int
+	editorPipe        *os.File
+	controlFD         int
+	controller        *commandcontrol.Client
 	DSN               string
 	CommandOrFiles    []CommandOrFile
 	Out               string

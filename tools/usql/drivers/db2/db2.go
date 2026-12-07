@@ -18,6 +18,7 @@ import (
 	"github.com/xo/dburl"
 	"github.com/xo/usql/drivers"
 
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/internal/usqltls"
 )
 
@@ -32,7 +33,7 @@ func init() {
 				if q.Has("ssl") {
 					enabled, err := strconv.ParseBool(q.Get("ssl"))
 					if err != nil || !enabled {
-						return "", "", errors.New("db2s requires ssl=true")
+						return "", "", fmt.Errorf("%w: db2s requires ssl=true", dbconn.ErrInvalidTLSConfig)
 					}
 				} else {
 					q.Set("ssl", "true")
@@ -122,7 +123,7 @@ func parseConfig(dsn string) (*db2driver.Config, error) {
 		case "ssl":
 			cfg.UseSSL, err = strconv.ParseBool(value)
 			if err != nil {
-				return nil, errors.New("Db2 ssl must be true or false")
+				return nil, fmt.Errorf("%w: Db2 ssl must be true or false", dbconn.ErrInvalidTLSConfig)
 			}
 		case "ssl-ca":
 			cfg.SSLRootCAPath = value
@@ -151,10 +152,10 @@ func parseConfig(dsn string) (*db2driver.Config, error) {
 		}
 	}
 	if !cfg.UseSSL && (cfg.SSLRootCAPath != "" || cfg.SSLClientCertPath != "" || cfg.SSLClientKeyPath != "" || q.Get("ssl-server-name") != "") {
-		return nil, errors.New("Db2 certificate options require ssl=true")
+		return nil, fmt.Errorf("%w: Db2 certificate options require ssl=true", dbconn.ErrInvalidTLSConfig)
 	}
 	if (cfg.SSLClientCertPath == "") != (cfg.SSLClientKeyPath == "") {
-		return nil, errors.New("Db2 client certificate and key must be supplied together")
+		return nil, dbconn.ErrInvalidClientCertificate
 	}
 	// Preserve WebCLI's plain db2:// transport with the shared driver. Never
 	// downgrade a TLS URL, or opt into plaintext for an encrypted SECMEC.
@@ -177,17 +178,17 @@ func open(_, dsn string) (*sql.DB, error) {
 		if cfg.SSLRootCAPath != "" {
 			data, err := usqltls.ReadFile(cfg.SSLRootCAPath)
 			if err != nil {
-				return nil, fmt.Errorf("read Db2 root CA: %w", err)
+				return nil, fmt.Errorf("%w: cannot read Db2 root CA", dbconn.ErrInvalidTLSConfig)
 			}
 			cfg.TLSConfig.RootCAs = x509.NewCertPool()
 			if !cfg.TLSConfig.RootCAs.AppendCertsFromPEM(data) {
-				return nil, errors.New("invalid Db2 root CA")
+				return nil, dbconn.ErrInvalidCACertificate
 			}
 		}
 		if cfg.SSLClientCertPath != "" {
 			cert, err := usqltls.LoadKeyPair(cfg.SSLClientCertPath, cfg.SSLClientKeyPath)
 			if err != nil {
-				return nil, fmt.Errorf("load Db2 client certificate: %w", err)
+				return nil, dbconn.ErrInvalidClientCertificate
 			}
 			cfg.TLSConfig.Certificates = []tls.Certificate{cert}
 		}

@@ -7,10 +7,12 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/tools/usql/feature"
 	"github.com/jumpserver/koko/tools/usql/metacmd"
 	"github.com/xo/dburl"
@@ -48,6 +50,7 @@ func TestMaskedRowsPreserveUnicodeInTerminalOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			masked.audit = &maskedPreview{}
 			var output bytes.Buffer
 			if err := tblfmt.EncodeTable(&output, masked, tblfmt.WithUseColumnTypes(true)); err != nil {
 				t.Fatal(err)
@@ -56,6 +59,10 @@ func TestMaskedRowsPreserveUnicodeInTerminalOutput(t *testing.T) {
 				strings.Contains(got, `\x`) || !strings.Contains(got, "unchanged") {
 				t.Fatalf("terminal output = %q, want masked text %q and unchanged plain column", got, tt.want)
 			}
+			if got, want := masked.audit.summary(), "Masked values: "+strconv.QuoteToASCII(tt.want); got != want {
+				t.Fatalf("audit summary = %q, want %q", got, want)
+			}
+
 		})
 	}
 }
@@ -149,5 +156,53 @@ func TestQueryMaskIsSessionAndResultSetScoped(t *testing.T) {
 		if !strings.Contains(got, "next-public") || strings.Contains(got, "next-secret") == tc.masked || strings.Contains(got, "MASKED") != tc.masked || (!tc.cross && (!strings.Contains(got, "first-public") || strings.Contains(got, "first-secret") == tc.masked)) {
 			t.Fatalf("query %s masked %v: %q", tc.q, tc.masked, got)
 		}
+	}
+}
+
+func BenchmarkMaskedResultPreview(b *testing.B) {
+	db := sql.OpenDB(maskingRowsConnector{})
+	defer db.Close()
+	policy, err := feature.CompilePolicy([]feature.DataMaskingRule{{FieldsPattern: "name", MaskPattern: "####"}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, audit := range []bool{false, true} {
+		b.Run(fmt.Sprintf("audit=%t", audit), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := db.QueryContext(b.Context(), "multi")
+				if err != nil {
+					b.Fatal(err)
+				}
+				wrapped, err := rowsWithPolicy(rows, policy)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if audit {
+					wrapped.audit = &maskedPreview{}
+				}
+				err = tblfmt.EncodeAll(io.Discard, wrapped, map[string]string{"format": "aligned"})
+				_ = rows.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if audit {
+					_ = wrapped.audit.summary()
+				}
+			}
+		})
+	}
+}
+
+func TestAuditPreviewBounds(t *testing.T) {
+	preview := &maskedPreview{}
+	if got := preview.summary(); got != "Query completed; values omitted" {
+		t.Fatal(got)
+	}
+	for i := 0; i < 5; i++ {
+		preview.add(strings.Repeat("😀", 30) + "private-tail")
+	}
+	if got := preview.summary(); len(got) > commandcontrol.MaxSummaryBytes || strings.Count(got, "…") != 3 || strings.Contains(got, "private-tail") {
+		t.Fatalf("preview %q", got)
 	}
 }

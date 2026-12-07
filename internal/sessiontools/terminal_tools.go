@@ -36,6 +36,7 @@ const (
 )
 
 type MCPCommandHooks struct {
+	CommandDisplay   func(string) string
 	CommandACLCheck  func(string) CommandACLDecision
 	CommandACLReview func(
 		context.Context,
@@ -55,15 +56,17 @@ type MCPCommandHooks struct {
 }
 
 type CommandACLDecision struct {
-	Action    string   `json:"action"`
-	ACLID     string   `json:"acl_id,omitempty"`
-	ItemID    string   `json:"item_id,omitempty"`
-	Name      string   `json:"name,omitempty"`
-	Matched   string   `json:"matched,omitempty"`
-	DetailURL string   `json:"detail_url,omitempty"`
-	Reviewers []string `json:"reviewers,omitempty"`
-	Processor string   `json:"processor,omitempty"`
-	Reviewed  bool     `json:"reviewed,omitempty"`
+	FromReview   bool     `json:"-"`
+	ReviewClosed bool     `json:"-"`
+	Action       string   `json:"action"`
+	ACLID        string   `json:"acl_id,omitempty"`
+	ItemID       string   `json:"item_id,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Matched      string   `json:"matched,omitempty"`
+	DetailURL    string   `json:"detail_url,omitempty"`
+	Reviewers    []string `json:"reviewers,omitempty"`
+	Processor    string   `json:"processor,omitempty"`
+	Reviewed     bool     `json:"reviewed,omitempty"`
 }
 
 type CommandExecutor interface {
@@ -129,7 +132,7 @@ func (t *mcpCommandTool) Definition() MCPToolDefinition {
 	name := commandToolName(t.protocol)
 	executionDescription := "Select how to execute the command; auto chooses the safest available mode"
 	if isSQLProtocol(t.protocol) {
-		executionDescription = "Use auto for SQL; PTY is only for a recognized session-dependent SQL statement"
+		executionDescription = "SQL runs in the active audited terminal"
 	} else if t.protocol == srvconn.ProtocolWinRM {
 		executionDescription = "Auto prefers PTY to show the command and output in the current terminal; background runs without terminal output. Both use the active PowerShell runspace."
 	}
@@ -205,19 +208,9 @@ func (t *mcpCommandTool) Call(
 	if command == "" {
 		return nil, errors.New("command is required")
 	}
-	constraints, err := t.validate(command)
-	if err != nil {
-		return nil, err
-	}
-	execution, err := t.selectExecution(args.Execution, constraints)
-	if err != nil {
-		return nil, err
-	}
-	if execution == MCPExecutionPTY && constraints.PTYCommand != "" {
-		command = constraints.PTYCommand
-		if len(command) > maximumMCPCommandSize {
-			return nil, fmt.Errorf("command exceeds %d bytes after PTY normalization", maximumMCPCommandSize)
-		}
+	display := command
+	if t.hooks.CommandDisplay != nil {
+		display = t.hooks.CommandDisplay(command)
 	}
 	var decision *CommandACLDecision
 	audited := false
@@ -226,12 +219,32 @@ func (t *mcpCommandTool) Call(
 			t.hooks.BackgroundRecord(command, err.Error(), nil, decision)
 		}
 	}()
+	constraints, err := t.validate(command)
+	if err != nil {
+		if display != command {
+			return nil, errors.New("invalid database command")
+		}
+		return nil, err
+	}
+	execution, err := t.selectExecution(args.Execution, constraints)
+	if err != nil {
+		return nil, err
+	}
+	if execution == MCPExecutionPTY && constraints.PTYCommand != "" {
+		if display == command {
+			display = constraints.PTYCommand
+		}
+		command = constraints.PTYCommand
+		if len(command) > maximumMCPCommandSize {
+			return nil, fmt.Errorf("command exceeds %d bytes after PTY normalization", maximumMCPCommandSize)
+		}
+	}
 	if t.hooks.ExecutionGuard != nil {
 		if err = t.hooks.ExecutionGuard(); err != nil {
 			return nil, err
 		}
 	}
-	decision, err = t.authorize(ctx, command)
+	decision, err = t.authorize(ctx, command, display)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +287,7 @@ func (t *mcpCommandTool) Call(
 		return nil, err
 	}
 	progress := map[string]any{
-		"status": "running", "command": command, "execution": execution,
+		"status": "running", "command": display, "execution": execution,
 		"command_acl": decision,
 	}
 	ReportProgress(execCtx, progress)
@@ -314,11 +327,17 @@ func (t *mcpCommandTool) Call(
 		t.hooks.BackgroundRecord(command, recordedOutput, exitCode, decision)
 		audited = true
 	}
+	if display != command {
+		output = "[credential-bearing database command]"
+		if executeErr != nil {
+			return nil, errors.New("database command failed")
+		}
+	}
 	if executeErr != nil {
 		return nil, executeErr
 	}
 	return MCPCommandResult{
-		Command: command, Execution: execution, Output: output,
+		Command: display, Execution: execution, Output: output,
 		OutputTruncated: commandOutputTruncated(output),
 		ExitCode:        exitCode, CommandACL: decision,
 	}, nil
@@ -379,18 +398,21 @@ func commandOutputTruncated(output string) bool {
 
 func (t *mcpCommandTool) authorize(
 	ctx context.Context,
-	command string,
+	command, display string,
 ) (*CommandACLDecision, error) {
 	if t.hooks.CommandACLCheck == nil {
 		return nil, nil
 	}
 	decision := t.hooks.CommandACLCheck(command)
+	if command != display {
+		decision.Matched = ""
+	}
 	switch decision.Action {
 	case "reject":
 		return &decision, fmt.Errorf("command rejected by ACL %q", decision.Name)
 	case "notify_and_warn":
-		if t.protocol == srvconn.ProtocolWinRM {
-			// ponytail: AI has no user-bound ACL warning confirmation channel.
+		if t.protocol == srvconn.ProtocolWinRM || isSQLProtocol(t.protocol) || t.protocol == srvconn.ProtocolRedis || t.protocol == srvconn.ProtocolMongoDB {
+			// AI has no user-bound ACL warning confirmation channel.
 			// Refuse until that handshake exists; the terminal supports y/N.
 			return &decision, errors.New("command requires risk confirmation in the terminal; command was not executed")
 		}
@@ -403,7 +425,7 @@ func (t *mcpCommandTool) authorize(
 		defer cancel()
 		reviewed, err := t.hooks.CommandACLReview(reviewCtx, decision, command, func(current CommandACLDecision) {
 			ReportProgress(reviewCtx, map[string]any{
-				"status": "awaiting_approval", "command": command, "command_acl": current,
+				"status": "awaiting_approval", "command": display, "command_acl": current,
 			})
 		})
 		if err != nil {

@@ -25,6 +25,9 @@ func (s *mongoSession) activeDatabase() *mongoHandle {
 }
 func (s *mongoSession) initConnections() {
 	s.must(s.vm.Set("Mongo", func(call goja.ConstructorCall) *goja.Object {
+		if s.control != nil {
+			s.must(errMongoManaged)
+		}
 		raw := call.Argument(0).String()
 		if !strings.HasPrefix(raw, "mongodb://") && !strings.HasPrefix(raw, "mongodb+srv://") {
 			raw = "mongodb://" + raw
@@ -40,6 +43,9 @@ func (s *mongoSession) initConnections() {
 		return s.vm.NewDynamicObject(&mongoHandle{s: s, owner: other, database: other.database, kind: "connection", props: make(map[string]goja.Value)})
 	}))
 	s.must(s.vm.Set("connect", func(call goja.FunctionCall) goja.Value {
+		if s.control != nil {
+			s.must(errMongoManaged)
+		}
 		raw := call.Argument(0).String()
 		if !strings.HasPrefix(raw, "mongodb://") && !strings.HasPrefix(raw, "mongodb+srv://") {
 			raw = "mongodb://" + raw
@@ -59,6 +65,13 @@ func (s *mongoSession) initConnections() {
 
 func (h *mongoHandle) connectionCall(method string, call goja.FunctionCall) goja.Value {
 	s := h.s
+	if s.control != nil {
+		switch method {
+		case "getReadPrefMode", "getReadPrefTagSet", "getReadConcern", "getWriteConcern":
+		default:
+			s.must(errMongoManaged)
+		}
+	}
 	owner := h.connection()
 	u, err := url.Parse(owner.uri)
 	s.must(err)

@@ -17,11 +17,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/jumpserver/koko/internal/usqltls"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/localcommand"
-)
-
-const (
-	mongodbPrompt = "Enter password:"
 )
 
 var errInvalidMongoProxyURL = errors.New("invalid MongoDB HTTP proxy URL")
@@ -31,10 +28,6 @@ var (
 )
 
 func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
-	var (
-		lCmd *localcommand.LocalCommand
-		err  error
-	)
 	args := &sqlOption{
 		Username:         os.Getenv("USER"),
 		Password:         os.Getenv("PASSWORD"),
@@ -54,51 +47,49 @@ func NewMongoDBConnection(ops ...SqlOption) (*MongoDBConn, error) {
 		setter(args)
 	}
 
-	if err := checkMongoDBAccount(args); err != nil {
+	usesTLS, err := checkMongoDBAccount(args)
+	if err != nil {
+		if result := commandcontrol.DatabaseTLSResult(usqltls.MongoServerErrors(err)); result != "" {
+			return nil, result
+		}
 		return nil, err
 	}
-	lCmd, err = startMongoDBCommand(args)
-
+	conn, err := startManagedNoSQL(args, "MongoDB", args.MongoDBCommandArgs(), usesTLS, args.MongoDBCommandEnv()...)
 	if err != nil {
 		return nil, err
 	}
-	err = lCmd.SetWinSize(args.win.Width, args.win.Height)
-	if err != nil {
-		_ = lCmd.Close()
-		return nil, err
-	}
-	return &MongoDBConn{LocalCommand: lCmd}, nil
+	return &MongoDBConn{conn}, nil
 }
 
-type MongoDBConn struct {
-	*localcommand.LocalCommand
-}
+type MongoDBConn struct{ *USQLConn }
 
-func (conn *MongoDBConn) KeepAlive() error {
-	return nil
-}
-
-func (conn *MongoDBConn) Close() error {
-	return conn.LocalCommand.Close()
-}
-
-func startMongoDBCommand(opt *sqlOption) (lcmd *localcommand.LocalCommand, err error) {
-	cmd := opt.MongoDBCommandArgs()
-	lcmd, err = opt.launchUSQL(cmd, nil, opt.MongoDBCommandEnv()...)
+func startManagedNoSQL(opt *sqlOption, name string, args []string, requireReport bool, env ...string) (*USQLConn, error) {
+	conn, err := startManagedUSQL(opt, args, requireReport, env...)
 	if err != nil {
 		return nil, err
 	}
+	var passwordErr error
 	if opt.Password != "" {
-		lcmd, err = MatchLoginPrefix(mongodbPrompt, "MongoDB", lcmd)
-		if err != nil {
-			return lcmd, err
+		if _, err = MatchLoginPrefix("Enter password:", name, conn.LocalCommand); err != nil {
+			_ = conn.Close()
+			return nil, err
 		}
-		lcmd, err = doNoSQLLogin(opt, lcmd)
-		if err != nil {
-			return lcmd, err
+		_, passwordErr = doNoSQLLogin(opt, conn.LocalCommand)
+	}
+	err = conn.waitDatabaseConnection(opt.ctx)
+	if passwordErr != nil {
+		// A failed child can send its diagnostic, then close the PTY before
+		// the password submission's newline is read.
+		var result commandcontrol.DatabaseConnectionResult
+		if !errors.As(err, &result) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			err = passwordErr
 		}
 	}
-	return lcmd, nil
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // Readline redraws its password prompt for every injected character. Consume
@@ -231,7 +222,7 @@ func (opt *sqlOption) MongoDBCommandEnv() []string {
 	}
 }
 
-func checkMongoDBAccount(args *sqlOption) error {
+func checkMongoDBAccount(args *sqlOption) (usesTLS bool, err error) {
 	host := net.JoinHostPort(args.Host, strconv.Itoa(args.Port))
 	params := args.GetParams()
 	u := buildMongoDBURL(
@@ -242,27 +233,23 @@ func checkMongoDBAccount(args *sqlOption) error {
 	)
 	clientOptions, err := args.tlsMaterial().MongoOptions(u)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if args.ProxyURL != "" {
 		dialer, err := newMongoProxyDialer(args.ProxyURL)
 		if err != nil {
-			return err
+			return false, err
 		}
 		clientOptions.SetDialer(dialer)
 	}
 	client, err := mongo.Connect(clientOptions)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		_ = client.Disconnect(context.TODO())
 	}()
-	err = client.Ping(context.TODO(), nil)
-	if err != nil {
-		return err
-	}
-	return nil
+	return clientOptions.TLSConfig != nil, client.Ping(context.TODO(), nil)
 }
 
 type mongoProxyDialer struct {

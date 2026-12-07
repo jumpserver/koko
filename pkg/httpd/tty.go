@@ -275,6 +275,13 @@ func (h *tty) sendCloseMessage(terminalID uint32, reason string) {
 	h.ws.SendMessage(&closedMsg)
 }
 
+func (h *tty) closeTerminal(client *Client, reason string) {
+	// Database output is buffered. Queue the final diagnostic before CLOSE.
+	client.flushBuffer()
+	h.removeClient(client.TerminalId)
+	h.sendCloseMessage(client.TerminalId, reason)
+}
+
 func (h *tty) sendK8SCloseMessage(client *Client) {
 	if client == nil {
 		return
@@ -654,7 +661,7 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		srv, err := proxy.NewServer(client, h.ws.apiClient, proxyOpts...)
 		if err != nil {
 			logger.Errorf("Create proxy server failed: %s", err)
-			h.sendCloseMessage(client.TerminalId, "connect_failed")
+			h.closeTerminal(client, "connect_failed")
 			return
 		}
 		toolController, toolErr := newTerminalToolController(client, h.ws, srv)
@@ -680,11 +687,6 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 				toolController.attachSSH(sshClient)
 			}
 		}
-		srv.OnDatabaseConnection = func(info proxy.DatabaseConnectionInfo) {
-			if toolController != nil {
-				toolController.attachDatabase(info)
-			}
-		}
 		srv.OnWinRMConnection = func(conn *srvconn.WinRMConnection) {
 			if toolController != nil {
 				toolController.attachWinRM(conn)
@@ -700,8 +702,7 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		h.sendK8SCloseMessage(client)
 		return
 	}
-	h.removeClient(client.TerminalId)
-	h.sendCloseMessage(client.TerminalId, closeReason)
+	h.closeTerminal(client, closeReason)
 	logger.Info("Ws tty proxy end")
 }
 
@@ -750,11 +751,14 @@ func (h *tty) JoinRoom(c *Client, roomID string) {
 		h.ws.RecordLifecycleLog(roomID, model.UserJoinSession, logObj)
 		for {
 			buf := make([]byte, 1024)
-			nr, err := c.Read(buf)
+			nr, source, fragment, err := c.ReadTerminalInput(buf)
 			if nr > 0 && writable {
+				inputMeta := meta
+				inputMeta.Source = source
+				inputMeta.InputFragment = fragment
 				room.Receive(&exchange.RoomMessage{
 					Event: exchange.DataEvent, Body: buf[:nr],
-					Meta: meta})
+					Meta: inputMeta})
 			}
 			if err != nil {
 				logger.Error(err)

@@ -18,6 +18,28 @@ import (
 	"github.com/jumpserver/koko/pkg/proxy"
 )
 
+func TestTerminalInputKeepsPasteBoundary(t *testing.T) {
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	client := &Client{UserRead: reader, UserWrite: writer}
+	go func() {
+		client.WriteData([]byte("SQL;Y"))
+		client.WriteData([]byte("Y"))
+	}()
+	_ = reader.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var b [4]byte
+	for _, want := range []struct {
+		text     string
+		fragment bool
+	}{{"SQL;", true}, {"Y", true}, {"Y", false}} {
+		n, _, fragment, err := client.ReadTerminalInput(b[:])
+		if err != nil || string(b[:n]) != want.text || fragment != want.fragment {
+			t.Fatalf("read %q, fragment=%v, err=%v", b[:n], fragment, err)
+		}
+	}
+}
+
 func TestInputLockPreservesActiveCall(t *testing.T) {
 	first, cancelFirst := context.WithCancel(context.Background())
 	defer cancelFirst()

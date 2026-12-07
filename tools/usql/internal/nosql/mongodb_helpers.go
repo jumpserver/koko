@@ -254,3 +254,49 @@ func (h *mongoHandle) extraCollectionCall(method string, call goja.FunctionCall)
 		return nil, false
 	}
 }
+
+// Resolve collection metadata helpers to the actual BSON operation. The
+// general compatibility interpreter executes these inside its private client.
+func (h *mongoHandle) managedCollectionInfo(method string, call goja.FunctionCall) goja.Value {
+	s := h.s
+	if h.kind != "collection" || len(call.Arguments) != 0 {
+		s.must(errMongoManaged)
+	}
+	switch method {
+	case "validate":
+		return s.fromBSON(h.command(h.database, mapDocument("validate", h.collection)))
+	case "latencyStats":
+		pipeline := bson.A{mapDocument("$collStats", mapDocument("latencyStats", mapDocument("histograms", true)))}
+		c := h.cursor(bson.D{{Key: "aggregate", Value: h.collection}, {Key: "pipeline", Value: pipeline}, {Key: "cursor", Value: bson.D{}}})
+		value := c.array().ToObject(s.vm)
+		switch value.Get("length").ToInteger() {
+		case 0:
+			return goja.Null()
+		case 1:
+			return value.Get("0")
+		default:
+			return value
+		}
+	case "stats", "dataSize", "storageSize", "totalIndexSize", "totalSize", "isCapped":
+		doc := h.command(h.database, mapDocument("collStats", h.collection))
+		switch method {
+		case "stats":
+			return s.fromBSON(doc)
+		case "isCapped":
+			capped, _ := docGet(doc, "capped").(bool)
+			return s.vm.ToValue(capped)
+		case "totalSize":
+			return s.fromBSON(numeric(docGet(doc, "storageSize")) + numeric(docGet(doc, "totalIndexSize")))
+		case "dataSize":
+			method = "size"
+		}
+		value := docGet(doc, method)
+		if value == nil {
+			value = int32(0)
+		}
+		return s.fromBSON(value)
+	default:
+		s.must(errMongoManaged)
+		return nil
+	}
+}

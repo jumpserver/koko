@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/redis/go-redis/v9"
 	"io"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/jumpserver/koko/pkg/commandcontrol"
+	"github.com/redis/go-redis/v9"
 	"github.com/xo/usql/rline"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -24,8 +25,13 @@ func TestCanonicalBSONOutput(t *testing.T) {
 }
 
 func TestClusterTransportFailureCannotTriggerDriverRetry(t *testing.T) {
-	if err := withoutRedisRetry(io.EOF); errors.Is(err, io.EOF) || err == nil {
+	var missing redisMissingReply
+	if err := withoutRedisRetry(io.EOF); !errors.As(err, &missing) || errors.Is(err, io.EOF) ||
+		errors.Is(err, commandcontrol.ErrOutcomeUnknown) || err.Error() != "Redis command failed without retry: EOF" {
 		t.Fatal("ClusterClient could replay a write after EOF")
+	}
+	if err := withoutRedisRetry(redisServerError("WRONGTYPE")); errors.As(err, &missing) {
+		t.Fatal("a Redis server error has a known outcome")
 	}
 	for _, original := range []error{redis.Nil, context.Canceled, redisServerError("MOVED 1 127.0.0.1:6379"), redisServerError("ASK 1 127.0.0.1:6379")} {
 		if err := withoutRedisRetry(original); err != original {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -458,23 +459,22 @@ func (s *Server) proxyAssetCommand(sess ssh.Session, sshClient *srvconn.SSHClien
 
 	// todo: 暂且不支持 acl 工单
 	acls := session.OrderedCommandACLs(tokenInfo.CommandFilterACLs)
-	for i := range acls {
-		acl := acls[i]
-		_, action, _ := acl.Match(rawStr)
-		switch action {
+	// SSH exec only handles accept, reject and review.
+	acls = slices.DeleteFunc(acls, func(acl model.CommandACL) bool {
+		return acl.Action != model.ActionAccept && acl.Action != model.ActionReject && acl.Action != model.ActionReview
+	})
+	match := session.MatchCommandACL(acls, rawStr, session.UsesShellACL(tokenInfo.Protocol, &tokenInfo.Platform))
+	if match.ACL != nil {
+		switch match.ACL.Action {
 		case model.ActionReview:
-			msg := "SSH Command not support ACL review ticket"
-			utils.IgnoreErrWriteString(sess, msg)
+			utils.IgnoreErrWriteString(sess, "SSH Command not support ACL review ticket")
 			logger.Errorf("SSH Command not support ACL review ticket `%s`", rawStr)
 			return
 		case model.ActionReject:
 			logger.Errorf("ACL reject execute %s ", rawStr)
 			return
-		default:
-		}
-		if action == model.ActionAccept {
+		case model.ActionAccept:
 			logger.Debugf("ACL accept execute %s ", rawStr)
-			break
 		}
 	}
 

@@ -29,6 +29,8 @@ import (
 
 type mongoSession struct {
 	material       usqltls.Material
+	control        commandExecutor
+	controlErr     error
 	client         *mongo.Client
 	shell          *gomongo.Client
 	database       string
@@ -96,6 +98,17 @@ func openMongoWithTLS(ctx context.Context, u *url.URL, jsonOutput bool, material
 	s.initRuntime()
 	s.readPreference, s.readConcern, s.writeConcern = config.ReadPreference, config.ReadConcern, config.WriteConcern
 	return s, nil
+}
+
+// A transaction can span multiple submitted programs. Retain its input
+// owner until every session has committed, aborted or ended.
+func (s *mongoSession) keepsInputOwner() bool {
+	for _, state := range s.sessions {
+		if state.inTransaction {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *mongoSession) Prompt() string { return "mongodb:" + s.database + "> " }

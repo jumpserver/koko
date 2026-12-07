@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gohxs/readline"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/xo/usql/rline"
 
 	"github.com/jumpserver/koko/internal/usqltls"
@@ -24,16 +25,24 @@ type Input struct {
 	Value   string
 }
 
+type commandExecutor interface {
+	Execute(context.Context, commandcontrol.Request, func(context.Context) error) error
+	Ready(context.Context, bool) error
+	Closed() bool
+}
+
 type Config struct {
-	DSN           string
-	ForcePassword bool
-	NoPassword    bool
-	JSON          bool
-	Quiet         bool
-	StopOnError   bool
-	Inputs        []Input
-	StartupFile   string
-	Init          string
+	Control          commandExecutor
+	ReportConnection func(error) error
+	DSN              string
+	ForcePassword    bool
+	NoPassword       bool
+	JSON             bool
+	Quiet            bool
+	StopOnError      bool
+	Inputs           []Input
+	StartupFile      string
+	Init             string
 }
 
 type session interface {
@@ -53,21 +62,19 @@ func IsDSN(dsn string) bool {
 	return false
 }
 
-// Run shares usql's terminal, history, password input and command/file entry points.
-// Document and RESP commands deliberately bypass the SQL statement parser.
-func Run(ctx context.Context, terminal rline.IO, config Config) error {
+func connect(ctx context.Context, terminal rline.IO, config Config) (session, string, error) {
 	u, err := url.Parse(config.DSN)
 	if err != nil {
-		return errors.New("invalid NoSQL connection URL")
+		return nil, "", errors.New("invalid NoSQL connection URL")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	if u.RawQuery != "" {
 		q, err := url.ParseQuery(u.RawQuery)
 		if err != nil {
-			return errors.New("invalid NoSQL connection options")
+			return nil, "", errors.New("invalid NoSQL connection options")
 		}
 		if q.Has("data-masking-rules") {
-			return errors.New("data masking is not supported by NoSQL sessions")
+			return nil, "", errors.New("data masking is not supported by NoSQL sessions")
 		}
 	}
 	passwordMissing := false
@@ -78,13 +85,16 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 	if config.ForcePassword || (passwordMissing && !config.NoPassword && terminal.Interactive()) {
 		password, err := terminal.Password("Enter password: ")
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		username := ""
 		if u.User != nil {
 			username = u.User.Username()
 		}
 		u.User = url.UserPassword(username, password)
+	}
+	if config.Control != nil && (config.StartupFile != "" || config.Init != "" || len(config.Inputs) != 0) {
+		return nil, "", errors.New("managed NoSQL requires terminal input")
 	}
 	var backend session
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -95,10 +105,35 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 	}
 	cancel()
 	if err != nil {
+		return nil, "", err
+	}
+	if config.Control != nil {
+		managed, ok := backend.(interface{ setCommandControl(commandExecutor) })
+		if !ok {
+			_ = backend.Close()
+			return nil, "", errors.New("backend does not support command control")
+		}
+		managed.setCommandControl(config.Control)
+	}
+	return backend, u.Scheme, nil
+}
+
+// Run shares usql's terminal, history, password input and command/file entry points.
+// Document and RESP commands deliberately bypass the SQL statement parser.
+func Run(ctx context.Context, terminal rline.IO, config Config) error {
+	backend, scheme, err := connect(ctx, terminal, config)
+	if err == nil {
+		defer backend.Close()
+	}
+	if config.ReportConnection != nil {
+		if reportErr := config.ReportConnection(err); reportErr != nil {
+			return reportErr
+		}
+	}
+	if err != nil {
 		return err
 	}
-	defer backend.Close()
-	r := &runner{ctx: ctx, terminal: terminal, session: backend, config: config, mongo: strings.HasPrefix(u.Scheme, "mongodb")}
+	r := &runner{ctx: ctx, terminal: terminal, session: backend, config: config, mongo: strings.HasPrefix(scheme, "mongodb")}
 	if terminal.Interactive() {
 		words := []string{"help", "exit", "quit"}
 		if r.mongo {
@@ -112,7 +147,7 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 		}
 		terminal.Completer(readline.NewPrefixCompleter(items...))
 		if !config.Quiet {
-			fmt.Fprintln(terminal.Stdout(), "usql native "+u.Scheme+" session. Type help for supported commands.")
+			fmt.Fprintln(terminal.Stdout(), "usql native "+scheme+" session. Type help for supported commands.")
 		}
 	}
 	if config.StartupFile != "" {
@@ -148,6 +183,15 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 			prompt = "... "
 		}
 		terminal.Prompt(prompt)
+		if config.Control != nil {
+			fresh := pending == ""
+			if state, ok := backend.(interface{ keepsInputOwner() bool }); ok && state.keepsInputOwner() {
+				fresh = false
+			}
+			if err := config.Control.Ready(ctx, fresh); err != nil {
+				return err
+			}
+		}
 		line, readErr := terminal.Next()
 		if errors.Is(readErr, rline.ErrInterrupt) {
 			pending = ""
@@ -155,6 +199,13 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 		}
 		if len(line) > 0 {
 			pending += string(line) + "\n"
+		}
+		if config.Control != nil && len(pending) > commandcontrol.MaxCommandBytes {
+			kind := commandcontrol.KindRedis
+			if r.mongo {
+				kind = commandcontrol.KindMongoDB
+			}
+			return config.Control.Execute(ctx, commandcontrol.Request{Kind: kind, Oversized: true}, denyOversized)
 		}
 		if len(pending) > 1024*1024 {
 			return errors.New("command exceeds 1 MiB")
@@ -171,19 +222,36 @@ func Run(ctx context.Context, terminal rline.IO, config Config) error {
 		}
 		if parseErr == nil {
 			for _, statement := range statements {
-				r.saveHistory(statement)
+				if config.Control == nil {
+					r.saveHistory(statement)
+				}
 				if err = r.execute(statement); err != nil {
 					if errors.Is(err, errQuit) {
 						return nil
 					}
+					if config.Control != nil {
+						if config.Control.Closed() || errors.Is(err, commandcontrol.ErrSessionCanceled) {
+							return err
+						}
+						break // Discard the remainder of this submission.
+					}
 					if config.StopOnError && !terminal.Interactive() {
 						return err
 					}
+				} else if config.Control != nil {
+					r.saveHistory(statement)
 				}
 			}
 		} else {
-			r.lastErr = parseErr
-			fmt.Fprintln(terminal.Stderr(), "error:", parseErr)
+			if config.Control != nil {
+				parseErr = rejectedCommand(ctx, config.Control, commandcontrol.KindMeta, "[invalid command]", errors.New("invalid database command"))
+				if config.Control.Closed() || errors.Is(parseErr, commandcontrol.ErrSessionCanceled) {
+					return parseErr
+				}
+			}
+			if r.reportCommandError(parseErr) {
+				r.lastErr = parseErr
+			}
 		}
 		pending = ""
 		if errors.Is(readErr, io.EOF) {
@@ -204,6 +272,11 @@ type runner struct {
 func (r *runner) saveHistory(statement string) {
 	if !r.terminal.Interactive() || sensitive(statement, r.mongo) {
 		return
+	}
+	if r.mongo && r.config.Control != nil {
+		if _, err := mongoSourceRequest(statement); err != nil {
+			return
+		}
 	}
 	// Readline edits physical lines, not whole JavaScript programs. In particular,
 	// the newline appended by the input loop must never be recalled into its buffer.
@@ -227,25 +300,73 @@ func (r *runner) execute(statement string) error {
 	if !r.mongo {
 		control = strings.ToLower(control)
 	}
+	ctx, stop := signal.NotifyContext(r.ctx, os.Interrupt)
+	defer stop()
 	switch control {
 	case "exit", "quit", "exit()", "quit()", `\q`:
+		if r.config.Control != nil {
+			if err := r.config.Control.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindMeta, Command: control}, func(context.Context) error { return nil }); err != nil {
+				r.reportCommandError(err)
+				return err
+			}
+		}
 		return errQuit
 	case "help", "help()", `\?`:
-		if r.mongo {
-			_, err := fmt.Fprintln(r.terminal.Stdout(), "MongoDB: use <database>; show dbs; show collections; db.<collection>.<method>(...); db.runCommand({...}).\nJavaScript, BSON/EJSON, load(), cursors (it/toArray/forEach), bulk writes, sessions/transactions, change streams, users/roles and rs/sh helpers are available. Node.js modules and client-side field encryption are not included. See README for compatibility limits.")
+		if r.config.Control != nil {
+			err := r.config.Control.Execute(ctx, commandcontrol.Request{Kind: commandcontrol.KindMeta, Command: control}, func(context.Context) error {
+				return r.help()
+			})
+			r.reportCommandError(err)
 			return err
 		}
-		_, err := fmt.Fprintln(r.terminal.Stdout(), "Redis: enter Redis commands with quoted arguments and \\n/\\r/\\t/\\xHH escapes. SELECT, MULTI/EXEC and WATCH use a persistent connection; pub/sub and MONITOR stream until Ctrl-C. URL option cluster=true enables Cluster routing, global DBSIZE/KEYS/SCAN and INFO keyspace; \\cluster info shows per-master statistics. Stateful Cluster commands require a direct node connection.")
-		return err
+		return r.help()
 	}
-	ctx, stop := signal.NotifyContext(r.ctx, os.Interrupt)
-	err := r.session.Execute(ctx, r.terminal.Stdout(), statement)
-	stop()
-	if err != nil {
+	run := func(ctx context.Context) error {
+		return r.session.Execute(ctx, r.terminal.Stdout(), statement)
+	}
+	var err error
+	if r.mongo && r.config.Control != nil {
+		var req commandcontrol.Request
+		if req, err = mongoSourceRequest(statement); err != nil {
+			cause := err
+			err = r.config.Control.Execute(ctx, req, func(context.Context) error { return cause })
+		} else {
+			err = r.config.Control.Execute(ctx, req, run)
+		}
+	} else {
+		err = run(ctx)
+	}
+	if r.reportCommandError(err) {
 		r.lastErr = err
-		fmt.Fprintln(r.terminal.Stderr(), "error:", err)
 	}
 	return err
+}
+
+func (r *runner) reportCommandError(err error) bool {
+	if err == nil || errors.Is(err, commandcontrol.ErrCommandCanceled) {
+		return false
+	}
+	fmt.Fprintln(r.terminal.Stderr(), "error:", err)
+	return true
+}
+
+func (r *runner) help() error {
+	var msg string
+	switch {
+	case r.mongo && r.config.Control != nil:
+		msg = "MongoDB: use <database>, show dbs, show collections, db.<collection>.<method>(...), db.runCommand({...}). Managed database operations require authorization. Local scripts and credential changes are disabled."
+	case r.mongo:
+		msg = "MongoDB: use <database>; show dbs; show collections; db.<collection>.<method>(...); db.runCommand({...}).\nJavaScript, BSON/EJSON, load(), cursors (it/toArray/forEach), bulk writes, sessions/transactions, change streams, users/roles and rs/sh helpers are available. Node.js modules and client-side field encryption are not included. See README for compatibility limits."
+	default:
+		msg = "Redis: enter Redis commands with quoted arguments and \\n/\\r/\\t/\\xHH escapes. SELECT, MULTI/EXEC and WATCH use a persistent connection; pub/sub and MONITOR stream until Ctrl-C. URL option cluster=true enables Cluster routing, global DBSIZE/KEYS/SCAN and INFO keyspace; \\cluster info shows per-master statistics. Stateful Cluster commands require a direct node connection."
+	}
+	_, err := fmt.Fprintln(r.terminal.Stdout(), msg)
+	return err
+}
+
+// Use only a fixed label for unactionable input that may include credentials.
+func rejectedCommand(ctx context.Context, control commandExecutor, kind commandcontrol.CommandKind, label string, cause error) error {
+	return control.Execute(ctx, commandcontrol.Request{Kind: kind, Command: label}, func(context.Context) error { return cause })
 }
 
 func (r *runner) script(script string) error {
@@ -321,6 +442,9 @@ func sensitive(statement string, mongo bool) bool {
 	if err != nil || len(args) == 0 {
 		return true
 	}
-	command := strings.ToUpper(args[0].(string))
-	return command == "AUTH" || command == "HELLO" || command == "ACL" && len(args) > 1 && strings.EqualFold(args[1].(string), "SETUSER")
+	return redisCredentialCommand(args) != ""
+}
+
+func denyOversized(context.Context) error {
+	return errors.New("command exceeds authorization size limit")
 }

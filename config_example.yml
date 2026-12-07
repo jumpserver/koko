@@ -91,6 +91,9 @@ WEB_PROXY_FFMPEG_PATH: ffmpeg
 # JUMPSERVER_CLEAN_DRIVE_SCHEDULE_TIME: 1
 # LION_DRIVE_SCOPE: user
 
+# 终端和 Web 的录像在 data/session_recordings/<UTC日期>/<会话ID>/，每个会话上传一份完整录像和 V5 索引。
+# Chen SQL 使用 CHEN_STATE_DIR/outbox/session_recordings/ 下的相同布局。
+
 # Lion 分片录像大小上限（字节）及录像输入记录配置。
 # REPLAY_MAX_SIZE: 314572800
 # DISABLE_KEYBOARD_RECORD: false

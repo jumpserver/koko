@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,10 +66,7 @@ func NewCoreProvider(client *service.JMService, options Options) (*CoreProvider,
 	if err != nil {
 		return nil, err
 	}
-	if options.ReplayDir == "" {
-		options.ReplayDir = filepath.Join(options.SpoolDir, "replays")
-	}
-	replays, err := newReplayStore(options.ReplayDir)
+	replays, err := newReplayStore(spool.dir, options.ReplayDir)
 	if err != nil {
 		_ = spool.close()
 		return nil, errors.Join(ErrAuditDisk, err)
@@ -364,10 +360,7 @@ func (p *CoreProvider) Close(_ context.Context, g *Grant) error {
 	if g.closePersisted {
 		return nil
 	}
-	if err := p.replays.disconnect(g, cleanup.Finish.Connected, replayReason); err != nil {
-		return errors.Join(ErrAuditDisk, err)
-	}
-	replay, err := p.replays.finish(g.ID)
+	replay, err := p.replays.disconnect(g, cleanup.Finish.Connected, replayReason)
 	if err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}

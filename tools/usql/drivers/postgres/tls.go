@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/internal/usqltls"
 )
 
@@ -32,37 +34,33 @@ func connectionTLS(q url.Values, host string) (*tls.Config, error) {
 		if q.Get("sslinline") == "true" {
 			return []byte(value), nil
 		}
-		data, err := usqltls.ReadFile(value)
-		if err != nil {
-			return nil, errors.New("cannot read PostgreSQL TLS certificate/key file")
-		}
-		return data, nil
+		return usqltls.ReadFile(value)
 	}
 	if q.Get("sslrootcert") != "" {
 		data, err := read("sslrootcert")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: cannot read PostgreSQL root CA", dbconn.ErrInvalidTLSConfig)
 		}
 		cfg.RootCAs = x509.NewCertPool()
 		if !cfg.RootCAs.AppendCertsFromPEM(data) {
-			return nil, errors.New("invalid PostgreSQL CA certificate PEM")
+			return nil, dbconn.ErrInvalidCACertificate
 		}
 	}
 	if (q.Get("sslcert") == "") != (q.Get("sslkey") == "") {
-		return nil, errors.New("PostgreSQL client certificate and key must be configured together")
+		return nil, dbconn.ErrInvalidClientCertificate
 	}
 	if q.Get("sslcert") != "" {
 		cert, err := read("sslcert")
 		if err != nil {
-			return nil, err
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		key, err := read("sslkey")
 		if err != nil {
-			return nil, err
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		pair, err := tls.X509KeyPair(cert, key)
 		if err != nil {
-			return nil, errors.New("invalid PostgreSQL client certificate/key")
+			return nil, dbconn.ErrInvalidClientCertificate
 		}
 		cfg.Certificates = []tls.Certificate{pair}
 	}
@@ -74,7 +72,7 @@ func connectionTLS(q url.Values, host string) (*tls.Config, error) {
 		case "require":
 			// Without a CA, libpq require requests transport encryption only.
 		default:
-			return nil, errors.New("unsupported PostgreSQL TLS mode")
+			return nil, fmt.Errorf("%w: unsupported PostgreSQL TLS mode", dbconn.ErrInvalidTLSConfig)
 		}
 		return cfg, nil
 	}

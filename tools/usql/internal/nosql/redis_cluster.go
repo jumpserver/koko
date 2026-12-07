@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -31,9 +32,10 @@ type clusterScanState struct {
 }
 
 func (s *redisSession) clusterMasters(ctx context.Context) ([]clusterMaster, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	slots, err := s.cluster.ClusterSlots(ctx).Result() //nolint:staticcheck // CLUSTER SHARDS is unavailable before Redis 7.
+	remaining := 10 * time.Second
+	slots, err := redisClusterOperation(s, ctx, &remaining, []any{"CLUSTER", "SLOTS"}, func(ctx context.Context) ([]redis.ClusterSlot, error) {
+		return s.cluster.ClusterSlots(ctx).Result() //nolint:staticcheck // CLUSTER SHARDS is unavailable before Redis 7.
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -101,9 +103,10 @@ func (s *redisSession) watchMonitor(ctx context.Context, masters []clusterMaster
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			check, cancel := context.WithTimeout(ctx, 5*time.Second)
-			slots, err := client.ClusterSlots(check).Result() //nolint:staticcheck // CLUSTER SHARDS is unavailable before Redis 7.
-			cancel()
+			remaining := 5 * time.Second
+			slots, err := redisClusterOperation(s, ctx, &remaining, []any{"CLUSTER", "SLOTS"}, func(check context.Context) ([]redis.ClusterSlot, error) {
+				return client.ClusterSlots(check).Result() //nolint:staticcheck // CLUSTER SHARDS is unavailable before Redis 7.
+			})
 			if err == nil {
 				var current []clusterMaster
 				current, err = redisClusterMasters(slots)
@@ -172,7 +175,15 @@ func (s *redisSession) clusterExecute(ctx context.Context, command string, args 
 		}
 		return nil, errors.New(`usage: \cluster info`)
 	}
-	return s.cluster.Do(ctx, args...).Result()
+	if err := ctx.Err(); s.control != nil && err != nil {
+		return nil, err
+	}
+	result, err := s.cluster.Do(ctx, args...).Result()
+	var missing redisMissingReply
+	if s.control != nil && (errors.As(err, &missing) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return nil, fmt.Errorf("%w: %w", commandcontrol.ErrOutcomeUnknown, err)
+	}
+	return result, err
 }
 
 func (s *redisSession) clusterInfo(ctx context.Context) (any, error) {
@@ -180,14 +191,15 @@ func (s *redisSession) clusterInfo(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	remaining := 15 * time.Second
 	var output strings.Builder
 	var total int64
 	fmt.Fprintln(&output, "NODE\tSLOTS\tKEYS")
 	for _, master := range masters {
 		client := s.clusterNode(master)
-		n, err := client.DBSize(ctx).Result()
+		n, err := redisClusterOperation(s, ctx, &remaining, []any{"DBSIZE"}, func(ctx context.Context) (int64, error) {
+			return client.DBSize(ctx).Result()
+		})
 		_ = client.Close()
 		if err != nil {
 			return nil, fmt.Errorf("cluster statistics incomplete, node %s: %w", master.addr, err)
@@ -207,14 +219,15 @@ func (s *redisSession) clusterKeyspace(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	remaining := 15 * time.Second
 	var keys, expires int64
 	weighted := new(big.Int)
 	var size int
 	for _, master := range masters {
 		client := s.clusterNode(master)
-		info, err := client.Info(ctx, "keyspace").Result()
+		info, err := redisClusterOperation(s, ctx, &remaining, []any{"INFO", "keyspace"}, func(ctx context.Context) (string, error) {
+			return client.Info(ctx, "keyspace").Result()
+		})
 		_ = client.Close()
 		if err != nil {
 			return nil, fmt.Errorf("cluster keyspace incomplete, node %s: %w", master.addr, err)
@@ -307,9 +320,8 @@ func (s *redisSession) clusterScan(ctx context.Context, args []any) (any, error)
 	}
 	client := s.clusterNode(masters[state.node])
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	keys, next, err := redisNodeScan(ctx, client, state.cursor, args[2:]...)
+	remaining := 10 * time.Second
+	keys, next, err := s.redisNodeScan(ctx, client, &remaining, state.cursor, args[2:]...)
 	if err != nil {
 		return nil, err
 	}
@@ -354,10 +366,13 @@ func (s *redisSession) clusterScan(ctx context.Context, args []any) (any, error)
 
 // The SDK's Scan helper omits MATCH when its value is empty. Explicit MATCH
 // "" must still be sent: dropping it would unexpectedly return every key.
-func redisNodeScan(ctx context.Context, client *redis.Client, cursor uint64, options ...any) ([]string, uint64, error) {
+func (s *redisSession) redisNodeScan(ctx context.Context, client *redis.Client, remaining *time.Duration, cursor uint64, options ...any) ([]string, uint64, error) {
 	args := append([]any{"SCAN", strconv.FormatUint(cursor, 10)}, options...)
-	cmd := redis.NewScanCmd(ctx, client.Process, args...)
-	if err := client.Process(ctx, cmd); err != nil {
+	cmd, err := redisClusterOperation(s, ctx, remaining, args, func(ctx context.Context) (*redis.ScanCmd, error) {
+		cmd := redis.NewScanCmd(ctx, client.Process, args...)
+		return cmd, client.Process(ctx, cmd)
+	})
+	if err != nil {
 		return nil, 0, err
 	}
 	return cmd.Result()
@@ -391,8 +406,7 @@ func (s *redisSession) clusterKeys(ctx context.Context, pattern string) (any, er
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	remaining := 15 * time.Second
 	seen := make(map[string]struct{})
 	keys := make([]string, 0)
 	bytes := 0
@@ -400,7 +414,7 @@ func (s *redisSession) clusterKeys(ctx context.Context, pattern string) (any, er
 		client := s.clusterNode(master)
 		var cursor uint64
 		for pages := 0; ; pages++ {
-			batch, next, err := redisNodeScan(ctx, client, cursor, "MATCH", pattern, "COUNT", 1000)
+			batch, next, err := s.redisNodeScan(ctx, client, &remaining, cursor, "MATCH", pattern, "COUNT", "1000")
 			if err != nil {
 				_ = client.Close()
 				return nil, err
@@ -429,4 +443,29 @@ func (s *redisSession) clusterKeys(ctx context.Context, pattern string) (any, er
 		_ = client.Close()
 	}
 	return keys, nil
+}
+
+// A cluster-wide shell command can generate different node commands. Each
+// concrete command is checked under its enclosing request before dispatch.
+func redisClusterOperation[T any](s *redisSession, ctx context.Context, remaining *time.Duration, args []any, run func(context.Context) (T, error)) (value T, err error) {
+	execute := func(ctx context.Context) error {
+		if *remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		// Only driver time consumes the shared budget for this fan-out. A
+		// command review can take longer than the node's network timeout.
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(ctx, *remaining)
+		defer cancel()
+		value, err = run(ctx)
+		*remaining -= time.Since(start)
+		return err
+	}
+	if s.control == nil {
+		err = execute(ctx)
+	} else {
+		req := commandcontrol.Request{Kind: commandcontrol.KindRedisOperation, Command: redisCommandText(args), Raw: "Redis Cluster " + args[0].(string)}
+		err = s.control.Execute(ctx, req, execute)
+	}
+	return value, err
 }

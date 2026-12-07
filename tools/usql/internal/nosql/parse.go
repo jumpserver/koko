@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // splitStatements preserves quoted strings, regular expressions and nested
@@ -190,4 +192,92 @@ func redisArgs(line string) ([]any, error) {
 	}
 	flush()
 	return args, nil
+}
+
+// redisCommandText preserves argument boundaries after redis-cli quote and
+// byte-escape decoding. Bare tokens stay readable for existing ACL patterns.
+func redisCommandText(args []any) string {
+	var command strings.Builder
+	for i, arg := range args {
+		s := arg.(string)
+		if i == 0 {
+			s = strings.ToUpper(s)
+		} else {
+			command.WriteByte(' ')
+		}
+		if s == "" || !utf8.ValidString(s) || strings.ContainsAny(s, "\\\"'") || strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			command.WriteByte('"')
+			for len(s) != 0 {
+				r, size := utf8.DecodeRuneInString(s)
+				part := s[:size]
+				s = s[size:]
+				switch {
+				case part == "\\" || part == "\"":
+					command.WriteByte('\\')
+					command.WriteString(part)
+				case unicode.IsControl(r) || (r == utf8.RuneError && size == 1):
+					const digits = "0123456789abcdef"
+					for i := range len(part) {
+						command.WriteString(`\x`)
+						command.WriteByte(digits[part[i]>>4])
+						command.WriteByte(digits[part[i]&15])
+					}
+				default:
+					command.WriteString(part)
+				}
+			}
+			command.WriteByte('"')
+		} else {
+			command.WriteString(s)
+		}
+	}
+	return command.String()
+}
+
+// Return a credential-free audit label for managed commands that can supply
+// new credentials or switch the asset identity.
+func redisCredentialCommand(args []any) string {
+	name := strings.ToUpper(args[0].(string))
+	sub := ""
+	if len(args) > 1 {
+		sub = strings.ToUpper(args[1].(string))
+	}
+	switch name {
+	case "AUTH", "HELLO":
+		return name
+	case "MIGRATE":
+		if len(args) > 6 {
+			for _, arg := range args[6:] {
+				if strings.EqualFold(arg.(string), "AUTH") || strings.EqualFold(arg.(string), "AUTH2") {
+					return name
+				}
+			}
+		}
+	case "ACL":
+		if sub == "SETUSER" {
+			return "ACL SETUSER"
+		}
+	case "CONFIG":
+		if sub == "SET" {
+			for i := 2; i < len(args); i += 2 {
+				if redisCredentialOption(args[i].(string)) {
+					return "CONFIG SET"
+				}
+			}
+		}
+	case "SENTINEL":
+		if sub == "SET" || sub == "CONFIG" {
+			for _, arg := range args[2:] {
+				if redisCredentialOption(arg.(string)) {
+					return "SENTINEL " + sub
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func redisCredentialOption(name string) bool {
+	key := strings.ToLower(name)
+	return strings.Contains(key, "pass") || strings.Contains(key, "auth") || strings.Contains(key, "secret")
 }
