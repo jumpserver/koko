@@ -25,7 +25,8 @@ type sqlOption struct {
 
 	ClusterMode bool
 
-	win Windows
+	win  Windows
+	term string
 
 	AuthSource        string
 	ConnectionOptions string
@@ -112,6 +113,12 @@ func SqlClientCert(clientCert string) SqlOption {
 func SqlAllowInvalidCert(allowInvalidCert bool) SqlOption {
 	return func(args *sqlOption) {
 		args.AllowInvalidCert = allowInvalidCert
+	}
+}
+
+func SqlTerm(term string) SqlOption {
+	return func(args *sqlOption) {
+		args.term = term
 	}
 }
 

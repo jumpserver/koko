@@ -58,9 +58,11 @@ func (s *Server) getUSQLConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.USQ
 	opts = append(opts, srvconn.SqlUseOracleSYSDBA(
 		protocol == srvconn.ProtocolOracle && s.connOpts.authInfo.ConnectOptions.UseSysDBA,
 	))
+	pty := s.UserConn.Pty()
+	opts = append(opts, srvconn.SqlTerm(pty.Term))
 	opts = append(opts, srvconn.SqlPtyWin(srvconn.Windows{
-		Width:  s.UserConn.Pty().Window.Width,
-		Height: s.UserConn.Pty().Window.Height,
+		Width:  pty.Window.Width,
+		Height: pty.Window.Height,
 	}))
 	opts = append(opts, srvconn.SqlMaskingRules(s.connOpts.authInfo.DataMaskingRules))
 	srvConn, err = srvconn.NewUSQLConnection(opts...)

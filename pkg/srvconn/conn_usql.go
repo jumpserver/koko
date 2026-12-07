@@ -57,9 +57,11 @@ func startUSQLCommand(opt *sqlOption) (*localcommand.LocalCommand, error) {
 	if err != nil {
 		return nil, err
 	}
-	lcmd, err := localcommand.New("usql", args, localcommand.WithEnv([]string{
-		"PAGE=",
-	}))
+	env := []string{"PAGE="}
+	if opt.term != "" {
+		env = append(env, "TERM="+opt.term)
+	}
+	lcmd, err := localcommand.New("usql", args, localcommand.WithEnv(env))
 	if err != nil {
 		return nil, err
 	}
