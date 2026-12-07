@@ -70,6 +70,7 @@ chen-resources:
 .PHONY: bundle-resources
 bundle-resources: chen-resources
 	cp tools/usql/UPSTREAM-LICENSE "$(DESTDIR)/licenses/usql-LICENSE"
+	cp tools/usql/third_party/readline/LICENSE "$(DESTDIR)/licenses/readline-LICENSE"
 
 all:
 	$(call make_artifact_full,darwin,arm64)

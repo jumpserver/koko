@@ -263,3 +263,5 @@ replace github.com/go-db2/go-db2 => ./pkg/chen/third_party/go-db2
 replace github.com/sijms/go-ora/v2 => ./pkg/chen/third_party/go-ora
 
 replace gitee.com/chunanyong/dm => ./pkg/chen/third_party/dm
+
+replace github.com/gohxs/readline => ./tools/usql/third_party/readline

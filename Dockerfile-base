@@ -68,6 +68,7 @@ ENV GO111MODULE=on
 
 COPY pkg/dbkit/go.mod ./pkg/dbkit/
 COPY go.mod go.sum ./
+COPY tools/usql/third_party/readline/go.mod ./tools/usql/third_party/readline/
 COPY pkg/chen/third_party/dm/go.mod ./pkg/chen/third_party/dm/
 COPY pkg/chen/third_party/go-db2/go.mod ./pkg/chen/third_party/go-db2/
 COPY pkg/chen/third_party/go-ora/go.mod ./pkg/chen/third_party/go-ora/
