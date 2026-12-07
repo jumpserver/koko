@@ -3,9 +3,11 @@ package koko
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -90,6 +92,7 @@ func RunForever(confPath string) {
 		if err != nil {
 			logger.Fatalf("Invalid Web proxy configuration: %s", err)
 		}
+		webProxySrv.SetInternalTargets(internalWebProxyTargets(conf)...)
 	}
 	appContext, cancel := context.WithCancel(context.Background())
 	app := &Koko{
@@ -106,6 +109,21 @@ func RunForever(confPath string) {
 	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
 	app.Stop()
+}
+
+func internalWebProxyTargets(conf config.Config) []string {
+	targets := []string{
+		conf.CoreHost,
+		conf.VideoWorkerHost,
+		net.JoinHostPort(conf.RedisHost, conf.RedisPort),
+		net.JoinHostPort(conf.GuaHost, conf.GuaPort),
+		conf.GuacdAddrs,
+	}
+	// REDIS_SENTINEL_HOSTS is "<master name>/host:port,host:port".
+	if _, sentinels, ok := strings.Cut(conf.RedisSentinelHosts, "/"); ok {
+		targets = append(targets, sentinels)
+	}
+	return append(targets, conf.RedisClusters...)
 }
 
 func bootstrap() {

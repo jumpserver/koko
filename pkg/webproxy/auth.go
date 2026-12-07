@@ -28,6 +28,7 @@ type proxySession struct {
 	locked   bool
 	lastSeen time.Time
 	timer    *time.Timer
+	targets  targetPolicy
 
 	// A nonempty recording keeps this reservation even after upload.
 	recordingID string
@@ -43,14 +44,14 @@ func validatedProxyTicket(r *http.Request, tokenID string) (*auth.ConnectTicket,
 	return ticket, ok && ticket.User != nil && ticket.User.ID != "" && ticket.TokenID != "" && ticket.TokenID == tokenID
 }
 
-func (s *Server) registerProxySession(apiSession *model.Session, ticketID string) error {
+func (s *Server) registerProxySession(apiSession *model.Session, ticketID string, targets targetPolicy) error {
 	s.auth.mu.Lock()
 	defer s.auth.mu.Unlock()
 	if len(s.auth.sessions) >= maxCredentialSessions {
 		return errors.New("too many Web proxy sessions")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	current := &proxySession{session: *apiSession, id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now()}
+	current := &proxySession{session: *apiSession, id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now(), targets: targets}
 	s.auth.sessions[current.id] = current
 	var expire func()
 	expire = func() {
