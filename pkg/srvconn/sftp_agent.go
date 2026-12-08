@@ -18,7 +18,7 @@ func (u *UserSftpConn) InterruptTransports() {
 	}
 	u.assetDir.sftpSessions.Range(func(_, value any) bool {
 		if sess, ok := value.(*SftpSession); ok {
-			_ = sess.sshClient.Close()
+			sess.interruptTransport()
 		}
 		return true
 	})
@@ -43,7 +43,7 @@ func (u *UserSftpConn) RemoveDirectoryExact(name string) error {
 		return sftp.ErrSshFxPermissionDenied
 	}
 	conn, realPath := ad.GetSFTPAndRealPath(su, name)
-	if conn == nil || conn.isClosed {
+	if conn == nil || conn.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	if conn.IsRootPath(realPath) {
@@ -79,18 +79,24 @@ func (u *UserSftpConn) ReadDirPage(ctx context.Context, name string, offset, lim
 		return page, errNoAccountUser
 	}
 	conn, realPath := ad.GetSFTPAndRealPath(ad.suMaps[account], resolved)
-	if conn == nil || conn.isClosed {
+	if conn == nil || conn.isClosed.Load() {
 		return page, sftp.ErrSshFxConnectionLost
 	}
 	conn.IncreaseRef()
 	defer conn.DecreaseRef()
-	stop := context.AfterFunc(ctx, func() { _ = conn.sshClient.Close() })
-	defer stop()
+	if conn.stopTerminalClose == nil {
+		stop := context.AfterFunc(ctx, conn.interruptTransport)
+		defer stop()
+	}
 	sess, err := conn.sshClient.AcquireSession()
 	if err != nil {
 		return page, err
 	}
 	defer func() { _ = sess.Close(); conn.sshClient.ReleaseSession(sess) }()
+	if conn.stopTerminalClose != nil {
+		stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
+		defer stop()
+	}
 	if err = sess.RequestSubsystem("sftp"); err != nil {
 		return page, err
 	}

@@ -671,7 +671,10 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		if toolController != nil {
 			defer toolController.Close()
 		}
+		fileCtx, stopFiles := context.WithCancel(client.Context())
+		var sftpParent string
 		srv.OnSessionInfo = func(info *proxy.SessionInfo) {
+			info.SFTPParent = sftpParent
 			client.SetSessionInfo(info)
 			h.sendSessionMessage(
 				marshalTerminalSessionInfo(info), client.KubernetesId, client.TerminalId,
@@ -682,6 +685,7 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 		}
 		client.configureMetrics(srv.SupportsBackgroundExecution(), srv.CheckBackgroundExecution)
 		srv.OnSSHClient = func(sshClient *srvconn.SSHClient) {
+			sftpParent = registerTerminalSFTP(fileCtx, connectToken, sshClient)
 			client.setMetricsSSHClient(sshClient)
 			if toolController != nil {
 				toolController.attachSSH(sshClient)
@@ -693,6 +697,10 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 			}
 		}
 		srv.Proxy()
+		stopFiles()
+		if sftpParent != "" {
+			terminalSFTPSessions.Delete(sftpParent)
+		}
 		closeReason = string(srv.SessionEndReason)
 		srv.CloseBackgroundRecorder()
 	}
