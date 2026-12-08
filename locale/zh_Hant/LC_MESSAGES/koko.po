@@ -1368,3 +1368,15 @@ msgstr "命令審批提交失敗，命令未執行。原因：%s"
 #: pkg/proxy/command_review.go
 msgid "Command review submission failed. The command was not executed. Please contact your administrator."
 msgstr "命令審批提交失敗，命令未執行。請聯絡管理員檢查。"
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "只有提交此命令的操作者才能回應此提示。"
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "其他操作者正在輸入資料庫命令，請等候下一個提示符。"
+
+msgid "The command review was closed. The command was not executed."
+msgstr "命令審批工單已關閉，命令未執行。"
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "命令審批逾時，命令未執行。"

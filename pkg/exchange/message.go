@@ -20,10 +20,11 @@ type MetaMessage struct {
 	Created    string `json:"created"`
 	RemoteAddr string `json:"remote_addr"`
 
-	TerminalId string `json:"terminal_id"`
-	Primary    bool   `json:"primary"`
-	Writable   bool   `json:"writable"`
-	Source     int    `json:"source"`
+	TerminalId    string `json:"terminal_id"`
+	Primary       bool   `json:"primary"`
+	Writable      bool   `json:"writable"`
+	Source        int    `json:"source"`
+	InputFragment bool   `json:"input_fragment,omitempty"`
 }
 
 const (

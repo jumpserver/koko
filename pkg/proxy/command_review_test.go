@@ -1,18 +1,20 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/jumpserver/koko/pkg/session"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/i18n"
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/zmodem"
 )
 
@@ -37,7 +39,7 @@ func TestSubmitCommandReview(t *testing.T) {
 					t.Errorf("unexpected request: %s %s %s", r.Method, r.URL.Path, r.Header.Get("Accept-Language"))
 				}
 				var data map[string]string
-				if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data["session_id"] != "session" || data["cmd_filter_acl_id"] != "acl" || data["run_command"] != "rm example" {
+				if err := json.NewDecoder(r.Body).Decode(&data); err != nil || len(data) != 3 || data["session_id"] != "session" || data["cmd_filter_acl_id"] != "acl" || data["run_command"] != "rm example" {
 					t.Errorf("unexpected request body: %v, %v", data, err)
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -61,6 +63,42 @@ func TestSubmitCommandReview(t *testing.T) {
 				t.Fatalf("unexpected public error: %v", err)
 			}
 		})
+	}
+}
+
+func TestReviewCommandTicketLimits(t *testing.T) {
+	full := strings.Repeat("查", 4090)
+	var requests atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["run_command"] != full {
+			t.Error("incomplete review text")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `["No eligible approvers."]`)
+	}))
+	defer core.Close()
+	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := &model.ConnectToken{User: model.User{ID: "owner"}}
+	s := &Server{ID: "session", jmsService: api, connOpts: &ConnectionOptions{authInfo: token}}
+	for _, tc := range []struct{ actor, command, reason string }{
+		{"guest", "SELECT 1", "only the session owner"},
+		{"", "SELECT 1", "only the session owner"},
+		{"owner", full + "查", "at most 4090"},
+		{"owner", full, "No eligible approvers."},
+	} {
+		_, err := s.ReviewCommand(context.Background(), CommandACLDecision{ACLID: "acl"}, tc.command, nil, tc.actor)
+		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("actor %q: expected %q, got %v", tc.actor, tc.reason, err)
+		}
+	}
+	if count := requests.Load(); count != 1 {
+		t.Fatalf("submitted %d tickets", count)
 	}
 }
 

@@ -179,7 +179,12 @@ func (v *Server) aiMessages(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		defer func() { s.mu.Lock(); delete(s.aiTasks, id); s.mu.Unlock() }()
 		now := time.Now()
-		auditErr := v.provider.Record(ctx, s.grant, core.AuditRecord{ID: newID("ai_"), RiskClassified: true, SQL: "/* Chen AI draft tool */", Output: "tool=" + rpc.Params.Name, StartedAt: now, FinishedAt: now})
+		audit := core.AuditRecord{ID: newID("ai_"), RiskClassified: true, SQL: "/* Chen AI draft tool */", Output: "tool=" + rpc.Params.Name, Replay: &core.ReplayEvent{Suppress: true}, StartedAt: now, FinishedAt: now}
+		auditErr := v.provider.Record(ctx, s.grant, audit)
+		audit.Replay = &core.ReplayEvent{Kind: "operation", Title: "AI draft tool · " + rpc.Params.Name}
+		if auditErr == nil {
+			auditErr = core.StartReplay(v.provider, s.grant, &audit)
+		}
 		var result any
 		var err error
 		if auditErr != nil {
@@ -193,16 +198,24 @@ func (v *Server) aiMessages(w http.ResponseWriter, r *http.Request) {
 			if timeout {
 				status, code = "timeout", "tool_timeout"
 			}
+			audit.Replay.Failure = "AI tool " + status
 			response["result"] = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "AI tool " + status}}, "_meta": map[string]any{"com.jumpserver/agent": map[string]any{"status": status, "code": code}}}
 		} else if err != nil {
+			audit.Replay.Failure = err.Error()
 			response["error"] = map[string]any{"code": -32602, "message": err.Error()}
 		} else {
 			b, e := json.Marshal(result)
 			if e != nil {
+				audit.Replay.Failure = "Tool result could not be encoded"
 				response["error"] = map[string]any{"code": -32603, "message": "Tool result could not be encoded"}
 			} else {
 				response["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(b)}}, "structuredContent": result}
 			}
+		}
+		audit.FinishedAt = time.Now()
+		if auditErr == nil && core.FinishReplay(v.provider, s.grant, audit) != nil {
+			delete(response, "result")
+			response["error"] = map[string]any{"code": -32603, "message": "AI tool result could not be audited"}
 		}
 		// A locked/revoked session must not disclose metadata, SQL or proposals after
 		// the tool began. The frontend separately enforces ready state when applying.
@@ -394,7 +407,15 @@ func (v *Server) executeAITool(ctx context.Context, r *http.Request, s *session,
 		} else {
 			_, err = sqlservice.RelationRows(req.ctx, req.conn, e.Dialect, sqlservice.CatalogRelationRequest{Database: req.database, Schema: e.Schema, Limit: 1})
 		}
+		req.replay.Detail = "Database context verified"
+		if err != nil {
+			req.replay.Failure = "Database context is unavailable to this account"
+		}
+		recordErr := core.FinishReplay(v.provider, s.grant, core.AuditRecord{Replay: &req.replay, FinishedAt: time.Now()})
 		req.done()
+		if recordErr != nil {
+			return nil, errors.New("Metadata audit could not be persisted")
+		}
 		if err != nil {
 			return nil, errors.New("Database context is unavailable to this account")
 		}
@@ -552,7 +573,7 @@ func (v *Server) executeAITool(ctx context.Context, r *http.Request, s *session,
 			}
 			objects, err = sqlservice.RelationRows(req.ctx, req.conn, e.Dialect, lookup)
 			if err != nil {
-				return nil, errors.New("Unable to inspect authorized schema")
+				return nil, v.aiCatalogReplayFailure(req, errors.New("Unable to inspect authorized schema"))
 			}
 		}
 		if name == "search_schema" {
@@ -562,7 +583,7 @@ func (v *Server) executeAITool(ctx context.Context, r *http.Request, s *session,
 				objects = objects[:len(objects)-1]
 				page, pageErr := sqlservice.RelationRows(req.ctx, req.conn, e.Dialect, sqlservice.CatalogRelationRequest{Database: req.database, Schema: e.Schema, Limit: 100, AfterSchema: last.Schema, AfterName: last.Name})
 				if pageErr != nil {
-					return nil, errors.New("Unable to search authorized schema")
+					return nil, v.aiCatalogReplayFailure(req, errors.New("Unable to search authorized schema"))
 				}
 				objects = append(objects, page...)
 				if len(page) <= 100 {
@@ -572,10 +593,10 @@ func (v *Server) executeAITool(ctx context.Context, r *http.Request, s *session,
 		}
 		result, err := aiSchemaResult(req, e, name, args.Query, args.Tables, args.Limit, objects)
 		if err != nil {
-			return nil, err
+			return nil, v.aiCatalogReplayFailure(req, err)
 		}
 		if err := req.ctx.Err(); err != nil {
-			return nil, err
+			return nil, v.aiCatalogReplayFailure(req, err)
 		}
 		if v.catalogAudit(req, "succeeded", len(objects)) != nil {
 			return nil, errors.New("Metadata audit could not be persisted")
@@ -584,6 +605,14 @@ func (v *Server) executeAITool(ctx context.Context, r *http.Request, s *session,
 	default:
 		return nil, fmt.Errorf("Unknown SQL tool %q", name)
 	}
+}
+
+func (v *Server) aiCatalogReplayFailure(req *catalogRequest, err error) error {
+	req.replay.Failure = err.Error()
+	if recordErr := core.FinishReplay(v.provider, req.session.grant, core.AuditRecord{Replay: &req.replay, FinishedAt: time.Now()}); recordErr != nil {
+		return errors.New("Metadata audit could not be persisted")
+	}
+	return err
 }
 
 func (v *Server) beginAICatalogAccess(ctx context.Context, r *http.Request, e aiEditorContext) (*catalogRequest, error) {

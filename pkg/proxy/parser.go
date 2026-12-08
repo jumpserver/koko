@@ -320,24 +320,7 @@ func (p *Parser) isEnterKeyPress(b []byte) bool {
 		return true
 	}
 	// 多行命令，会有 \r 字符，此处也需要拦截
-	if bytes.ContainsRune(b, '\r') {
-		return true
-	}
-	switch p.protocolType {
-	case srvconn.ProtocolMySQL,
-		srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql,
-		srvconn.ProtocolClickHouse,
-		srvconn.ProtocolOracle,
-		srvconn.ProtocolDameng,
-		srvconn.ProtocolDB2,
-		srvconn.ProtocolSQLServer:
-		// terminal 右键粘贴时，没有 \r 只有 \n
-		if bytes.ContainsRune(b, '\n') && bytes.ContainsRune(b, ';') {
-			return true
-		}
-	}
-	return false
+	return bytes.ContainsRune(b, '\r')
 }
 
 // parseInputState 切换用户输入状态, 并结算命令和结果
@@ -505,7 +488,6 @@ func (p *Parser) parseInputState(b []byte) []byte {
 		return nil
 	}
 
-	WarnWaitMsg := lang.T("The command you executed is risky and an alert notification will be sent to the administrator. Do you want to continue?[Y/N]")
 	if p.confirmStatus.InQuery() && p.getCurrentCmdStatusLevel() == model.WarningLevel {
 		switch strings.ToLower(string(b)) {
 		case "y":
@@ -518,12 +500,11 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			p.command = ""
 			return p.breakInputPacket()
 		default:
-			p.srvOutputChan <- []byte("\r\n" + WarnWaitMsg)
+			p.srvOutputChan <- []byte("\r\n" + commandWarningPrompt(lang))
 		}
 		return nil
 	}
 
-	confirmWaitMsg := lang.T("The command '%s' requires review. Continue or not [Y/n]?")
 	if p.confirmStatus.InQuery() {
 		switch strings.ToLower(string(b)) {
 		case "y":
@@ -543,15 +524,13 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				switch p.confirmStatus.GetAction() {
 				case model.ActionAccept:
 					p.setCurrentCmdStatusLevel(model.ReviewAccept)
-					formatMsg := lang.T("%s approved")
-					statusMsg := utils.WrapperString(fmt.Sprintf(formatMsg, processor), utils.Green)
+					statusMsg := commandReviewResult(lang, processor, true)
 					p.srvOutputChan <- []byte("\r\n")
 					p.srvOutputChan <- []byte(statusMsg)
 					p.userOutputChan <- []byte(p.confirmStatus.data)
 				case model.ActionReject:
 					p.setCurrentCmdStatusLevel(model.ReviewReject)
-					formatMsg := lang.T("%s rejected")
-					statusMsg := utils.WrapperString(fmt.Sprintf(formatMsg, processor), utils.Red)
+					statusMsg := commandReviewResult(lang, processor, false)
 					p.srvOutputChan <- []byte("\r\n")
 					p.srvOutputChan <- []byte(statusMsg)
 					p.forbiddenCommand(p.confirmStatus.Cmd)
@@ -570,7 +549,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			p.srvOutputChan <- []byte("\r\n")
 			return p.breakInputPacket()
 		default:
-			confirmMsg := fmt.Sprintf(confirmWaitMsg, stripNewLine(p.confirmStatus.Cmd))
+			confirmMsg := commandReviewPrompt(lang, stripNewLine(p.confirmStatus.Cmd))
 			p.srvOutputChan <- []byte("\r\n" + confirmMsg)
 		}
 		return nil
@@ -605,7 +584,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				p.confirmStatus.SetCmd(p.command)
 				p.confirmStatus.SetData(string(b))
 				p.confirmStatus.ResetCtx()
-				confirmMsg := fmt.Sprintf(confirmWaitMsg, stripNewLine(p.confirmStatus.Cmd))
+				confirmMsg := commandReviewPrompt(lang, stripNewLine(p.confirmStatus.Cmd))
 				p.srvOutputChan <- []byte("\r\n" + confirmMsg)
 				return nil
 			case model.ActionWarning:
@@ -616,7 +595,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				p.confirmStatus.SetData(string(b))
 				p.setCurrentCmdFilterRule(rule)
 				p.setCurrentCmdStatusLevel(model.WarningLevel)
-				p.srvOutputChan <- []byte("\r\n" + WarnWaitMsg)
+				p.srvOutputChan <- []byte("\r\n" + commandWarningPrompt(lang))
 				return nil
 			default:
 			}
@@ -1114,18 +1093,11 @@ func (p *Parser) ParseServerOutput(b []byte) []byte {
 // IsMatchCommandRule 判断命令是不是在过滤规则中
 func (p *Parser) IsMatchCommandRule(command string) (CommandRule,
 	string, bool) {
-	for i := range p.cmdFilterACLs {
-		rule := p.cmdFilterACLs[i]
-		item, allowed, cmd := rule.Match(command)
-		switch allowed {
-		case model.ActionAccept, model.ActionWarning, model.ActionNotifyAndWarn:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		case model.ActionReview, model.ActionReject:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		default:
-		}
+	match := session.MatchTerminalCommandACL(p.cmdFilterACLs, command, session.UsesShellACL(p.protocolType, p.platform))
+	if match.ACL == nil {
+		return CommandRule{}, "", false
 	}
-	return CommandRule{}, "", false
+	return CommandRule{Acl: match.ACL, Item: match.Item}, match.Text, true
 }
 
 type CommandRule struct {
@@ -1148,31 +1120,14 @@ func (p *Parser) waitCommandConfirm() {
 	cancelReq := resp.CloseReq
 	detailURL := resp.TicketDetailUrl
 	reviewers := resp.Reviewers
-	msg := lang.T("Please waiting for the reviewers to confirm command `%s`, cancel by CTRL+C or CTRL+D.")
-	cmd = strings.ReplaceAll(cmd, "\r", "")
-	cmd = strings.ReplaceAll(cmd, "\n", "")
-	waitMsg := fmt.Sprintf(msg, cmd)
 	checkTimer := time.NewTicker(10 * time.Second)
 	defer checkTimer.Stop()
 	ctx, cancelFunc := context.WithCancel(p.confirmStatus.ctx)
 	defer cancelFunc()
 	go func() {
 		delay := 0
-		titleMsg := lang.T("Need ticket confirm to execute command, already send email to the reviewers")
-		reviewersMsg := fmt.Sprintf(lang.T("Ticket Reviewers: %s"), strings.Join(reviewers, ", "))
-		detailURLMsg := fmt.Sprintf(lang.T("Could copy website URL to notify reviewers: %s"), detailURL)
 		spinner := []string{".   ", "..  ", "... "}
-		var tipString strings.Builder
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(titleMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(reviewersMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(detailURLMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(waitMsg)
-		tipString.WriteString(utils.CharNewLine)
-		p.srvOutputChan <- []byte(utils.WrapperString(tipString.String(), utils.Green))
+		p.srvOutputChan <- []byte(commandReviewWaiting(lang, stripNewLine(cmd), strings.Join(reviewers, ", "), detailURL))
 		for {
 			select {
 			case <-p.closed:

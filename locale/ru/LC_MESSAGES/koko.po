@@ -1359,3 +1359,15 @@ msgstr "Ошибка запроса (HTTP %d)."
 
 msgid "Invalid response from server."
 msgstr "Недопустимый ответ сервера."
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "Ответить на этот запрос может только оператор, отправивший команду."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "Другой оператор вводит команду базы данных. Дождитесь следующего приглашения."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "Заявка на согласование команды закрыта. Команда не выполнена."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "Истекло время ожидания согласования команды. Команда не выполнена."

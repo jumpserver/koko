@@ -36,13 +36,17 @@ type lifecycleRequest struct {
 }
 
 type finishRequest struct {
-	SessionID string `json:"session_id"`
-	DateEnd   int64  `json:"date_end"`
-	Connected bool   `json:"connected"`
+	Recovered        bool   `json:"recovered,omitempty"`
+	SessionID        string `json:"session_id"`
+	DateEnd          int64  `json:"date_end"`
+	Connected        bool   `json:"connected"`
+	ConnectionFailed bool   `json:"connection_failed,omitempty"`
 }
 
 type replayRequest struct {
 	SessionID string `json:"session_id"`
+	// V5 directories start with session_recordings/. Legacy archives use their filename.
+	Path      string `json:"path,omitempty"`
 	Uploaded  bool   `json:"uploaded,omitempty"`
 	Confirmed bool   `json:"confirmed,omitempty"`
 	Size      int64  `json:"size,omitempty"`
@@ -156,6 +160,14 @@ func readEnvelope(path string) (envelope, error) {
 	default:
 		return entry, fmt.Errorf("unsupported Chen audit outbox version %d", header.Version)
 	}
+	if req := entry.Replay; req != nil {
+		// Before V5 the outbox stored only the session ID for its flat cast archive.
+		if req.Path == "" {
+			req.Path = req.SessionID + ".cast.gz"
+		}
+		_, err := req.recordingDay()
+		return entry, err
+	}
 	return entry, nil
 }
 
@@ -170,6 +182,9 @@ func closeEnvelope(g *Grant, reason string, connected bool) envelope {
 		case "", "server_shutdown", ErrClosed.Error():
 			reason = model.ReasonErrConnectDisconnect.String()
 		}
+	}
+	result.Finish.ConnectionFailed = !connected && (reason == DatabaseTLSErrorCode || reason == model.ReasonErrConnectFailed.String())
+	if connected || result.Finish.ConnectionFailed {
 		result.Lifecycle = &lifecycleRequest{SessionID: g.ID, Event: model.AssetConnectFinished, Reason: reason}
 	}
 	return result
@@ -283,7 +298,7 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				p.report("audit_spool_checkpoint_failed")
 				return
 			}
-			if err := p.replays.remove(entry.Replay.SessionID); err != nil {
+			if err := p.replays.remove(entry.Replay); err != nil {
 				p.report("audit_replay_cleanup_deferred")
 				continue
 			}

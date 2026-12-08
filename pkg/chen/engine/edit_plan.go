@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
 )
@@ -20,9 +21,12 @@ import (
 var editNumber = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
 var editIntegerParts = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
 
+const maxEditReplaySQLBytes = 16 * 1024
+
 // Only values are parameters. All identifiers and primary key predicates originate
 // from authenticated result provenance plus the current server catalog.
-func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req editPreviewRequest) (*editPlan, error) {
+func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editResolved, req editPreviewRequest) (*editPlan, error) {
+	d := g.Dialect()
 	if len(req.Changes) == 0 || len(req.Changes) > 500 {
 		return nil, errors.New("A save must contain between 1 and 500 row changes")
 	}
@@ -37,11 +41,16 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 	}
 	seenRows := map[string]bool{}
 	target := editQualifiedTable(x.table, d)
+	p.target = target
 	// Preserve Java's operation order. Deletions can free a primary/unique
 	// key that an insertion in the same save reuses.
 	changes := slices.Clone(req.Changes)
 	rank := map[string]int{"delete": 0, "update": 1, "insert": 2}
 	slices.SortStableFunc(changes, func(a, b editChange) int { return rank[a.Op] - rank[b.Op] })
+	var replay strings.Builder
+	// Reserve the omission notice even when the last displayed statement fills the budget.
+	sqlBudget := maxEditReplaySQLBytes - len(fmt.Sprintf("[SQL statements omitted: %d]", len(changes)))
+	shown := 0
 	for _, change := range changes {
 		if change.Op != "insert" && change.Op != "update" && change.Op != "delete" {
 			return nil, errors.New("Unknown row operation")
@@ -82,6 +91,12 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 		}
 		sort.Ints(indexes)
 		cmd := editCommand{op: change.Op}
+		show := shown == len(p.commands)
+		remaining := sqlBudget - replay.Len()
+		var usePlaceholders bool
+		var valueBytes int
+		var replayValues []string
+		var replaySQL string
 		assign, policyAssign, previewAssign := []string{}, []string{}, []string{}
 		colNames, placeholders, policyValues, previewValues := []string{}, []string{}, []string{}, []string{}
 		for _, index := range indexes {
@@ -109,6 +124,26 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 			placeholders = append(placeholders, placeholder)
 			policyValues = append(policyValues, literal)
 			previewValues = append(previewValues, literal)
+			if show && !usePlaceholders {
+				display := placeholder
+				if !field.PrimaryKey && index != x.pk {
+					if text, ok := value.(string); ok && len(text) > remaining-valueBytes {
+						usePlaceholders = true
+						continue
+					}
+					hidden := row >= 0 && row < len(r.masked) && index < len(r.masked[row]) && r.masked[row][index]
+					display = v.editReplayLiteral(g, field, cv.Name, value, hidden)
+				}
+				if change.Op == "update" {
+					display = name + " = " + display
+				}
+				valueBytes += len(display)
+				if valueBytes > remaining {
+					usePlaceholders = true
+				} else {
+					replayValues = append(replayValues, display)
+				}
+			}
 		}
 		if change.Op == "insert" {
 			for i, field := range x.columns {
@@ -131,11 +166,15 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 					cmd.sql = "INSERT INTO " + target + " DEFAULT VALUES"
 				}
 				cmd.policySQL, cmd.previewSQL = cmd.sql, cmd.sql
+				replaySQL = cmd.sql
 			} else {
 				prefix := "INSERT INTO " + target + " (" + strings.Join(colNames, ", ") + ") VALUES ("
 				cmd.sql = prefix + strings.Join(placeholders, ", ") + ")"
 				cmd.policySQL = prefix + strings.Join(policyValues, ", ") + ")"
 				cmd.previewSQL = prefix + strings.Join(previewValues, ", ") + ")"
+				if show && !usePlaceholders {
+					replaySQL = prefix + strings.Join(replayValues, ", ") + ")"
+				}
 			}
 			p.inserts++
 		} else {
@@ -169,6 +208,23 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 			cmd.sql += " WHERE " + where
 			cmd.policySQL += " WHERE " + policyWhere
 			cmd.previewSQL += " WHERE " + previewWhere
+			// The replay predicate always uses the bound key placeholder.
+			replaySQL = cmd.sql
+			if show && !usePlaceholders && change.Op == "update" {
+				replaySQL = "UPDATE " + target + " SET " + strings.Join(replayValues, ", ") + " WHERE " + where
+			}
+		}
+		if show {
+			lineEnd := ";\n"
+			if usePlaceholders || len(replaySQL)+len(lineEnd) > remaining {
+				replaySQL = cmd.sql
+				lineEnd = ";  -- values omitted (replay size limit)\n"
+			}
+			if len(replaySQL)+len(lineEnd) <= remaining {
+				replay.WriteString(replaySQL)
+				replay.WriteString(lineEnd)
+				shown++
+			}
 		}
 		p.commands = append(p.commands, cmd)
 	}
@@ -177,8 +233,24 @@ func buildEditPlan(d dialect.ID, cid string, r *Result, x *editResolved, req edi
 		lines = append(lines, cmd.previewSQL+";")
 	}
 	p.previewSQL = strings.Join(lines, "\n")
+	if omitted := len(p.commands) - shown; omitted > 0 {
+		fmt.Fprintf(&replay, "[SQL statements omitted: %d]", omitted)
+	}
+	p.replaySQL = strings.TrimSuffix(replay.String(), "\n")
 	return p, nil
 }
+
+// Check credentials before quoting: SQL escaping can change a secret's spelling.
+func (v *Server) editReplayLiteral(g *core.Grant, field sqlservice.EditColumn, label string, value any, hidden bool) string {
+	if text, ok := value.(string); ok {
+		hidden = hidden || g.RedactCredentials(text) != text
+	}
+	if !hidden {
+		_, hidden = v.provider.Mask(g, field.Name, label, value)
+	}
+	return editTypedLiteral(g.Dialect(), field, value, hidden)
+}
+
 func convertEditValue(field sqlservice.EditColumn, value *string) (any, error) {
 	if value == nil {
 		if !field.Nullable {

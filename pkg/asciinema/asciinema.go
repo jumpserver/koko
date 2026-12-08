@@ -70,7 +70,15 @@ func (w *Writer) WriteRow(p []byte) error {
 }
 
 func (w *Writer) WriteStdout(ts float64, data []byte) error {
-	row := []interface{}{ts, "o", string(data)}
+	return w.writeEvent(ts, "o", string(data))
+}
+
+func (w *Writer) WriteMarker(ts float64, label string) error {
+	return w.writeEvent(ts, "m", label)
+}
+
+func (w *Writer) writeEvent(ts float64, kind, data string) error {
+	row := []interface{}{ts, kind, data}
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err

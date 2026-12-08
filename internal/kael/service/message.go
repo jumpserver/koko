@@ -361,15 +361,19 @@ func (s *Service) CreateArtifact(ctx context.Context, principal domain.Principal
 		if openErr == nil {
 			text, readErr := io.ReadAll(io.LimitReader(textFile, domain.MaxExtractedTextBytes+1))
 			_ = textFile.Close()
-			if readErr == nil && utf8.Valid(text) {
-				if len(text) > domain.MaxExtractedTextBytes {
-					text = text[:domain.MaxExtractedTextBytes]
+			if len(text) > domain.MaxExtractedTextBytes {
+				end := domain.MaxExtractedTextBytes
+				for end > 0 && !utf8.RuneStart(text[end]) {
+					end--
 				}
+				text = text[:end]
+			}
+			if readErr == nil && utf8.Valid(text) {
 				extractedText = string(text)
 			}
 		}
 	}
-	if sensitiveArtifactName(name) || extractedText != "" && sanitizeAuditText(extractedText) != strings.TrimSpace(extractedText) {
+	if sensitiveArtifactName(name) || containsAuditSecret(extractedText) {
 		_ = os.Remove(target)
 		return nil, serviceError(Invalid, "artifact_sensitive", "artifact name or extracted text contains sensitive data", nil)
 	}

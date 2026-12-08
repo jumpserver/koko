@@ -458,6 +458,9 @@ func (c *Client) AppendRuntimeStore(commitID string, expectedRevision uint64, sn
 		return 0, fmt.Errorf("append Kael runtime store: Core returned HTTP 400: %s", runtimeStoreValidationError(responseBody))
 	}
 	if response.StatusCode == http.StatusConflict {
+		if err != nil || value.Code != "runtime_store_revision_conflict" || value.CurrentRevision <= expectedRevision {
+			return 0, fmt.Errorf("%w: unexpected Core conflict response", ErrRuntimeStoreCommitUncertain)
+		}
 		return 0, fmt.Errorf("%w: expected %d, current %d, code %q", ErrRuntimeStoreRevisionConflict, expectedRevision, value.CurrentRevision, value.Code)
 	}
 	if response.StatusCode >= http.StatusInternalServerError {

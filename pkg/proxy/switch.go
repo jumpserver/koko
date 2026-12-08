@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync/atomic"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/srvconn"
@@ -144,10 +147,18 @@ func (s *SwitchSession) generateCommandResult(item *ExecutedCommand) *model.Comm
 	return s.p.GenerateCommandItem(user, input, output, item)
 }
 
+type databaseAgentInput interface {
+	SetDatabaseConfirmation(func([]byte) bool)
+	CancelDatabaseAgentInput()
+}
+
+var errInterruptedDatabaseWrite = errors.New("queued database input was interrupted; reconnect to enter a complete command")
+
 type sessionWriteRequest struct {
-	data   []byte
-	user   string
-	window *srvconn.Windows
+	data     []byte
+	actor    srvconn.WinRMActor
+	window   *srvconn.Windows
+	reserved bool
 }
 
 // Serialize connection writes without blocking output or session shutdown.
@@ -155,9 +166,9 @@ type sessionWriteRequest struct {
 func startSessionWriter(conn srvconn.ServerConnection, done <-chan struct{}, filter func([]byte) []byte) (chan<- sessionWriteRequest, <-chan error) {
 	requests := make(chan sessionWriteRequest)
 	errors := make(chan error, 1)
-	write := func(data []byte, _ string) (int, error) { return conn.Write(data) }
+	write := func(data []byte, _ srvconn.WinRMActor) (int, error) { return conn.Write(data) }
 	if input, ok := conn.(interface {
-		WriteInput([]byte, string) (int, error)
+		WriteInput([]byte, srvconn.WinRMActor) (int, error)
 	}); ok {
 		write = input.WriteInput
 	}
@@ -173,10 +184,16 @@ func startSessionWriter(conn srvconn.ServerConnection, done <-chan struct{}, fil
 					continue
 				}
 				data := filter(request.data)
+				if request.reserved && len(data) == 0 {
+					// Dropping a reserved fragment changes the command reconstructed
+					// from the following bytes, even if the same actor sends them.
+					errors <- errInterruptedDatabaseWrite
+					return
+				}
 				if len(data) == 0 {
 					continue
 				}
-				n, err := write(data, request.user)
+				n, err := write(data, request.actor)
 				if err == nil && n != len(data) {
 					err = io.ErrShortWrite
 				}
@@ -194,7 +211,14 @@ func startSessionWriter(conn srvconn.ServerConnection, done <-chan struct{}, fil
 func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerConnection) (err error) {
 	var parser *Parser
 	winRM, isWinRM := srvConn.(*srvconn.WinRMConnection)
-	if !isWinRM {
+	managed, managedDB := srvConn.(interface {
+		NativeCommandSession() *commandcontrol.Session
+		Interrupt() error
+	})
+	if (isDatabaseProtocol(s.p.connOpts.authInfo.Protocol) && !managedDB) || (managedDB && managed.NativeCommandSession() == nil) {
+		return errors.New("managed database command control is unavailable")
+	}
+	if !isWinRM && !managedDB {
 		parser, err = s.p.GetFilterParser()
 		if err != nil {
 			return err
@@ -209,14 +233,44 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	var userOutChan <-chan []byte
 	var srvOutChan <-chan []byte = srvInChan
 	var directInput <-chan *exchange.RoomMessage
+	var primaryInput chan *exchange.RoomMessage
+	var roomInput <-chan *exchange.RoomMessage
+	var policy *databaseController
+	var notices <-chan databaseNotice
+	var controlDone chan struct{}
+	var watchControl <-chan struct{}
+	var drainPTY <-chan time.Time
+	var controlErr error
+	if managedDB {
+		policy = newDatabaseController(s.p)
+		notices = policy.notices
+		// Keep locally authenticated input separate from writable share members
+		// relayed by the room (possibly from another Koko node).
+		primaryInput = make(chan *exchange.RoomMessage, 1)
+		directInput = primaryInput
+		roomInput = userInputMessageChan
+		controlCtx, cancel := context.WithCancel(s.ctx)
+		stopUser := context.AfterFunc(userConn.Context(), cancel)
+		controlDone = make(chan struct{})
+		watchControl = controlDone
+		go func() {
+			defer close(controlDone)
+			controlErr = managed.NativeCommandSession().Serve(controlCtx, policy)
+		}()
+		defer func() {
+			stopUser()
+			cancel()
+			<-controlDone
+		}()
+	}
 	if isWinRM {
 		// WinRM already edits and audits complete commands in its local terminal.
 		// Reuse the bridge's output path without the character-stream parser.
 		directInput = userInputMessageChan
-		winRM.Start(func(ctx context.Context, command, user string, output io.Writer) error {
-			return s.p.executeWinRMCommand(winRM, ctx, command, user, output)
+		winRM.Start(func(ctx context.Context, command string, actor srvconn.WinRMActor, output io.Writer) error {
+			return s.p.executeWinRMCommand(winRM, ctx, command, actor, output)
 		})
-	} else {
+	} else if parser != nil {
 		parser.SetUserInputFilter(s.filterUserInput)
 		userOutChan, srvOutChan = parser.ParseStream(userInputMessageChan, srvInChan)
 	}
@@ -245,6 +299,9 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	defer tick.Stop()
 
 	room := exchange.CreateRoom(s.ID, userInputMessageChan)
+	if managedDB {
+		room.NotifyWriterDeparture()
+	}
 	exchange.Register(room)
 	defer exchange.UnRegister(room)
 	// Monitors must render the stream with the source PTY's dimensions, even
@@ -281,7 +338,9 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 			}
 		}
 		logger.Infof("Session[%s] srv read end", s.ID)
-		exitSignal <- struct{}{}
+		if !managedDB {
+			exitSignal <- struct{}{}
+		}
 		close(srvInChan)
 	}()
 	user := s.p.connOpts.authInfo.User
@@ -293,6 +352,18 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 		TerminalId: userConn.ID(),
 		Primary:    true,
 		Writable:   true,
+	}
+	var aiClient databaseAgentInput
+	if managedDB {
+		aiClient, _ = userConn.(databaseAgentInput)
+		if aiClient != nil {
+			human, _ := actorForInput(meta)
+			aiClient.SetDatabaseConfirmation(func(data []byte) bool {
+				consumed, _ := policy.filterConfirmation(human, data)
+				return consumed
+			})
+			defer aiClient.SetDatabaseConfirmation(nil)
+		}
 	}
 	room.Broadcast(&exchange.RoomMessage{
 		Event: exchange.ShareJoin,
@@ -313,28 +384,46 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 		}
 	}
 	go func() {
+		framed, hasFrames := userConn.(interface {
+			ReadTerminalInput([]byte) (int, int, bool, error)
+		})
 		inputReader, hasSource := userConn.(interface {
 			ReadWithSource([]byte) (int, int, error)
 		})
+		var fullRead bool
 		for {
 			buf := make([]byte, 1024)
 			var nr int
 			source := model.CommandSourceManual
+			// An unframed stream can leave one byte of a paste for the next read.
+			fragment := fullRead
 			var err1 error
-			if hasSource {
+			switch {
+			case hasFrames:
+				nr, source, fragment, err1 = framed.ReadTerminalInput(buf)
+			case hasSource:
 				nr, source, err1 = inputReader.ReadWithSource(buf)
-			} else {
+			default:
 				nr, err1 = userConn.Read(buf)
 			}
+			fullRead = nr == len(buf)
 			if err1 != nil {
 				logger.Errorf("Session[%s] user read err: %s", s.ID, err1)
 				break
 			}
 			inputMeta := meta
 			inputMeta.Source = source
-			room.Receive(&exchange.RoomMessage{
-				Event: exchange.DataEvent, Body: buf[:nr],
-				Meta: inputMeta})
+			inputMeta.InputFragment = fragment
+			msg := &exchange.RoomMessage{Event: exchange.DataEvent, Body: buf[:nr], Meta: inputMeta}
+			if primaryInput == nil {
+				room.Receive(msg)
+			} else {
+				select {
+				case primaryInput <- msg:
+				case <-done:
+					return
+				}
+			}
 		}
 		logger.Infof("Session[%s] user read end", s.ID)
 		exitSignal <- struct{}{}
@@ -345,10 +434,71 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	lang := s.p.connOpts.getLang()
 	var pendingOutput *exchange.RoomMessage
 	var pendingWrite *sessionWriteRequest
+	// Do not accept the tail of a packet stream whose beginning was rejected
+	// while another writer held the editor. Entries live only until the next
+	// complete input line or until the corresponding share member leaves.
+	rejectedInput := make(map[databaseActor]bool)
+	routeInput := func(msg *exchange.RoomMessage, fromPrimary bool) error {
+		if msg == nil || msg.Meta.Primary != fromPrimary {
+			return nil
+		}
+		actor, valid := actorForInput(msg.Meta)
+		if msg.Event == exchange.ShareLeave {
+			for key := range rejectedInput {
+				if key.terminal == msg.Meta.TerminalId {
+					delete(rejectedInput, key)
+				}
+			}
+			if valid && policy.editorOwnedBy(actor) {
+				return errors.New("the database command owner disconnected")
+			}
+			return nil
+		}
+		if msg.Event != exchange.DataEvent || len(msg.Body) == 0 {
+			return nil
+		}
+		if !valid {
+			return errors.New("invalid database input identity")
+		}
+		boundary := bytes.ContainsAny(msg.Body[len(msg.Body)-1:], "\r\n\x03\x04")
+		if rejectedInput[actor] {
+			if boundary {
+				delete(rejectedInput, actor)
+			}
+			return nil
+		}
+		write, interrupt, err := policy.reserveInput(actor, msg.Body, msg.Meta.InputFragment)
+		if err != nil {
+			if !boundary && err != errConfirmationOwner {
+				rejectedInput[actor] = true
+			}
+			if actor.primary && actor.source == model.CommandSourceAI && aiClient != nil {
+				aiClient.CancelDatabaseAgentInput()
+			}
+			message := err.Error()
+			switch err {
+			case errConfirmationOwner:
+				message = lang.T("Only the operator who submitted the command can answer this prompt.")
+			case errEditorBusy:
+				message = lang.T("Another operator is entering a database command. Wait for the next prompt.")
+			}
+			pendingOutput = &exchange.RoomMessage{Event: exchange.DataEvent, Body: []byte(utils.CharNewLine + message + utils.CharNewLine)}
+			return nil
+		}
+		if interrupt {
+			return managed.Interrupt()
+		}
+		if write {
+			pendingWrite = &sessionWriteRequest{data: msg.Body, reserved: true}
+		}
+		return nil
+	}
 	for {
 		serverOutput := srvOutChan
+		databaseOutput := notices
 		userOutput := userOutChan
 		userMessages := directInput
+		shareMessages := roomInput
 		windows := winCh
 		notifications := s.notifyMsgChan
 		var broadcast chan<- *exchange.RoomMessage
@@ -359,24 +509,56 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 			nextWrite = *pendingWrite
 			userOutput = nil
 			userMessages = nil
+			shareMessages = nil
 			windows = nil
+		}
+		if drainPTY != nil {
+			userOutput, userMessages, shareMessages, windows, writes = nil, nil, nil, nil, nil
 		}
 		if pendingOutput != nil {
 			// Keep only one pending message and continue handling session exit
 			// while the primary subscriber is applying backpressure.
 			serverOutput = nil
+			databaseOutput = nil
 			userOutput = nil
 			userMessages = nil
+			shareMessages = nil
 			windows = nil
 			notifications = nil
 			broadcast = room.BroadcastChan()
 		}
 		select {
+		case <-watchControl:
+			watchControl = nil
+			if s.ctx.Err() != nil || userConn.Context().Err() != nil {
+				continue
+			}
+			if errors.Is(controlErr, io.EOF) || errors.Is(controlErr, commandcontrol.ErrSessionCanceled) {
+				// usql can close its control fd before emitting final PTY diagnostics.
+				// Stop accepting input immediately and let outstanding output drain.
+				pendingWrite = nil
+				drainPTY = time.After(time.Second)
+				continue
+			}
+			s.recordSessionFinished(model.ReasonErrConnectDisconnect)
+			return controlErr
+		case <-drainPTY:
+			s.recordSessionFinished(model.ReasonErrConnectDisconnect)
+			return nil
+		case msg := <-shareMessages:
+			if err := routeInput(msg, false); err != nil {
+				s.recordSessionFinished(model.ReasonErrConnectDisconnect)
+				return err
+			}
 		case writes <- nextWrite:
 			pendingWrite = nil
 			continue
 		case err := <-writeErrors:
-			logger.Errorf("Session[%s] connection write err: %s", s.ID, err)
+			if errors.Is(err, errInterruptedDatabaseWrite) {
+				s.disconnection(room, nil, replayRecorder, err.Error())
+			} else {
+				logger.Errorf("Session[%s] connection write err: %s", s.ID, err)
+			}
 			s.recordSessionFinished(model.ReasonErrConnectDisconnect)
 			return err
 		case msg, ok := <-userMessages:
@@ -384,8 +566,17 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 				s.recordSessionFinished(model.ReasonErrUserClose)
 				return nil
 			}
-			if msg.Event == exchange.DataEvent && len(msg.Body) > 0 {
-				pendingWrite = &sessionWriteRequest{data: msg.Body, user: msg.Meta.User}
+			if policy != nil {
+				if err := routeInput(msg, true); err != nil {
+					s.recordSessionFinished(model.ReasonErrConnectDisconnect)
+					return err
+				}
+			} else if msg.Event == exchange.DataEvent && len(msg.Body) > 0 {
+				var actor srvconn.WinRMActor
+				if msg.Meta.Writable && msg.Meta.Source == model.CommandSourceManual && msg.Meta.TerminalId != "" {
+					actor = srvconn.WinRMActor{ID: msg.Meta.UserId, Name: msg.Meta.User}
+				}
+				pendingWrite = &sessionWriteRequest{data: msg.Body, actor: actor}
 			}
 		case broadcast <- pendingOutput:
 			pendingOutput = nil
@@ -453,6 +644,11 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 			}
 			pendingOutput = &msg
 			// 经过parse处理的server数据，发给user
+		case notice := <-databaseOutput:
+			if data := policy.render(notice); len(data) > 0 {
+				replayRecorder.Record(data)
+				pendingOutput = &exchange.RoomMessage{Event: exchange.DataEvent, Body: data}
+			}
 		case p, ok := <-serverOutput:
 			if !ok {
 				s.recordSessionFinished(model.ReasonErrConnectDisconnect)

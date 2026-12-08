@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 // splitPersistence routes Terminal AI state to local JSONL storage and keeps
@@ -28,16 +29,23 @@ func (p *splitPersistence) Commit(previous, next *memoryState) error {
 	}
 	removeConversationSubgraphs(next, removed)
 	if err := p.core.commitWithAudit(previous, next, audit); err != nil {
+		if !reflect.DeepEqual(previousTerminal, nextTerminal) {
+			// The local journal is already durable. Startup replays and audits
+			// it. Retrying from the older in-memory state could duplicate events.
+			p.terminal.mu.Lock()
+			defer p.terminal.mu.Unlock()
+			return p.terminal.poisonLocked(fmt.Errorf("Terminal state committed before Core audit failed: %w", err))
+		}
 		return fmt.Errorf("persist Core runtime state: %w", err)
 	}
 	return nil
 }
 
-func (p *splitPersistence) Ready(ctx context.Context) error {
-	if err := p.core.Ready(ctx); err != nil {
+func (p *splitPersistence) Ready(ctx context.Context, state *memoryState) error {
+	if err := p.core.Ready(ctx, state); err != nil {
 		return err
 	}
-	return p.terminal.Ready(ctx)
+	return p.terminal.Ready(ctx, state)
 }
 
 func (p *splitPersistence) RuntimeMetrics() map[string]int64 {

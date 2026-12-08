@@ -40,11 +40,8 @@ func (s *Server) getWinRMConn(tunnel *net.TCPAddr) (*srvconn.WinRMConnection, er
 	return conn, err
 }
 
-func (s *Server) executeWinRMCommand(conn *srvconn.WinRMConnection, ctx context.Context, command, user string, output io.Writer) (err error) {
-	item := &ExecutedCommand{Command: command, CreatedDate: time.Now(), User: CurrentActiveUser{User: user}, Source: model.CommandSourceManual}
-	if user == "" {
-		item.User.User = s.connOpts.authInfo.User.String()
-	}
+func (s *Server) executeWinRMCommand(conn *srvconn.WinRMConnection, ctx context.Context, command string, actor srvconn.WinRMActor, output io.Writer) (err error) {
+	item := &ExecutedCommand{Command: command, CreatedDate: time.Now(), User: CurrentActiveUser{UserId: actor.ID, User: actor.Name}, Source: model.CommandSourceManual}
 	decision := s.MatchCommandACL(command)
 	item.CmdFilterACLId, item.CmdGroupId = decision.ACLID, decision.ItemID
 	writer := &winRMAuditWriter{output: output}
@@ -58,6 +55,10 @@ func (s *Server) executeWinRMCommand(conn *srvconn.WinRMConnection, ctx context.
 		}
 		s.recordBackgroundCommand(s.GenerateCommandItem(item.User.User, command, item.Output, item))
 	}()
+	if actor.ID == "" || actor.Name == "" {
+		item.RiskLevel = model.RejectLevel
+		return errors.New("unknown WinRM command operator")
+	}
 	if err = s.CheckAgentToolExecution(); err != nil {
 		return err
 	}
@@ -73,14 +74,14 @@ func (s *Server) executeWinRMCommand(conn *srvconn.WinRMConnection, ctx context.
 			return fmt.Errorf("command rejected by ACL %q", decision.Name)
 		case model.ActionReview:
 			item.RiskLevel = model.ReviewCancel
-			if !conn.Confirm(ctx, s.connOpts.getLang().T("The command requires review. Continue?")) {
+			if !conn.Confirm(ctx, s.connOpts.getLang().T("The command requires review. Continue?"), actor) {
 				return errors.New("command review cancelled")
 			}
 			decision, err = s.ReviewCommand(ctx, decision, command, func(current CommandACLDecision) {
 				if current.DetailURL != "" {
 					_, _ = fmt.Fprintln(output, current.DetailURL)
 				}
-			})
+			}, actor.ID)
 			if err != nil {
 				return err
 			}
@@ -91,7 +92,7 @@ func (s *Server) executeWinRMCommand(conn *srvconn.WinRMConnection, ctx context.
 			item.RiskLevel = model.ReviewAccept
 		case model.ActionNotifyAndWarn:
 			item.RiskLevel = model.WarningLevel
-			if !conn.Confirm(ctx, s.connOpts.getLang().T("The command is risky. Continue?")) {
+			if !conn.Confirm(ctx, s.connOpts.getLang().T("The command is risky. Continue?"), actor) {
 				return errors.New("command cancelled")
 			}
 		case model.ActionWarning:

@@ -73,3 +73,30 @@ func TestParserWarningConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHShellACLAtEnter(t *testing.T) {
+	p := &Parser{
+		protocolType:   model.ProtocolSSH,
+		platform:       &model.Platform{Name: "Linux", Category: model.LabelValue{Value: "host"}, Type: model.LabelValue{Value: "linux"}},
+		cmdFilterACLs:  model.CommandACLs{{Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{Type: "command", Content: "passwd", RePattern: `\bpasswd\b`}}}},
+		userOutputChan: make(chan []byte, 1),
+		srvOutputChan:  make(chan []byte, 1),
+		zmodemParser:   zmodem.New(),
+	}
+	if err := p.initial(80, 24); err != nil {
+		t.Fatal(err)
+	}
+	defer p.TerminalParser.Close()
+	for _, command := range []string{"cat /etc/passwd", "sudo passwd"} {
+		p.TerminalParser.Feed([]byte("\r\n$ "))
+		p.ParseUserInput([]byte(command))
+		p.TerminalParser.Feed([]byte(command))
+		got := p.ParseUserInput([]byte("\r"))
+		if command == "cat /etc/passwd" && string(got) != "\r" {
+			t.Fatalf("read command was held: %q", got)
+		}
+		if command == "sudo passwd" && (len(got) != 0 || len(p.userOutputChan) != 1) {
+			t.Fatalf("passwd command was not interrupted: %q", got)
+		}
+	}
+}

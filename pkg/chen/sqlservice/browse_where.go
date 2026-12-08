@@ -26,6 +26,71 @@ func ValidateBrowseWhereForReexecution(d dialect.ID, where string, opts AnalyzeO
 	return validateBrowseWhere(d, where, opts, columns, true)
 }
 
+// BrowseWhereReplay describes an already validated filter. Only schema column
+// names and predicate operators may be copied into the recording.
+func BrowseWhereReplay(d dialect.ID, where string, opts AnalyzeOptions, columns []EditColumn) string {
+	if len(where) > 16384 {
+		return ""
+	}
+	mode, err := mysql.GetSQLMode(opts.MySQLSQLMode)
+	if err != nil {
+		return ""
+	}
+	known := make(map[string]string, len(columns))
+	for _, column := range columns {
+		known[editNameKey(column.Name, d)] = column.Name
+	}
+	var out strings.Builder
+	end, lastHidden := 0, false
+	tokens := lexMode(where, d, mode.HasANSIQuotesMode(), mode.HasNoBackslashEscapesMode())
+	for i, t := range tokens {
+		if t.kind == 'c' {
+			if strings.HasPrefix(t.text, "/*") && (!t.closed || strings.HasPrefix(t.text, "/*!") || strings.HasPrefix(strings.ToUpper(t.text), "/*M!")) {
+				return ""
+			}
+			continue
+		}
+		if (t.quoted || t.kind == 's') && !t.closed {
+			return ""
+		}
+		piece := "?"
+		// Quoted literal prefixes (e.g. N'…') and numeric suffixes (e.g.
+		// 1e2) can look like column names when the editor lexer splits them.
+		literalPart := !t.quoted && t.ident() && lastHidden && t.start == end && browseExponent.MatchString(t.text)
+		if !t.quoted && i+1 < len(tokens) && tokens[i+1].kind == 's' && t.end == tokens[i+1].start {
+			switch strings.ToUpper(t.text) {
+			case "E", "N", "B", "X":
+				literalPart = true
+			}
+		}
+		if t.kind != 's' && !literalPart {
+			switch strings.ToUpper(t.text) {
+			case "AND", "OR", "NOT", "IS", "NULL", "LIKE", "ILIKE", "IN", "BETWEEN", "=", "<", ">", "!", "(", ")", ",":
+				piece = strings.ToUpper(t.text)
+			case "TRUE", "FALSE":
+			default:
+				if t.ident() {
+					name, ok := known[editNameKey(t.name(d), d)]
+					if !ok {
+						return ""
+					}
+					piece = quoteIdentifier(name, d, t.quote)
+				} else if !(t.kind >= '0' && t.kind <= '9' || t.kind == '.' || t.kind == '+' || t.kind == '-') {
+					return ""
+				}
+			}
+		}
+		if out.Len() != 0 && t.start > end {
+			out.WriteByte(' ')
+		}
+		if piece != "?" || !lastHidden || t.start != end {
+			out.WriteString(piece)
+		}
+		end, lastHidden = t.end, piece == "?"
+	}
+	return out.String()
+}
+
 func validateBrowseWhere(d dialect.ID, where string, opts AnalyzeOptions, columns []EditColumn, reexecute bool) error {
 	if strings.TrimSpace(where) == "" {
 		return nil

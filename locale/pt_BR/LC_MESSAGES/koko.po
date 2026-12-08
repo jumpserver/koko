@@ -1359,3 +1359,15 @@ msgstr "Falha na solicitação (HTTP %d)."
 
 msgid "Invalid response from server."
 msgstr "Resposta inválida do servidor."
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "Somente quem enviou o comando pode responder a esta pergunta."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "Outra pessoa está digitando um comando de banco de dados. Aguarde o próximo prompt."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "A solicitação de revisão foi encerrada. O comando não foi executado."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "O tempo de espera pela aprovação do comando expirou. O comando não foi executado."

@@ -275,6 +275,7 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		}
 	}
 	request := &catalogRequest{session: s, resource: resource, conn: conn, ctx: ctx, database: database, schema: current.Schema, scope: scope, done: finish}
+	request.describeCatalogOperation()
 	if scope.cursor != "" {
 		after, err := request.decodeCursor(scope.cursor)
 		if err != nil {
@@ -332,26 +333,49 @@ func (v *Server) finishCatalog(w http.ResponseWriter, r *http.Request, req *cata
 		outcome = "failed"
 		count = 0
 	}
+	httpStatus, api := req.catalogResponse(r, err)
+	if httpStatus != 0 {
+		req.replay.Failure = api.Message
+	}
 	if auditErr := v.catalogAudit(req, outcome, count); auditErr != nil {
 		fail(w, 503, "audit_persistence_failed", "Catalog result could not be audited")
 		return false
 	}
-	if err != nil {
-		catalogError(w, r, req.session, err)
+	if httpStatus != 0 {
+		fail(w, httpStatus, api.Code, api.Message)
 		return false
 	}
+	// Access can change while the result audit is being persisted.
+	if httpStatus, api = req.deliveryFailure(); httpStatus != 0 {
+		failure := &core.ReplayEvent{Kind: "operation", Title: req.replay.Title, Failure: api.Message}
+		if core.FinishReplay(v.provider, req.session.grant, core.AuditRecord{Replay: failure, FinishedAt: time.Now()}) != nil {
+			fail(w, 503, "audit_persistence_failed", "Catalog result could not be audited")
+			return false
+		}
+		fail(w, httpStatus, api.Code, api.Message)
+		return false
+	}
+	return true
+}
+
+func (req *catalogRequest) catalogResponse(r *http.Request, err error) (int, APIError) {
+	if err != nil {
+		return catalogFailure(r, req.session, err)
+	}
+	return req.deliveryFailure()
+}
+
+func (req *catalogRequest) deliveryFailure() (int, APIError) {
 	req.session.mu.Lock()
 	closed := req.session.closed
 	req.session.mu.Unlock()
 	if closed || req.session.ctx.Err() != nil {
-		fail(w, 410, "session_closed", "Session is closed")
-		return false
+		return 410, APIError{"session_closed", "Session is closed"}
 	}
 	if err := req.session.grant.Check(); err != nil {
-		fail(w, 403, "session_unavailable", err.Error())
-		return false
+		return 403, APIError{"session_unavailable", err.Error()}
 	}
-	return true
+	return 0, APIError{}
 }
 func catalogError(w http.ResponseWriter, r *http.Request, s *session, err error) {
 	status, api := catalogFailure(r, s, err)

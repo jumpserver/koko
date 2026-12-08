@@ -10,6 +10,7 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/jumpserver/koko/pkg/dbkit/masking"
 	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/session"
 )
@@ -83,7 +84,7 @@ type Grant struct {
 	mu                 sync.Mutex
 	session            *model.Session
 	matchers           []commandMatcher
-	maskers            []maskRule
+	maskers            masking.Policy
 	gateway            *gateway.DomainGateway
 	created            time.Time
 	lastActive         time.Time
@@ -92,6 +93,7 @@ type Grant struct {
 	controlUnavailable bool
 	closed             bool
 	connected          bool
+	connectionRecorded bool // protected by mu alongside connected
 	closeReason        string
 	permission         session.PermissionGrace
 	watchers           map[uint64]chan Control
@@ -100,6 +102,14 @@ type Grant struct {
 	closePersisted     bool
 	opening            bool // Open still owns cleanup if termination races initialization.
 	terminationOwned   bool // engine must stop database work before remote cleanup
+
+	// Serialized with the cast writes by replayStore.mu.
+	replayPath     string // relative to session_recordings/, set once this grant owns its journal
+	replayOpen     bool
+	replayEpoch    time.Time
+	replaySequence uint64
+	replayElapsed  time.Duration
+	replayInline   uint64 // preceding frame is one replaceable catalog line
 }
 
 var (
@@ -130,11 +140,38 @@ func NewGrant(id string, config ConnectionConfig, permissions Permissions, expir
 	}
 }
 
-// CloseLocal stops work on a local grant even if writing its close audit needs a retry.
-func (g *Grant) CloseLocal() {
+const (
+	DatabaseConnectionErrorCode = "connection_failed"
+	DatabaseTLSErrorCode        = "database_tls_error"
+)
+
+// RecordConnectionFailure accepts the safe API classification from the initial database dial.
+func (g *Grant) RecordConnectionFailure(code string) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.connected || g.closeReason != "" {
+		return
+	}
+	switch g.checkLocked(time.Now()) {
+	case nil, ErrLocked, ErrControlUnavailable:
+		// A temporary lock does not interrupt the outstanding database login.
+	default:
+		return
+	}
+	switch code {
+	case DatabaseTLSErrorCode:
+		g.closeReason = DatabaseTLSErrorCode
+	case DatabaseConnectionErrorCode:
+		g.closeReason = model.ReasonErrConnectFailed.String()
+	}
+}
+
+// CloseLocal stops work on a local grant and returns the reason for its local audit.
+func (g *Grant) CloseLocal() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.closed = true
-	g.mu.Unlock()
+	return g.closeReason
 }
 
 // RememberCloseReason carries the engine's terminal decision through asynchronous

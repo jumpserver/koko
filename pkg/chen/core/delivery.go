@@ -5,17 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/proxy"
+	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	sessionreplay "github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/pkg/session"
 )
 
 // The configuration is loaded once per flush so newly selected storage takes
@@ -76,11 +77,14 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	}
 	if e.Finish != nil && (e.Replay == nil || e.Replay.Confirmed) {
 		f := e.Finish
-		data := map[string]any{"is_finished": true, "date_end": common.ParseUnixTime(f.DateEnd), "is_success": f.Connected}
-		resp, err := p.client.Call(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID), data, nil)
-		// A compensating finish is also queued if session creation had an
-		// unknown outcome. A missing session has no remaining Core resource.
-		if err != nil && (resp == nil || resp.StatusCode != http.StatusNotFound) {
+		data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd)}
+		if !f.Recovered {
+			data["is_success"] = f.Connected
+			if f.ConnectionFailed {
+				data["error_reason"] = model.SessionReplayErrConnectFailed
+			}
+		}
+		if err := session.FinishIfOpen(p.client, f.SessionID, data); err != nil {
 			pending = errors.Join(pending, err)
 		} else {
 			e.Finish = nil
@@ -90,7 +94,6 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 }
 
 type replayTransfer struct {
-	id      string
 	done    chan struct{}
 	request replayRequest
 	err     error
@@ -105,7 +108,7 @@ func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest,
 		if !p.startRequest() {
 			return ErrClosed
 		}
-		transfer = &replayTransfer{id: replay.SessionID, done: make(chan struct{}), request: *replay}
+		transfer = &replayTransfer{done: make(chan struct{}), request: *replay}
 		p.replays.transfer = transfer
 		go func() {
 			defer p.requests.Done()
@@ -113,7 +116,7 @@ func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest,
 			transfer.err = p.uploadReplay(&transfer.request, config)
 		}()
 	}
-	if transfer.id != replay.SessionID {
+	if transfer.request.Path != replay.Path {
 		return errors.New("another_replay_upload_in_progress")
 	}
 	timeout, cancel := context.WithTimeout(ctx, p.options.RequestTimeout)
@@ -142,31 +145,19 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 			replay.Confirmed = err == nil
 			return err
 		}
-		archive, err := p.replays.finish(replay.SessionID)
+		path, err := p.replays.prepare(replay)
 		if err != nil {
 			return err
 		}
-		if archive == nil {
-			return os.ErrNotExist
-		}
-		name := replay.SessionID + ".cast.gz"
-		file := filepath.Join(p.replays.dir, name)
-		stat, err := os.Stat(file)
-		if err != nil {
-			return err
-		}
-		target, err := replayTarget(file)
-		if err != nil {
-			return err
-		}
-		err = storage.Upload(file, target)
+		size, err := uploadPreparedReplay(path, storage.Upload)
 		if err != nil && storage.TypeName() != "server" {
-			err = p.client.UploadReplay(replay.SessionID, file, model.Version3)
+			server := recorderstorage.ServerStorage{StorageType: "server", JmsService: p.client}
+			size, err = uploadPreparedReplay(path, server.Upload)
 		}
 		if err != nil {
 			return err
 		}
-		replay.Uploaded, replay.Size = true, stat.Size()
+		replay.Uploaded, replay.Size = true, size
 	}
 	if _, err := p.client.FinishReplyWithSize(replay.SessionID, replay.Size); err != nil {
 		return err
@@ -175,28 +166,34 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 	return nil
 }
 
-// A replay may finish or be recovered on a different UTC date than the SQL
-// session started. Core looks up external storage using the session start date.
-func replayTarget(file string) (string, error) {
-	f, err := os.Open(file)
+// Core resolves legacy object-storage keys using the UTC session start date.
+func uploadPreparedReplay(path string, send func(file, target string) error) (int64, error) {
+	if !strings.HasSuffix(path, model.SuffixCastGz) {
+		return sessionreplay.Upload(path, send)
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
 	archive, err := gzip.NewReader(f)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer archive.Close()
 	var header struct {
 		Timestamp int64 `json:"timestamp"`
 	}
 	if err := json.NewDecoder(io.LimitReader(archive, 8<<10)).Decode(&header); err != nil {
-		return "", err
+		return 0, err
 	}
 	if header.Timestamp <= 0 {
-		return "", errors.New("invalid_replay_timestamp")
+		return 0, errors.New("invalid_replay_timestamp")
 	}
 	day := time.Unix(header.Timestamp, 0).UTC().Format(time.DateOnly)
-	return day + "/" + filepath.Base(file), nil
+	return info.Size(), send(path, day+"/"+filepath.Base(path))
 }

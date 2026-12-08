@@ -3,8 +3,11 @@ package koko
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/sshd"
 	"github.com/jumpserver/koko/pkg/webproxy"
 
@@ -76,7 +80,7 @@ func RunForever(confPath string) {
 		var err error
 		recordingRoot := ""
 		if conf.WebProxyRecordingEnabled {
-			recordingRoot = conf.ReplayFolderPath
+			recordingRoot = filepath.Join(conf.DataFolderPath, replay.SessionRecordingsDir)
 		}
 		webProxySrv, err = webproxy.NewServer(
 			conf.WebProxyBindHost,
@@ -88,6 +92,7 @@ func RunForever(confPath string) {
 		if err != nil {
 			logger.Fatalf("Invalid Web proxy configuration: %s", err)
 		}
+		webProxySrv.SetInternalTargets(internalWebProxyTargets(conf)...)
 	}
 	appContext, cancel := context.WithCancel(context.Background())
 	app := &Koko{
@@ -99,10 +104,26 @@ func RunForever(confPath string) {
 		appContext: appContext,
 		cancel:     cancel,
 	}
+	recoveryCutoff := time.Now()
 	app.Start()
-	runTasks(jmsService, lionRuntime, chenRuntime)
+	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
 	app.Stop()
+}
+
+func internalWebProxyTargets(conf config.Config) []string {
+	targets := []string{
+		conf.CoreHost,
+		conf.VideoWorkerHost,
+		net.JoinHostPort(conf.RedisHost, conf.RedisPort),
+		net.JoinHostPort(conf.GuaHost, conf.GuaPort),
+		conf.GuacdAddrs,
+	}
+	// REDIS_SENTINEL_HOSTS is "<master name>/host:port,host:port".
+	if _, sentinels, ok := strings.Cut(conf.RedisSentinelHosts, "/"); ok {
+		targets = append(targets, sentinels)
+	}
+	return append(targets, conf.RedisClusters...)
 }
 
 func bootstrap() {
@@ -133,9 +154,9 @@ func updateEncryptConfigValue(jmsService *service.JMService) {
 	}
 }
 
-func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime) {
+func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime, recoveryCutoff time.Time) {
 	if config.GetConf().UploadFailedReplay {
-		go uploadRemainReplay(jmsService)
+		go uploadRemainReplay(jmsService, recoveryCutoff, 10*time.Minute)
 	}
 	if config.GetConf().UploadFailedFTPFile {
 		go uploadRemainFTPFile(jmsService)

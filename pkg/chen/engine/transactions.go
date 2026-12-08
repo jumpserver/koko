@@ -123,16 +123,21 @@ func (v *Server) expireManualTransaction(s *session, c *console) {
 	if v.opts.TransactionIdleTimeout <= 0 || time.Since(c.transactionActivity) < v.opts.TransactionIdleTimeout {
 		return
 	}
-	start := time.Now()
+	notice := &TransactionNotice{ID: newID("tx_"), Reason: "idle_timeout", Outcome: "rolled_back", TimeoutSeconds: v.transactionIdleSeconds(), AuditStatus: "recorded"}
+	record := core.AuditRecord{ID: notice.ID, SQL: "ROLLBACK", StartedAt: time.Now(), RiskClassified: true,
+		Replay: &core.ReplayEvent{Kind: "transaction", Title: "Roll back idle transaction", Detail: fmt.Sprintf("Idle timeout: %d seconds", notice.TimeoutSeconds), Important: true}}
+	startErr := core.StartReplay(v.provider, s.grant, &record)
 	err := v.finishManualTransaction(s, c, nil, false)
-	notice := &TransactionNotice{ID: newID("tx_"), Reason: "idle_timeout", Outcome: "rolled_back", TimeoutSeconds: v.transactionIdleSeconds(), At: time.Now(), AuditStatus: "recorded"}
-	record := core.AuditRecord{ID: notice.ID, SQL: "ROLLBACK", StartedAt: start, FinishedAt: notice.At, RiskClassified: true, Output: fmt.Sprintf("console_id=%s reason=transaction_idle_timeout timeout_seconds=%d rollback_confirmed=%t", c.id, notice.TimeoutSeconds, err == nil)}
+	notice.At = time.Now()
+	record.FinishedAt = notice.At
+	record.Output = fmt.Sprintf("console_id=%s reason=transaction_idle_timeout timeout_seconds=%d rollback_confirmed=%t", c.id, notice.TimeoutSeconds, err == nil)
 	if err != nil {
 		notice.Outcome = "unknown"
 		record.Error = "Idle transaction rollback could not be confirmed"
+		record.Replay.Failure = record.Error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if v.provider.Record(ctx, s.grant, record) != nil {
+	if v.provider.Record(ctx, s.grant, record) != nil || startErr != nil {
 		notice.AuditStatus = "failed"
 	}
 	cancel()
@@ -319,12 +324,17 @@ func (v *Server) closeManualTransaction(s *session, c *console) {
 		return
 	}
 	if c.manualTx != nil {
-		start := time.Now()
+		record := core.AuditRecord{ID: newID("tx_"), SQL: "ROLLBACK", StartedAt: time.Now(), RiskClassified: true,
+			Replay: &core.ReplayEvent{Kind: "transaction", Title: "Roll back transaction on console close", Important: true}}
+		// A recorder failure must never leave the database transaction open.
+		_ = core.StartReplay(v.provider, s.grant, &record)
 		err := c.conn.Raw(func(any) error { return c.manualTx.Rollback() })
 		c.manualTx = nil
-		record := core.AuditRecord{ID: newID("tx_"), SQL: "ROLLBACK", StartedAt: start, FinishedAt: time.Now(), RiskClassified: true, Output: fmt.Sprintf("console_id=%s closed; rollback_confirmed=%t", c.id, err == nil)}
+		record.FinishedAt = time.Now()
+		record.Output = fmt.Sprintf("console_id=%s closed; rollback_confirmed=%t", c.id, err == nil)
 		if err != nil {
 			record.Error = "Transaction cleanup could not be confirmed"
+			record.Replay.Failure = record.Error
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = v.provider.Record(ctx, s.grant, record)

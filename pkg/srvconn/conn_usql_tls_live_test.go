@@ -60,20 +60,22 @@ func TestUSQLLiveBackendTLS(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer opt.cleanupTLSFiles()
+				if schema == "postgres" && mode == "mutual" {
+					args = append(args, "-c", "\\c tls_test")
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, binary, append(args, "--no-init", "-A", "-t", "-c", query)...)
-				cmd.Env = append(os.Environ(), "USQL_HISTORY=/dev/null")
-				output, err := cmd.CombinedOutput()
+				cmd := exec.CommandContext(ctx, binary, append(args, "-A", "-t", "-c", query)...)
+				output, err := opt.usqlOutput(cmd)
+				result := string(output)
 				if mode == "wrong-ca" {
-					if err == nil {
-						t.Fatal("untrusted backend certificate was accepted")
+					if err == nil || !strings.Contains(result, "certificate") {
+						t.Fatal("expected a certificate verification failure")
 					}
 					return
 				}
-				if err != nil || !strings.Contains(string(output), "TLS") {
-					t.Fatalf("CLI backend TLS failed: %s", strings.ReplaceAll(string(output), opt.Password, "[redacted]"))
+				if err != nil || !strings.Contains(result, "TLS") {
+					t.Fatalf("CLI backend TLS failed: %s", strings.ReplaceAll(result, opt.Password, "[redacted]"))
 				}
 			})
 		}

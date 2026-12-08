@@ -1369,3 +1369,15 @@ msgstr "命令审批提交失败，命令未执行。原因：%s"
 #: pkg/proxy/command_review.go
 msgid "Command review submission failed. The command was not executed. Please contact your administrator."
 msgstr "命令审批提交失败，命令未执行。请联系管理员检查。"
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "只有提交该命令的操作者才能回答此提示。"
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "其他操作者正在输入数据库命令，请等待下一个提示符。"
+
+msgid "The command review was closed. The command was not executed."
+msgstr "命令审批工单已关闭，命令未执行。"
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "命令审批超时，命令未执行。"

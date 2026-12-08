@@ -14,6 +14,15 @@ var auditSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(密码|口令|密钥|令牌|私钥)\s*(?:是|为|[:：=])\s*[^\s,，；;]+`),
 }
 
+func containsAuditSecret(value string) bool {
+	for _, pattern := range auditSecretPatterns {
+		if pattern.MatchString(value) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeAuditText(value string) string {
 	result := value
 	for _, pattern := range auditSecretPatterns {

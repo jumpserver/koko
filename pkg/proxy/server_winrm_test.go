@@ -59,11 +59,11 @@ func (c sessionWriterTestConnection) SetWinSize(w, h int) error      { return c.
 
 type sessionWriterUserConnection struct {
 	sessionWriterTestConnection
-	input func([]byte, string) (int, error)
+	input func([]byte, srvconn.WinRMActor) (int, error)
 }
 
-func (c sessionWriterUserConnection) WriteInput(data []byte, user string) (int, error) {
-	return c.input(data, user)
+func (c sessionWriterUserConnection) WriteInput(data []byte, actor srvconn.WinRMActor) (int, error) {
+	return c.input(data, actor)
 }
 
 func TestSessionWriterStreamsLargeInputAndResize(t *testing.T) {
@@ -121,14 +121,14 @@ func TestSessionWriterPreservesUserAndRejectsShortWrites(t *testing.T) {
 	done := make(chan struct{})
 	seen := make(chan string, 1)
 	requests, errors := startSessionWriter(sessionWriterUserConnection{
-		input: func(data []byte, user string) (int, error) {
-			seen <- user + ":" + string(data)
+		input: func(data []byte, actor srvconn.WinRMActor) (int, error) {
+			seen <- actor.ID + ":" + actor.Name + ":" + string(data)
 			return len(data) - 1, nil
 		},
 	}, done, func(data []byte) []byte { return data })
 	defer close(done)
 	select {
-	case requests <- sessionWriteRequest{data: []byte("Get-Location"), user: "shared user"}:
+	case requests <- sessionWriteRequest{data: []byte("Get-Location"), actor: srvconn.WinRMActor{ID: "share-id", Name: "shared user"}}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("input submission stalled")
 	}
@@ -140,7 +140,7 @@ func TestSessionWriterPreservesUserAndRejectsShortWrites(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("write failure was not reported")
 	}
-	if got := <-seen; got != "shared user:Get-Location" {
+	if got := <-seen; got != "share-id:shared user:Get-Location" {
 		t.Fatalf("lost input attribution: %q", got)
 	}
 }
@@ -262,7 +262,7 @@ func TestWinRMRejectedCommandIsAudited(t *testing.T) {
 		commandACLs: model.CommandACLs{{ID: "acl", Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{ID: "group", RePattern: `(?i)Restart-Service`}}}}}
 	command := "Restart-Service Spooler; Write-Output '中文'"
 	// A nil connection proves a rejected command never reaches the target.
-	if err := server.executeWinRMCommand(nil, context.Background(), command, "shared user", io.Discard); err == nil {
+	if err := server.executeWinRMCommand(nil, context.Background(), command, srvconn.WinRMActor{ID: "share-id", Name: "shared user"}, io.Discard); err == nil {
 		t.Fatal("ACL rejection was bypassed")
 	}
 	record := <-recorder.queue
@@ -270,6 +270,15 @@ func TestWinRMRejectedCommandIsAudited(t *testing.T) {
 		record.RiskLevel != model.RejectLevel || record.CmdFilterAclId != "acl" || record.CmdGroupId != "group" || !strings.Contains(record.Output, "rejected") {
 		t.Fatalf("incomplete command audit: %+v", record)
 	}
+	// Missing identities must never fall back to the owner when opening a review.
+	server.commandACLs[0].Action = model.ActionReview
+	if err := server.executeWinRMCommand(nil, t.Context(), command, srvconn.WinRMActor{Name: "shared user"}, io.Discard); err == nil || !strings.Contains(err.Error(), "unknown WinRM command operator") {
+		t.Fatalf("review with no operator identity: %v", err)
+	}
+	if record := <-recorder.queue; record.RiskLevel != model.RejectLevel {
+		t.Fatal("unattributed review was not recorded as rejected")
+	}
+
 }
 
 func TestCommandReviewAuditLevels(t *testing.T) {
@@ -290,7 +299,7 @@ func TestCommandReviewAuditLevels(t *testing.T) {
 			server := &Server{sessionInfo: &model.Session{ID: "session"}, backgroundRecorder: recorder,
 				commandACLs: model.CommandACLs{{ID: "acl", Action: tc.rule}}}
 			server.RecordBackgroundCommand("Get-Location", "audit output", nil, &CommandACLDecision{
-				Action: tc.decision, ACLID: "acl", ItemID: "group", Reviewed: tc.reviewed,
+				Action: tc.decision, ACLID: "acl", ItemID: "group", Reviewed: tc.reviewed, FromReview: tc.rule == model.ActionReview,
 			})
 			record := <-recorder.queue
 			if record.RiskLevel != tc.risk || record.CmdFilterAclId != "acl" || record.CmdGroupId != "group" {

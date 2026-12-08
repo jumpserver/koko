@@ -68,11 +68,17 @@ $ vim config.yml  # 2. Modify the configuration file, edit the address and boots
 CORE_HOST: http://127.0.0.1:8080
 BOOTSTRAP_TOKEN: PleaseChangeMe <change to the same as core>
 
-$ make run # 3. Run; prebuilt libghostty-vt and usql are downloaded on first use
+$ make run # 3. Run; builds usql from source and sets up libghostty-vt on first use
 ```
 
 
-`make build` produces `build/koko` and `build/kael`. To run Kael locally, configure `cmd/kael/config.yml` from `cmd/kael/config_example.yml` and make the Codex CLI available on `PATH` or set `CODEX_BINARY`. Kael keeps its data in `cmd/kael/data/`. [Kael documentation](docs/kael/README.md)
+`make build` produces `build/koko`, `build/kael` and `build/usql`. WebCLI still launches usql as a separate process. When running an unpacked release, put its directory first on `PATH`; `make dev` and the container already select the bundled binary.
+
+[usql](tools/usql/README.md) is built from the KoKo root Go module. Its source was imported from [jumpserver-dev/usql v0.2.14](https://github.com/jumpserver-dev/usql/tree/3bb1da2711c04d84a3699aed75a209621e4eef86). Use `make usql` to build it alone and `CGO_ENABLED=0 go test ./tools/usql/...` to run its tests. Source-only changes ship with KoKo; rebuild the base image when module dependencies change. No separate usql release is needed.
+
+WebCLI and WebGUI share the driver-independent [dbkit module](pkg/dbkit/README.md). Test it separately with `go -C pkg/dbkit test ./...`.
+
+To run Kael locally, configure `cmd/kael/config.yml` from `cmd/kael/config_example.yml` and make the Codex CLI available on `PATH` or set `CODEX_BINARY`. Kael keeps its data in `cmd/kael/data/`. [Kael documentation](docs/kael/README.md)
 
 Before committing, install the golangci-lint version pinned in
 [the CI workflow](.github/workflows/golangci-lint.yml) and run `make lint`.
@@ -91,7 +97,7 @@ For local development and testing, export the bootstrap token used by JumpServer
 docker compose up --build
 ```
 
-By default, Koko connects to `http://host.docker.internal:8080`, exposes SSH on port `2222`, HTTP on port `5050`, and the Web Proxy on port `5001`. Set `CORE_HOST`, `KOKO_SSH_PORT`, `KOKO_HTTP_PORT`, or `KOKO_WEB_PROXY_PORT` to override them. The Web Proxy accepts all target hosts after establishing a session with the existing Koko connect ticket and Core connection token. Unauthenticated HTTP and CONNECT requests receive 407; the deployment host allowlist has been removed. Established Web sessions use the shared Koko session registry for permission checks and administrative tasks.
+By default, Koko connects to `http://host.docker.internal:8080`, exposes SSH on port `2222`, HTTP on port `5050`, and the Web Proxy on port `5001`. Set `CORE_HOST`, `KOKO_SSH_PORT`, `KOKO_HTTP_PORT`, or `KOKO_WEB_PROXY_PORT` to override them. The Web Proxy establishes a session with the existing Koko connect ticket and Core connection token. When the asset has allowed sites, it only forwards to the asset address, the allowed sites and the login script origins using their configured ports (and scheme when specified, or both HTTP and HTTPS when omitted); otherwise it allows cross-site requests only on Web ports (`80`, `443`, and the asset/script ports). Loopback, link-local, cloud metadata, JumpServer Core and internal component addresses are always refused. Unauthenticated HTTP and CONNECT requests receive 407, and targets that are not allowed receive 403; the deployment host allowlist has been removed. Established Web sessions use the shared Koko session registry for permission checks and administrative tasks.
 
 ## License
 

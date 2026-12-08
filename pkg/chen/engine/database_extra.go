@@ -17,6 +17,8 @@ import (
 	"github.com/microsoft/go-mssqldb/msdsn"
 )
 
+var errDamengTLSConfig = fmt.Errorf("%w: Dameng TLS requires a configured vendor certificate directory", dbconn.ErrInvalidTLSConfig)
+
 func (pool databasePool) extraDatabase(c core.ConnectionConfig, t *tls.Config) (*sql.DB, error) {
 	switch d := dialect.ID(c.Dialect); d {
 	case dialect.OceanBaseMySQL, dialect.OceanBaseOracle:
@@ -94,7 +96,7 @@ func (pool databasePool) extraDatabase(c core.ConnectionConfig, t *tls.Config) (
 		return openConnector(oracleConnector{connector, pool}), nil
 	case dialect.Dameng:
 		if t != nil {
-			return nil, errors.New("Dameng TLS requires a configured vendor certificate directory; TLS cannot be silently disabled")
+			return nil, errDamengTLSConfig
 		}
 		// Vendor DSN parsing deliberately does not URL-decode userinfo. Using
 		// url.UserPassword changes valid punctuation in passwords. Its parser

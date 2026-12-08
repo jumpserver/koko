@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,10 +66,7 @@ func NewCoreProvider(client *service.JMService, options Options) (*CoreProvider,
 	if err != nil {
 		return nil, err
 	}
-	if options.ReplayDir == "" {
-		options.ReplayDir = filepath.Join(options.SpoolDir, "replays")
-	}
-	replays, err := newReplayStore(options.ReplayDir)
+	replays, err := newReplayStore(spool.dir, options.ReplayDir)
 	if err != nil {
 		_ = spool.close()
 		return nil, errors.Join(ErrAuditDisk, err)
@@ -266,6 +262,9 @@ func (p *CoreProvider) Open(ctx context.Context, token, remoteAddr string) (resu
 		return nil, errors.New("duplicate_core_session_id")
 	}
 	g.ID, sess.ID = created.ID, created.ID
+	if !created.DateStart.IsZero() {
+		sess.DateStart = created.DateStart
+	}
 	g.opening = true
 	g.controlUnavailable = !p.controlAvailable || p.stopping
 	p.grants[g.ID] = g
@@ -319,13 +318,23 @@ func (p *CoreProvider) Connected(ctx context.Context, g *Grant) error {
 	if err := g.checkLocked(time.Now()); err != nil {
 		return err
 	}
-	if g.connected {
+	if g.connectionRecorded {
 		return nil
 	}
-	if err := p.enqueueLifecycle(g.ID, model.AssetConnectSuccess, ""); err != nil {
+	if !g.connected {
+		if err := p.enqueueLifecycle(g.ID, model.AssetConnectSuccess, ""); err != nil {
+			return err
+		}
+		g.connected = true
+	}
+	destination := g.Config.Dialect
+	if g.Config.Database != "" {
+		destination += " / " + g.Config.Database
+	}
+	if err := p.FinishReplay(g, AuditRecord{Replay: &ReplayEvent{Title: "Connected to " + destination}}); err != nil {
 		return err
 	}
-	g.connected = true
+	g.connectionRecorded = true
 	return nil
 }
 
@@ -339,6 +348,7 @@ func (p *CoreProvider) Close(_ context.Context, g *Grant) error {
 	g.closed = true
 	reason := g.rememberCloseReasonLocked(model.ReasonErrConnectDisconnect.String())
 	forward := g.gateway
+	replayReason := g.closeReason
 	g.gateway = nil
 	cleanup := closeEnvelope(g, reason, g.connected)
 	g.mu.Unlock()
@@ -348,7 +358,7 @@ func (p *CoreProvider) Close(_ context.Context, g *Grant) error {
 	if g.closePersisted {
 		return nil
 	}
-	replay, err := p.replays.finish(g.ID)
+	replay, err := p.replays.disconnect(g, cleanup.Finish.Connected, replayReason)
 	if err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}
@@ -394,19 +404,14 @@ func (p *CoreProvider) Record(_ context.Context, g *Grant, record AuditRecord) e
 	if record.Error != "" {
 		output = record.Error
 	}
-	replay := output
-	if record.Error == "" && record.ReplayOutput != "" {
-		replay = record.ReplayOutput
-	}
 	output = BoundedAuditOutput(g.RedactCredentials(output))
-	replay = g.RedactCredentials(replay)
 	request := &model.Command{
 		SessionID: g.ID, OrgID: g.session.OrgID, User: g.session.User,
 		Server: g.session.Asset, Account: g.session.Account, DateCreated: record.StartedAt.UTC(),
 		Input: record.SQL, Output: output, Timestamp: record.StartedAt.Unix(),
 		RiskLevel: risk, CmdFilterAclId: record.ACLID, CmdGroupId: record.GroupID,
 	}
-	if err := p.replays.record(g, record.SQL, replay, record.StartedAt); err != nil {
+	if err := p.FinishReplay(g, record); err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}
 	if err := p.spool.put(envelope{Command: request}); err != nil {

@@ -76,6 +76,10 @@ func TestCoreClientExplainsRejectedOperationsWithoutReflectingSecrets(t *testing
 }
 
 func TestStableErrorsAndSafeRetryGuidance(t *testing.T) {
+	face := toolError(&CoreError{Status: 403, Operation: "sessions/", Code: publicCoreError([]byte(`{"code":"mcp_face_not_supported"}`))})
+	if face.Code != "mcp_face_not_supported" || face.Retryable || face.NextStep != "use_web_terminal" || !strings.Contains(face.Message, "Web Terminal") {
+		t.Fatal("unsupported face policy lost its guidance", face)
+	}
 	err := &CoreError{Status: 400, Operation: "actions/", Code: publicCoreError([]byte(`{"code":"sftp_session_required","detail":"本地化说明","password":"never-expose-this"}`))}
 	result := toolError(err)
 	if result.Code != "sftp_session_required" || result.NextStep != "choose_compatible_session" || strings.Contains(result.Message, "never-expose-this") {

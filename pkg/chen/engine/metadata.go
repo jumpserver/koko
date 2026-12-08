@@ -133,7 +133,7 @@ func (v *Server) auditCatalog(ctx context.Context, s *session, c *console, kind 
 	if now.Sub(c.catalogAuditAt[kind]) < time.Minute {
 		return nil
 	}
-	err := v.provider.Record(ctx, s.grant, core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen metadata: " + kind + " */", Output: "Authorized catalog access; repeated requests summarized for one minute", StartedAt: now, FinishedAt: now})
+	err := v.provider.Record(ctx, s.grant, core.AuditRecord{ID: newID("meta_"), RiskClassified: true, SQL: "/* Chen metadata: " + kind + " */", Output: "Authorized catalog access; repeated requests summarized for one minute", Replay: &core.ReplayEvent{Suppress: true}, StartedAt: now, FinishedAt: now})
 	if err != nil {
 		return errors.New("metadata audit could not be persisted")
 	}

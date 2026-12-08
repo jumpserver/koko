@@ -25,6 +25,22 @@ jobs:
         run: |
           echo "PKG_CONFIG_PATH=$(./utils/setup-libghostty-vt.sh)/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      # Root ./... does not descend into nested modules. Keep dbkit driver-independent.
+      - name: Test shared database contracts
+        working-directory: pkg/dbkit
+        env:
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+        run: |
+          test "$(go list -m all)" = "$(go list -m)"
+          go test -mod=readonly ./...
+
+      - name: Test WebCLI with the release CGO setting
+        env:
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+        run: go test -mod=readonly ./tools/usql/...
+
       - uses: golangci/golangci-lint-action@v9
         with:
           # Optional: version of golangci-lint to use in form of v1.2 or v1.2.3 or `latest` to use the latest version

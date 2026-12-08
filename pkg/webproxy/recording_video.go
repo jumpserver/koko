@@ -25,6 +25,16 @@ var (
 	videoEncodeSlots = make(chan struct{}, 2)
 )
 
+func validateVideoFormat(format string, width, height int) error {
+	if format != "mp4" && format != "webm" {
+		return errors.New("invalid recording format")
+	}
+	if width < 1 || width > 1920 || height < 1 || height > 1080 {
+		return errors.New("invalid recording dimensions")
+	}
+	return nil
+}
+
 func (s *Server) addRecordingVideoChunk(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Header.Get("Content-Type") != "application/octet-stream" {
 		http.Error(w, "video chunks must use application/octet-stream", http.StatusUnsupportedMediaType)
@@ -50,9 +60,7 @@ func (s *Server) addRecordingVideoChunk(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "video chunk exceeds size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
-	s.recordings.mu.Lock()
-	recording := s.recordings.sessions[id]
-	s.recordings.mu.Unlock()
+	recording := s.recordings.lookup(id)
 	if recording == nil {
 		http.NotFound(w, r)
 		return
@@ -126,7 +134,10 @@ func (b *recordingErrorBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (m *recordingManager) encodeVideoMP4(ctx context.Context, recording *webRecording) error {
+func (m recordingMetadata) encodeMP4(ctx context.Context, dir, ffmpegPath string) error {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	select {
@@ -136,20 +147,20 @@ func (m *recordingManager) encodeVideoMP4(ctx context.Context, recording *webRec
 		return ctx.Err()
 	}
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-		"-threads", "2", "-max_pixels", "2073600", "-i", "video." + recording.format,
+		"-threads", "2", "-max_pixels", "2073600", "-i", "video." + m.Format,
 		"-map", "0:v:0", "-an", "-map_metadata", "-1"}
-	if recording.format == "mp4" && !recording.resized {
+	if m.Format == "mp4" && !m.Resized {
 		// Chromium's avc3 recording can be remuxed without decoding and re-encoding.
 		args = append(args, "-c:v", "copy")
 	} else {
-		width, height := max(2, recording.width/2*2), max(2, recording.height/2*2)
+		width, height := max(2, m.Width/2*2), max(2, m.Height/2*2)
 		filter := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1", width, height, width, height)
 		args = append(args, "-filter_threads", "1", "-vf", filter,
 			"-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p")
 	}
 	args = append(args, "-movflags", "+faststart", "recording.mp4")
-	cmd := exec.CommandContext(ctx, m.ffmpegPath, args...)
-	cmd.Dir = recording.dir
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd.Dir = dir
 	var diagnostics recordingErrorBuffer
 	cmd.Stderr = &diagnostics
 	if err := cmd.Run(); err != nil {
