@@ -182,6 +182,7 @@ type Server struct {
 }
 
 type SessionInfo struct {
+	SFTPParent      string                 `json:"sftpParent,omitempty"`
 	Session         *model.Session         `json:"session"`
 	Perms           *model.Permission      `json:"permission"`
 	ClipboardPolicy *model.ClipboardPolicy `json:"clipboard_policy,omitempty"`
