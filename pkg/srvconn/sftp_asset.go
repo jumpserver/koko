@@ -1147,7 +1147,7 @@ func (ad *AssetDir) getNewSftpConn(connectToken *model.ConnectToken,
 	if err != nil {
 		return nil, err
 	}
-	logger.Infof("SSH client %s start sftp client session success", sshClient)
+	logger.Infof("SSH client %s start sftp client session success terminal_ssh_reused=%t", sshClient, sshClient == ad.terminalSSHClient)
 
 	platform := connectToken.Platform
 	sftpRoot := platform.Protocols.GetSftpPath(model.ProtocolSFTP)
