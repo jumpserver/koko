@@ -1186,15 +1186,15 @@ func NewSSHClientWithToken(connectToken *model.ConnectToken, timeout int) (*SSHC
 	return newSSHClientWithToken(connectToken, timeout, nil)
 }
 
-func NewSSHClientWithTokenContext(ctx context.Context, connectToken *model.ConnectToken, timeout int) (*SSHClient, error) {
+func NewSSHClientWithTokenContext(ctx context.Context, connectToken *model.ConnectToken, timeout int, opts ...SSHClientOption) (*SSHClient, error) {
 	var contextOption SSHClientOption
 	if ctx != nil {
 		contextOption = SSHClientContext(ctx)
 	}
-	return newSSHClientWithToken(connectToken, timeout, contextOption)
+	return newSSHClientWithToken(connectToken, timeout, contextOption, opts...)
 }
 
-func newSSHClientWithToken(connectToken *model.ConnectToken, timeout int, contextOption SSHClientOption) (*SSHClient, error) {
+func newSSHClientWithToken(connectToken *model.ConnectToken, timeout int, contextOption SSHClientOption, opts ...SSHClientOption) (*SSHClient, error) {
 	defer connectToken.ClearSSHCertificateCredential()
 	asset := connectToken.Asset
 	account := connectToken.Account
@@ -1247,7 +1247,7 @@ func newSSHClientWithToken(connectToken *model.ConnectToken, timeout int, contex
 		proxyArgs = append(proxyArgs, proxyArg)
 		sshAuthOpts = append(sshAuthOpts, SSHClientProxyClient(proxyArgs...))
 	}
-	return NewSSHClient(sshAuthOpts...)
+	return NewSSHClient(append(sshAuthOpts, opts...)...)
 }
 
 func (ad *AssetDir) parsePath(path string) []string {
