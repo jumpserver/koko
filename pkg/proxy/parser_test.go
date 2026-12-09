@@ -255,3 +255,26 @@ func TestPastedCommandAfterPasswordPrompt(t *testing.T) {
 		}
 	}
 }
+
+// A chunk that holds the password and the next commands must not record the
+// password, which is its first line.
+func TestPasswordWithNextCommandsInOneChunk(t *testing.T) {
+	const prompt = "[sudo] password for user: "
+	for _, tc := range []struct{ chunk, want string }{
+		{"secret\rwhoami\r", "whoami"},
+		{"secret\rls\rpwd\r", "ls\rpwd"},
+		{"secret\r\r", ""},
+	} {
+		tp := newTestTerminalParser(t)
+		tp.Feed([]byte("$ "))
+		typeEchoed(tp, "sudo id")
+		tp.Feed([]byte("\r\n" + prompt))
+		cmd, _ := tp.WriteInput([]byte(tc.chunk))
+		if strings.Contains(cmd, "secret") {
+			t.Fatalf("password input was recorded as a command (%d bytes)", len(cmd))
+		}
+		if cmd != tc.want {
+			t.Fatalf("command = %q, want %q", cmd, tc.want)
+		}
+	}
+}

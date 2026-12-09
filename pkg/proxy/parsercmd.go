@@ -270,13 +270,16 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 		if cmd == "" && len(chars) > 1 {
 			//从返回值解析，cmd 为 空的情况下，当前输入的则为
 			cmd = strings.TrimSpace(string(chars))
+			if cmd != "" && IsPasswordPrompt(s.Ps1sStr) {
+				// Nothing was echoed at a password prompt: the first line of the
+				// chunk is the password, and only the next lines are commands.
+				_, cmd, _ = strings.Cut(cmd, "\r")
+				cmd = strings.TrimSpace(cmd)
+				s.cmd = ""
+			}
 			if strings.Contains(cmd, "\r") {
 				// 多行命令
 				s.commands = strings.Split(cmd, "\r")
-			} else if cmd != "" && IsPasswordPrompt(s.Ps1sStr) {
-				// Nothing was echoed at a password prompt: the chunk is the password.
-				cmd = ""
-				s.cmd = ""
 			}
 		} else {
 			s.cmd = cmd
