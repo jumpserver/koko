@@ -17,6 +17,7 @@ import (
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/pkg/sshcert"
 )
@@ -62,10 +63,13 @@ func (s *Server) prepareDirectSFTP(ctx ssh.Context, ask gossh.KeyboardInteractiv
 			asked.Store(true)
 			return challenge(user, instruction, questions, echo)
 		}
+		opts := []srvconn.SSHClientOption{srvconn.SSHClientKeyboardAuth(assetSFTPChallenge(password, forward))}
+		if proxy.IsMFAPlatform(&token.Platform) {
+			opts = append(opts, srvconn.SSHClientKeyboardOnly())
+		}
 		// Timeout 0: handshakeCtx bounds the connection, so time spent answering
 		// asset prompts does not count against SSHTimeout.
-		client, err := srvconn.NewSSHClientWithTokenContext(handshakeCtx, token, 0,
-			srvconn.SSHClientKeyboardAuth(assetSFTPChallenge(password, forward)))
+		client, err := srvconn.NewSSHClientWithTokenContext(handshakeCtx, token, 0, opts...)
 		if err != nil {
 			return err
 		}

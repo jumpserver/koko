@@ -29,6 +29,7 @@ type SSHClientOptions struct {
 	Passphrase     string
 	Timeout        int
 	keyboardAuth   gossh.KeyboardInteractiveChallenge
+	keyboardOnly   bool
 	PrivateAuth    gossh.Signer
 
 	proxySSHClientOptions []SSHClientOptions
@@ -60,7 +61,7 @@ func (cfg *SSHClientOptions) AuthMethods() []gossh.AuthMethod {
 	if cfg.PrivateAuth != nil {
 		authMethods = append(authMethods, gossh.PublicKeys(cfg.PrivateAuth))
 	}
-	if cfg.Password != "" {
+	if cfg.Password != "" && !cfg.keyboardOnly {
 		authMethods = append(authMethods, gossh.Password(cfg.Password))
 	}
 	if cfg.keyboardAuth != nil {
@@ -136,6 +137,14 @@ func SSHClientProxyClient(proxyArgs ...SSHClientOptions) SSHClientOption {
 func SSHClientKeyboardAuth(keyboardAuth gossh.KeyboardInteractiveChallenge) SSHClientOption {
 	return func(conf *SSHClientOptions) {
 		conf.keyboardAuth = keyboardAuth
+	}
+}
+
+// SSHClientKeyboardOnly skips the password method: the password is only given
+// in answer to keyboard-interactive prompts.
+func SSHClientKeyboardOnly() SSHClientOption {
+	return func(conf *SSHClientOptions) {
+		conf.keyboardOnly = true
 	}
 }
 

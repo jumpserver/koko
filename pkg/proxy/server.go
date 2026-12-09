@@ -946,7 +946,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		sshAuthOpts = append(sshAuthOpts, srvconn.SSHClientPrivateAuth(signer))
 	} else {
 		password = loginAccount.Secret
-		if !isPlatform(&platform, mfaAuth) {
+		if !IsMFAPlatform(&platform) {
 			sshAuthOpts = append(sshAuthOpts, srvconn.SSHClientPassword(password))
 		}
 	}
