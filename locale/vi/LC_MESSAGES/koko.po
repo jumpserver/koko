@@ -242,7 +242,7 @@ msgid "Connect with api server failed"
 msgstr "Kết nối dịch vụ API thất bại"
 
 msgid "Connecting to %s@%s"
-msgstr "Đang kết nối tới %s@%s…"
+msgstr "Đang kết nối tới %s@%s"
 
 msgid "Connecting to Database %s"
 msgstr "Bắt đầu kết nối với cơ sở dữ liệu %s"
