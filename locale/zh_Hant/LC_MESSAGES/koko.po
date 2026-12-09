@@ -242,7 +242,7 @@ msgid "Connect with api server failed"
 msgstr "連接API服務失敗"
 
 msgid "Connecting to %s@%s"
-msgstr "正在連線至 %s@%s…"
+msgstr "正在連線至 %s@%s"
 
 msgid "Connecting to Database %s"
 msgstr "開始連接數據庫 %s"

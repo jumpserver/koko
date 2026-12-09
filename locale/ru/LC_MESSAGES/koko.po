@@ -242,7 +242,7 @@ msgid "Connect with api server failed"
 msgstr "Не удалось подключиться к API-серверу"
 
 msgid "Connecting to %s@%s"
-msgstr "Подключение к %s@%s…"
+msgstr "Подключение к %s@%s"
 
 msgid "Connecting to Database %s"
 msgstr "Подключение к базе данных %s..."

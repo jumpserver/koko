@@ -242,7 +242,7 @@ msgid "Connect with api server failed"
 msgstr "API 서비스 연결 실패"
 
 msgid "Connecting to %s@%s"
-msgstr "%s@%s에 연결 중…"
+msgstr "%s@%s에 연결 중"
 
 msgid "Connecting to Database %s"
 msgstr "데이터베이스 %s에 연결 중"

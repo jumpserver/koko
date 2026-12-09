@@ -125,7 +125,7 @@ msgid "Connect with api server failed"
 msgstr "Failed to connect to API service"
 
 msgid "Connecting to %s@%s"
-msgstr "Connecting to %s@%s…"
+msgstr "Connecting to %s@%s"
 
 msgid "Connecting to Database %s"
 msgstr "Starting connection to database %s"
