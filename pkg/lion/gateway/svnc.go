@@ -17,7 +17,7 @@ import (
 
 const managedAccount = "JumpVNCUser"
 
-func prepareManagedDesktop(parent context.Context, client *ssh.Client, password string) (bool, error) {
+func prepareManagedDesktop(parent context.Context, client *ssh.Client, password, subsystem string) (bool, error) {
 	ctx, cancel := context.WithTimeout(parent, 75*time.Second)
 	defer cancel()
 	// SSH channel requests have no deadlines, including during a Windows console switch.
@@ -32,7 +32,7 @@ func prepareManagedDesktop(parent context.Context, client *ssh.Client, password 
 	if string(account) != managedAccount {
 		return false, errors.New("SVNC Agent offered an unexpected managed account")
 	}
-	ch, err := authenticatedDesktop(client, nil, password)
+	ch, err := authenticatedDesktop(client, nil, password, subsystem)
 	if err != nil {
 		return false, err
 	}
@@ -62,7 +62,7 @@ func prepareManagedDesktop(parent context.Context, client *ssh.Client, password 
 		case <-ctx.Done():
 			return false, fmt.Errorf("confirm SVNC managed Windows account: %w", ctx.Err())
 		case <-ticker.C:
-			next, err := authenticatedDesktop(client, nil, password)
+			next, err := authenticatedDesktop(client, nil, password, subsystem)
 			if err != nil {
 				if errors.Is(err, errVNCAuth) {
 					return false, err
@@ -89,8 +89,8 @@ func managedAccountActive(ch ssh.Channel) (bool, error) {
 
 // Hold guacd's SecurityResult until the Agent confirms the account on this
 // exact display channel, even if the console changed after initial sign-in.
-func openConfirmedDesktop(client *ssh.Client, peer net.Conn) (io.ReadWriteCloser, error) {
-	ch, err := authenticatedDesktop(client, peer, "")
+func openConfirmedDesktop(client *ssh.Client, peer net.Conn, subsystem string) (io.ReadWriteCloser, error) {
+	ch, err := authenticatedDesktop(client, peer, "", subsystem)
 	if err != nil {
 		return nil, err
 	}
@@ -109,16 +109,24 @@ func openConfirmedDesktop(client *ssh.Client, peer net.Conn) (io.ReadWriteCloser
 
 var errVNCAuth = errors.New("SVNC managed desktop VNC authentication failed")
 
-func authenticatedDesktop(client *ssh.Client, peer io.ReadWriter, password string) (ssh.Channel, error) {
+func openDesktopChannel(client *ssh.Client, subsystem string) (ssh.Channel, error) {
 	ch, requests, err := client.OpenChannel("session", nil)
 	if err != nil {
 		return nil, err
 	}
 	go ssh.DiscardRequests(requests)
-	ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"vnc"}))
+	ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{subsystem}))
 	if err != nil || !ok {
 		_ = ch.Close()
 		return nil, errors.New("SVNC Agent declined the native VNC subsystem")
+	}
+	return ch, nil
+}
+
+func authenticatedDesktop(client *ssh.Client, peer io.ReadWriter, password, subsystem string) (ssh.Channel, error) {
+	ch, err := openDesktopChannel(client, subsystem)
+	if err != nil {
+		return nil, err
 	}
 	if err := authenticateRFB(ch, peer, password); err != nil {
 		_ = ch.Close()

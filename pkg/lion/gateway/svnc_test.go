@@ -99,15 +99,15 @@ func TestManagedSVNCLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if _, err := prepareManagedDesktop(t.Context(), client, "wrong"); !errors.Is(err, errVNCAuth) {
+	if _, err := prepareManagedDesktop(t.Context(), client, "wrong", "vnc"); !errors.Is(err, errVNCAuth) {
 		t.Fatalf("invalid VNC credentials: %v", err)
 	}
-	if _, err := prepareManagedDesktop(t.Context(), client, "testpass"); err == nil || submissions.Load() != 0 {
+	if _, err := prepareManagedDesktop(t.Context(), client, "testpass", "vnc"); err == nil || submissions.Load() != 0 {
 		t.Fatal("console not ready should reject login")
 	}
 	ready.Store(true)
 	for i := 0; i < 2; i++ {
-		ok, err := prepareManagedDesktop(t.Context(), client, "testpass")
+		ok, err := prepareManagedDesktop(t.Context(), client, "testpass", "vnc")
 		if err != nil || !ok || submissions.Load() != 1 {
 			t.Fatalf("confirmed managed login: %v, %v, submissions=%d", ok, err, submissions.Load())
 		}
@@ -119,7 +119,7 @@ func TestManagedSVNCLogin(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			defer backend.Close()
-			ch, err := openConfirmedDesktop(client, backend)
+			ch, err := openConfirmedDesktop(client, backend, "vnc")
 			if ch != nil {
 				ch.Close()
 			}
