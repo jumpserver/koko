@@ -29,8 +29,6 @@ type DomainGateway struct {
 	DstAddr                  string // 10.0.0.1:3389
 	OnlyPeers                []netip.Addr
 	SVNCPassword             *string // Only set for an SVNC desktop, never for a jump host.
-	DesktopSession           bool
-	desktopSubsystem         string
 	managedDesktop           bool
 	VerifyDestinationHostKey gossh.HostKeyCallback
 	BindHost                 string // Optional local address for clients in the same process namespace.
@@ -77,10 +75,8 @@ func (d *DomainGateway) handlerConn(srcCon net.Conn) {
 	var err error
 	if d.managedDesktop {
 		_ = srcCon.SetDeadline(time.Now().Add(miniTimeout))
-		dstCon, err = openConfirmedDesktop(d.sshClient, srcCon, d.desktopSubsystem)
+		dstCon, err = openConfirmedDesktop(d.sshClient, srcCon)
 		_ = srcCon.SetDeadline(time.Time{})
-	} else if d.DesktopSession {
-		dstCon, err = openDesktopChannel(d.sshClient, d.desktopSubsystem)
 	} else {
 		dstCon, err = d.sshClient.Dial("tcp", d.DstAddr)
 	}
@@ -139,21 +135,7 @@ func (d *DomainGateway) StartContext(ctx context.Context) (err error) {
 		}
 	}()
 	if d.SVNCPassword != nil {
-		d.desktopSubsystem = "vnc"
-		if d.DesktopSession {
-			d.desktopSubsystem = "desktop-session@jumpvnc"
-			requestCtx, cancel := context.WithTimeout(ctx, miniTimeout)
-			stop := context.AfterFunc(requestCtx, func() { _ = sshClient.Close() })
-			ok, password, requestErr := sshClient.SendRequest(d.desktopSubsystem, true, nil)
-			stopped := stop()
-			cancel()
-			if !stopped || requestErr != nil || !ok || len(password) != 8 {
-				return errors.New("JumpVNC Server did not authorize this key for desktop access")
-			}
-			*d.SVNCPassword = string(password)
-			clear(password)
-		}
-		d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword, d.desktopSubsystem)
+		d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword)
 		if err != nil {
 			return err
 		}

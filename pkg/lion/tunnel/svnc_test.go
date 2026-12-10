@@ -96,19 +96,11 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 		}
 		if server.agent {
 			agentServer = srv
-			srv.RequestHandlers = map[string]glider.RequestHandler{
-				"desktop-session@jumpvnc": func(_ glider.Context, _ *glider.Server, _ *ssh.Request) (bool, []byte) {
-					return true, []byte("singleQA")
-				},
-			}
 			srv.SubsystemHandlers = map[string]glider.SubsystemHandler{"sftp": func(s glider.Session) {
 				files := sftp.NewRequestServer(s, sftp.InMemHandler())
 				defer files.Close()
 				_ = files.Serve()
 			}}
-			srv.SubsystemHandlers["desktop-session@jumpvnc"] = func(s glider.Session) {
-				_, _ = io.WriteString(s, "RFB 003.008\n")
-			}
 		}
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(server.listen) }()
@@ -119,37 +111,6 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 			}
 		})
 	}
-	t.Run("desktop session without a stored desktop password", func(t *testing.T) {
-		sess := session.TunnelSession{
-			SVNC:       &session.SVNCSettings{SSHUsername: "test", SSHPrivateKey: privateKey, DesktopSession: true},
-			Asset:      &model.Asset{Address: "127.0.0.1", Protocols: model.Protocols{{Name: "svnc", Port: agent.Addr().(*net.TCPAddr).Port}}},
-			ActionPerm: &session.ActionPermission{},
-		}
-		conf := guacd.NewConfiguration()
-		stop, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stop()
-		if conf.GetParameter(guacd.VNCPassword) != "singleQA" {
-			t.Fatal("missing session credential for guacd")
-		}
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(conf.GetParameter(guacd.Hostname), conf.GetParameter(guacd.Port)), time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		var version [12]byte
-		if _, err := io.ReadFull(c, version[:]); err != nil || string(version[:]) != "RFB 003.008\n" {
-			t.Fatal("expected desktop subsystem greeting", err)
-		}
-		sess.Asset.Protocols[0].Port = desktopOnly.Addr().(*net.TCPAddr).Port
-		if closeFallback, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822"); err == nil {
-			closeFallback()
-			t.Fatal("unexpected fallback for an Agent without desktop session support")
-		}
-	})
 	for _, useGateway := range []bool{false, true} {
 		t.Run(fmt.Sprintf("gateway=%v", useGateway), func(t *testing.T) {
 			sess := session.TunnelSession{

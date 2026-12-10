@@ -176,8 +176,7 @@ func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, er
 	default:
 		if connectToken.Protocol == TypeSVNC {
 			// Read the SSH account selected by Core when redeeming the token.
-			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil ||
-				connectToken.Account.IsSSHCertificate() || connectToken.Account.IsSSHKey() != transport.SVNC.DesktopSession {
+			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil {
 				return TunnelSession{}, fmt.Errorf("%w: SVNC token redemption failed", ErrAPIService)
 			}
 		} else if _, err1 := s.JmsService.GetConnectTokenInfo(token, true); err1 != nil {

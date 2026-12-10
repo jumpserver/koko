@@ -22,7 +22,7 @@ import (
 func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.Configuration, guacdAddr string) (func(), error) {
 	settings := sess.SVNC
 	sshPort := sess.Asset.ProtocolPort(session.TypeSVNC)
-	if settings == nil || settings.SSHUsername == "" || settings.SSHPrivateKey == "" || sshPort < 1 || sshPort > 65535 || (!settings.DesktopSession && (settings.VNCPort < 1 || settings.VNCPort > 65535)) {
+	if settings == nil || settings.SSHUsername == "" || settings.SSHPrivateKey == "" || sshPort < 1 || sshPort > 65535 || settings.VNCPort < 1 || settings.VNCPort > 65535 {
 		return nil, errors.New("missing or invalid SVNC connection settings")
 	}
 	// Use the same host trust policy as a Koko SSH login. guacd's independent
@@ -64,7 +64,7 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	desktop := &gateway.DomainGateway{
 		SVNCPassword: &vncPassword,
 		BindHost:     bindHost, OnlyPeers: peers, SelectedGateway: sess.Gateway, VerifyDestinationHostKey: verify,
-		DesktopSession: settings.DesktopSession,
+		DstAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(settings.VNCPort)),
 		Destination: &model.Gateway{
 			Name: sess.Asset.Name, Address: sess.Asset.Address,
 			Protocols: model.Protocols{{Name: "ssh", Port: sshPort}},
@@ -73,14 +73,8 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 			}},
 		},
 	}
-	if !settings.DesktopSession {
-		desktop.DstAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(settings.VNCPort))
-	}
 	if err = desktop.StartContext(ctx); err != nil {
 		return nil, err
-	}
-	if settings.DesktopSession {
-		conf.SetParameter(guacd.VNCPassword, vncPassword)
 	}
 	addr := desktop.GetListenAddr()
 	conf.SetParameter(guacd.Hostname, addr.IP.String())
