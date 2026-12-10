@@ -206,16 +206,18 @@ func (u *UserWebVolume) GetFile(path string) (fileData FileData, err error) {
 	}
 
 	fileInfo, err := sf.Stat()
-	size := fileInfo.Size()
 	if err != nil {
+		_ = sf.Close()
 		return rest, err
 	}
 
-	if err1 := u.recorder.ChunkedRecord(sf.FTPLog, sf, 0, size); err1 != nil {
-		logger.Errorf("Record file err: %s", err1)
+	size := fileInfo.Size()
+	if size < u.recorder.MaxFileSize {
+		if err := u.recorder.Record(sf.FTPLog, io.NewSectionReader(sf, 0, size)); err != nil {
+			logger.Errorf("Record file err: %s", err)
+		}
 	}
 
-	_, _ = sf.Seek(0, io.SeekStart)
 	fileData = FileData{sf, size, fileInfo.IsDir()}
 	return fileData, nil
 }
