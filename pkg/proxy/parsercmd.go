@@ -253,14 +253,30 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 	/*
 		如果是多行命令，先完全解析下 input 内容做拦截，具体的执行命令及结果，则从命令解析器里面查找内容
 	*/
+	isEnter := isEnterFunc(chars)
+	// Nothing typed has been echoed yet, so the cursor row is the prompt.
+	// A chunk that is only the Enter key may instead confirm a command that
+	// is already on the editing line (for example bash histverify), so keep
+	// the previous prompt for it.
+	if s.state == OutputState && (!isEnter || strings.Trim(string(chars), "\r\n") != "") {
+		s.state = InputState
+		s.Ps1sStr = s.GetCursorRow()
+	}
 	s.InputBuf.Write(chars)
-	if isEnterFunc(chars) {
+	if isEnter {
 		inputStr := strings.TrimSpace(s.InputBuf.String())
 		s.state = OutputState
 		cmd := s.TryLastRowInput()
 		if cmd == "" && len(chars) > 1 {
 			//从返回值解析，cmd 为 空的情况下，当前输入的则为
 			cmd = strings.TrimSpace(string(chars))
+			if cmd != "" && IsPasswordPrompt(s.Ps1sStr) {
+				// Nothing was echoed at a password prompt: the first line of the
+				// chunk is the password, and only the next lines are commands.
+				_, cmd, _ = strings.Cut(cmd, "\r")
+				cmd = strings.TrimSpace(cmd)
+				s.cmd = ""
+			}
 			if strings.Contains(cmd, "\r") {
 				// 多行命令
 				s.commands = strings.Split(cmd, "\r")
@@ -299,10 +315,6 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 			// 这个时候应该是 输出状态了，命令结束了
 		}
 		return cmd, true
-	}
-	if s.state == OutputState {
-		s.state = InputState
-		s.Ps1sStr = s.GetPs1()
 	}
 	return "", false
 }
