@@ -10,9 +10,9 @@ import (
 )
 
 type SVNCSettings struct {
-	SSHUsername   string `json:"ssh_username"`
-	SSHPrivateKey string `json:"ssh_private_key"`
-	VNCPort       int    `json:"vnc_port"`
+	SSHUsername string `json:"ssh_username"`
+	VNCPassword string `json:"vnc_password"`
+	VNCPort     int    `json:"vnc_port"`
 }
 
 type TunnelSession struct {

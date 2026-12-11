@@ -81,7 +81,8 @@ func ParseWidthAndHeight(ctx *gin.Context, connectToken *model.ConnectToken) (in
 
 func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, error) {
 	var transport struct {
-		SVNC *SVNCSettings `json:"svnc"`
+		Account model.Account `json:"account"`
+		SVNC    *SVNCSettings `json:"svnc"`
 	}
 	connectToken, err := s.JmsService.GetConnectTokenInfo(token, false)
 	if err != nil {
@@ -176,9 +177,10 @@ func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, er
 	default:
 		if connectToken.Protocol == TypeSVNC {
 			// Read the SSH account selected by Core when redeeming the token.
-			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil {
+			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil || transport.Account.Username != "vncuser" || transport.Account.Secret == "" {
 				return TunnelSession{}, fmt.Errorf("%w: SVNC token redemption failed", ErrAPIService)
 			}
+			connectToken.Account = transport.Account
 		} else if _, err1 := s.JmsService.GetConnectTokenInfo(token, true); err1 != nil {
 			logger.Errorf("Try to expire connect token err: %s", err1.Error())
 		}
