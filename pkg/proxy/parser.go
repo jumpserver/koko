@@ -80,6 +80,9 @@ type Parser struct {
 	once       sync.Once
 	lock       sync.RWMutex
 
+	// isEditorCommand 由命令名（vim/less 等）判定进入 vim 状态，退出备用屏幕前保持
+	isEditorCommand bool
+
 	command       string
 	output        string
 	cmdCreateDate time.Time
@@ -806,8 +809,19 @@ func (p *Parser) parseVimState(b []byte) {
 	if !p.isEditMode && IsEditEnterMode(b) {
 		p.isEditMode = true
 		logger.Debugf("Session %s enter edit mode", p.id)
+		// The command that switched to the alternate screen tells editors and
+		// pagers (whose keystrokes are not shell commands) from tmux/screen.
+		switch {
+		case isTerminalEditorCommand(p.command):
+			p.inVimState = true
+			p.isEditorCommand = true
+			logger.Debugf("Session %s In vim state: true (%s)", p.id, p.command)
+		case isTerminalMultiplexerCommand(p.command):
+			p.isScreenMode = true
+			logger.Debugf("Session %s In screen state: true (%s)", p.id, p.command)
+		}
 	}
-	if p.isEditMode {
+	if p.isEditMode && !p.isEditorCommand {
 		//if !p.inVimState && !p.isScreenMode {
 		//	fmt.Println("-----------hexdump---------")
 		//	fmt.Println(hex.Dump(b))
@@ -830,7 +844,44 @@ func (p *Parser) parseVimState(b []byte) {
 		p.isEditMode = false
 		p.inVimState = false
 		p.isScreenMode = false
+		p.isEditorCommand = false
 		logger.Debugf("Session %s exit ( edit | vim | screen) mode", p.id)
+	}
+}
+
+func terminalCommandName(command string) string {
+	fields := strings.Fields(command)
+	for len(fields) > 0 {
+		field := strings.Trim(fields[0], "'\"")
+		fields = fields[1:]
+		if strings.Contains(field, "=") || field == "sudo" || field == "env" ||
+			field == "command" || field == "exec" {
+			continue
+		}
+		if index := strings.LastIndexByte(field, '/'); index >= 0 {
+			field = field[index+1:]
+		}
+		return field
+	}
+	return ""
+}
+
+func isTerminalMultiplexerCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "tmux", "screen":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalEditorCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "vi", "view", "vim", "vimdiff", "nvim", "nano", "emacs",
+		"less", "more", "man", "top", "htop":
+		return true
+	default:
+		return false
 	}
 }
 
