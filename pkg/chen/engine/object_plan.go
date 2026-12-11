@@ -23,6 +23,7 @@ type objectPlan struct {
 	recoveryUntil      time.Time // session.mu; set after the worker releases its command data.
 	revision           uint64
 	requiresImplicit   bool
+	idleCalculation    bool
 	bytes              int
 	used               bool // session.mu
 }
@@ -33,6 +34,7 @@ type ObjectStepOutcome struct {
 	ResultRole string `json:"result_role,omitempty"`
 }
 type ObjectPlanOutcome struct {
+	DraftPosition       int                  `json:"draft_position,omitempty"` // One-based Unicode character offset in the submitted definition.
 	SideEffectsPossible bool                 `json:"side_effects_possible,omitempty"`
 	PlanID              string               `json:"plan_id"`
 	Action              string               `json:"action"`
@@ -50,14 +52,32 @@ func (p *objectPlan) outcome() *ObjectPlanOutcome {
 	return out
 }
 
+var errMySQLProcedureEditManual = errors.New("MySQL procedure attributes can only be changed in automatic commit mode")
+
+var errMySQLFunctionEditManual = errors.New("MySQL function attributes can only be changed in automatic commit mode")
+
 func (v *Server) objectCommands(ctx context.Context, s *session, c *console, req sqlservice.ObjectPlanRequest) (sqlservice.ObjectCommands, error) {
 	if req.Action == "fetchCursor" {
 		return v.cursorCommands(ctx, s, c, req)
 	}
-	return sqlservice.BuildObjectCommands(ctx, c.conn, s.grant.Dialect(), req, func(sql string) error { return v.provider.Authorize(ctx, s.grant, sql) }, func(name, value string) (string, bool) {
+	commands, err := sqlservice.BuildObjectCommands(ctx, c.conn, s.grant.Dialect(), req, func(sql string) error { return v.provider.Authorize(ctx, s.grant, sql) }, func(name, value string) (string, bool) {
 		masked, hidden := v.provider.Mask(s.grant, name, name, value)
 		return fmt.Sprint(masked), hidden
 	})
+	if err == nil {
+		err = objectPlanModeError(req.Action, commands, c.manual)
+	}
+	return commands, err
+}
+
+func objectPlanModeError(action string, commands sqlservice.ObjectCommands, manual bool) error {
+	if manual && commands.NativeMySQLProcedure && action == "edit" {
+		return errMySQLProcedureEditManual
+	}
+	if manual && commands.NativeMySQLFunction && action == "edit" {
+		return errMySQLFunctionEditManual
+	}
+	return nil
 }
 
 func objectPlanAPIError(err error) *APIError {
@@ -65,6 +85,18 @@ func objectPlanAPIError(err error) *APIError {
 	switch {
 	case errors.As(err, &pe):
 		return &APIError{pe.Code, pe.Error()}
+	case errors.Is(err, sqlservice.ErrMySQLProcedureCommentClearUnsupported):
+		return &APIError{"mysql_procedure_comment_clear_unsupported", err.Error()}
+	case errors.Is(err, sqlservice.ErrMySQLFunctionCommentClearUnsupported):
+		return &APIError{"mysql_function_comment_clear_unsupported", err.Error()}
+	case errors.Is(err, sqlservice.ErrMySQLRoutineCommentEncoding):
+		return &APIError{"mysql_routine_comment_encoding", err.Error()}
+	case errors.Is(err, sqlservice.ErrMySQLRoutineCommentTooLong):
+		return &APIError{"mysql_routine_comment_too_long", err.Error()}
+	case errors.Is(err, errMySQLFunctionEditManual):
+		return &APIError{"mysql_function_edit_requires_auto", err.Error()}
+	case errors.Is(err, errMySQLProcedureEditManual):
+		return &APIError{"mysql_procedure_edit_requires_auto", err.Error()}
 	case errors.Is(err, sqlservice.ErrCatalogForbidden):
 		return &APIError{"catalog_forbidden", "The object or its definition is unavailable for this account"}
 	case errors.Is(err, sqlservice.ErrCatalogNotFound), errors.Is(err, sqlservice.ErrObjectChanged):
@@ -97,9 +129,16 @@ func (v *Server) previewObjectPlan(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "transaction_changed", "Reload the console transaction state")
 		return
 	}
+	state := editTxActive
+	if c.manualTx == nil {
+		var err error
+		state, err = editTransactionState(ctx, c, s.grant.Dialect())
+		if err != nil {
+			state = editTxUnknown
+		}
+	}
 	if !tx.Manual {
-		state, err := editTransactionState(ctx, c, s.grant.Dialect())
-		if err != nil || state != editTxIdle {
+		if state != editTxIdle {
 			fail(w, 409, "transaction_pending", "Finish the open SQL transaction or use a matching idle console")
 			return
 		}
@@ -143,6 +182,14 @@ func (v *Server) previewObjectPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := &objectPlan{id: newID("obj_"), consoleID: c.id, req: req, sql: sqlText, commands: commands, revision: tx.Revision, expires: time.Now().Add(15 * time.Minute)}
+	invokeEffect := ""
+	if req.Action == "invoke" {
+		invokeEffect = "unknown"
+		if commands.VerifiedCalculation {
+			invokeEffect = "verified_calculation"
+			p.idleCalculation = tx.Manual && tx.State == "idle" && state == editTxIdle
+		}
+	}
 	if tx.Manual {
 		for _, st := range analysis.Statements {
 			risk, _ := objectTransactionRisk(&execution{objectPlan: p}, s.grant.Dialect(), st)
@@ -175,7 +222,7 @@ func (v *Server) previewObjectPlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"plan_id": p.id, "action": req.Action, "ref": commands.Ref, "execution_user": commands.ExecutionUser,
 		"steps": commands.Steps, "sql": p.sql, "recovery": commands.Recovery, "expires_at": p.expires,
-		"transaction_revision": tx.Revision, "manual": tx.Manual, "requires_implicit_commit": p.requiresImplicit,
+		"invoke_effect": invokeEffect, "transaction_state": state, "transaction_revision": tx.Revision, "manual": tx.Manual, "requires_implicit_commit": p.requiresImplicit,
 	})
 }
 
@@ -228,6 +275,7 @@ func (v *Server) applyObjectPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		Exclusive             bool    `json:"exclusive,omitempty"`
 		TransactionRevision   *uint64 `json:"transaction_revision,omitempty"`
 		RequestID             string  `json:"request_id"`
 		SubmitReview          bool    `json:"submit_review"`
@@ -274,14 +322,17 @@ func (v *Server) applyObjectPlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v.submitExecution(w, r, executionIntent{objectPlan: p}, &executionRequest{RequestID: req.RequestID, SQL: commandSQL, SubmitReview: req.SubmitReview, ConfirmWarnings: req.ConfirmWarnings, ConfirmImplicitCommit: req.ConfirmImplicitCommit, TransactionRevision: p.revision})
+	v.submitExecution(w, r, executionIntent{objectPlan: p}, &executionRequest{Exclusive: req.Exclusive, RequestID: req.RequestID, SQL: commandSQL, SubmitReview: req.SubmitReview, ConfirmWarnings: req.ConfirmWarnings, ConfirmImplicitCommit: req.ConfirmImplicitCommit, TransactionRevision: p.revision})
 }
 
 func (v *Server) recheckObject(ctx context.Context, s *session, c *console, p *objectPlan) error {
 	if time.Now().After(p.expires) || c.transaction.Load().Revision != p.revision {
 		return sqlservice.ErrObjectChanged
 	}
-	if !c.manual {
+	if !c.manual || p.idleCalculation {
+		if c.manualTx != nil {
+			return sqlservice.ErrObjectChanged
+		}
 		state, err := editTransactionState(ctx, c, s.grant.Dialect())
 		if err != nil {
 			return err
@@ -297,7 +348,7 @@ func (v *Server) checkObjectFingerprint(ctx context.Context, s *session, c *cons
 	if err != nil {
 		return err
 	}
-	if commands.Fingerprint != p.commands.Fingerprint {
+	if commands.Fingerprint != p.commands.Fingerprint || commands.VerifiedCalculation != p.commands.VerifiedCalculation {
 		return sqlservice.ErrObjectChanged
 	}
 	return s.grant.Check()
@@ -381,11 +432,17 @@ func (e *execution) objectBoundaryAudit(command string) core.AuditRecord {
 }
 
 func objectTransactionRisk(e *execution, d dialect.ID, s sqlservice.Statement) (bool, bool) {
-	// CALL in an explicit PostgreSQL transaction cannot commit it. Keep the
-	// selected console's transaction unless the operator chose a top-level CALL.
+	if p := e.objectPlan; p != nil && p.idleCalculation && p.commands.VerifiedCalculation && d == dialect.MySQL && p.req.Action == "invoke" && s.Kind == "select" {
+		return false, false
+	}
+	// Keep other MySQL object plans behind explicit pre-commit consent. For a
+	// stored function, the outer SELECT does not expose its write targets to
+	// CheckTransactionTables, even though the function cannot commit itself.
 	if e.objectPlan != nil && d.UsesMySQLSyntax() && e.objectPlan.req.Action != "readDefinition" {
 		return true, false
 	}
+	// CALL in an explicit PostgreSQL transaction cannot commit it. Keep the
+	// selected console's transaction unless the operator chose a top-level CALL.
 	if e.objectPlan != nil && e.objectPlan.req.Action == "invoke" && d == dialect.PostgreSQL && s.Kind == "call" && !e.confirmImplicitCommit {
 		return false, false
 	}

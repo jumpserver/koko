@@ -819,6 +819,15 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
+	if query := r.URL.Query(); query.Has("transaction_revision") {
+		revision, err := strconv.ParseUint(query.Get("transaction_revision"), 10, 64)
+		if err != nil || revision == 0 {
+			fail(w, 400, "invalid_transaction_action", "A current transaction revision is required")
+			return
+		}
+		v.releaseIdleConsole(w, r, s, revision)
+		return
+	}
 	s.mu.Lock()
 	c := s.consoles[r.PathValue("cid")]
 	if c != nil {
@@ -829,6 +838,64 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.WriteHeader(204)
 }
+
+// The object editor has already resolved the transaction before releasing its
+// last view. Validate the same pinned connection and refuse newly admitted work.
+func (v *Server) releaseIdleConsole(w http.ResponseWriter, r *http.Request, s *session, revision uint64) {
+	c := v.findConsole(w, r, s)
+	if c == nil {
+		return
+	}
+	s.mu.Lock()
+	busy := c.executionConflictLocked(true)
+	s.mu.Unlock()
+	if busy {
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
+	// Terminal execution updates may arrive before the worker finishes its audit.
+	_, c, ctx, done := v.editConsole(w, r)
+	if c == nil {
+		return
+	}
+	defer done()
+	tx := c.transaction.Load()
+	if tx == nil || tx.Revision != revision {
+		fail(w, 409, "transaction_changed", "Reload the console transaction state")
+		return
+	}
+	if err := v.auditCatalog(ctx, s, c, "transaction-state"); err != nil {
+		fail(w, 503, "audit_persistence_failed", "Transaction state access could not be audited")
+		return
+	}
+	if c.manualTx != nil {
+		fail(w, 409, "transaction_pending", "Finish the transaction before closing the console")
+		return
+	}
+	state, err := editTransactionState(ctx, c, s.grant.Dialect())
+	if err != nil || state == editTxUnknown {
+		fail(w, 409, "transaction_outcome_unknown", "The transaction state could not be confirmed")
+		return
+	}
+	if state != editTxIdle {
+		fail(w, 409, "transaction_pending", "Finish the transaction before closing the console")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.consoles[c.id] != c || s.closed || c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil {
+		fail(w, 409, "session_unavailable", "Session or console is unavailable")
+		return
+	}
+	if c.executionConflictLocked(true) {
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
+	delete(s.consoles, c.id)
+	v.closeConsole(s, c)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func positiveInt(value string, def, max int) int {
 	n, err := strconv.Atoi(value)
 	if err != nil || n < 0 {

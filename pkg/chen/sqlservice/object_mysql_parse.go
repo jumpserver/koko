@@ -2,6 +2,8 @@ package sqlservice
 
 import (
 	"errors"
+	omniast "github.com/bytebase/omni/mysql/ast"
+	omniparser "github.com/bytebase/omni/mysql/parser"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"strings"
 )
@@ -145,11 +147,69 @@ func AnalyzeObjectCommands(d dialect.ID, cmd ObjectCommands, opts AnalyzeOptions
 			return Analysis{}, errors.New("the object action must have exactly one top-level statement per step")
 		}
 		s := out.Statements[0]
+		// TiDB names its parsed CREATE PROCEDURE node ProcedureInfo. The
+		// statement defines a routine; its body only produces rows on CALL.
+		if cmd.NativeMySQLProcedure && s.Kind == "procedureinfo" {
+			s.Kind, s.ReturnsRows, s.MayWrite = "createprocedure", false, true
+		}
 		if d.UsesMySQLSyntax() && strings.HasPrefix(s.Kind, "create") && step.ParserSQL != "" && s.Kind != "createfunction" && s.Kind != "createprocedure" && s.Kind != "createtrigger" && s.Kind != "createevent" {
 			return Analysis{}, errors.New("unexpected object command")
+		}
+		// A scalar SELECT can execute a stored function that changes data.
+		if cmd.NativeMySQLFunction && step.ResultRole == "function_return" && s.Kind == "select" {
+			s.MayWrite = true
 		}
 		s.SQL = step.SQL
 		combined.Statements = append(combined.Statements, s)
 	}
 	return combined, nil
+}
+
+// Only a complete, authorized SHOW CREATE can establish this narrow case.
+// Unknown syntax or a mode-sensitive quote stays on the ordinary invoke path.
+func mysqlCalculationDefinition(def ObjectDefinition) bool {
+	mode, haveMode := def.Environment["sql_mode"]
+	if def.Status != "complete" || def.Version == "" || !haveMode || len(def.Text) > 8192 || strings.ContainsAny(def.Text, "\\\"") {
+		return false
+	}
+	if _, err := mysqlObjectHeader(def.Text, def.Ref, AnalyzeOptions{MySQLSQLMode: mode}); err != nil {
+		return false
+	}
+	tree, err := omniparser.Parse(def.Text)
+	if err != nil || tree == nil || len(tree.Items) != 1 {
+		return false
+	}
+	routine, ok := tree.Items[0].(*omniast.CreateFunctionStmt)
+	if !ok || routine.IsProcedure || routine.IsAggregate || routine.Soname != "" {
+		return false
+	}
+	ret, ok := routine.Body.(*omniast.ReturnStmt)
+	if !ok {
+		return false
+	}
+	return mysqlCalculationExpr(ret.Expr, routine.Params)
+}
+
+func mysqlCalculationExpr(expr omniast.ExprNode, params []*omniast.FuncParam) bool {
+	switch n := expr.(type) {
+	case *omniast.IntLit:
+		return true
+	case *omniast.ParenExpr:
+		return mysqlCalculationExpr(n.Expr, params)
+	case *omniast.ColumnRef:
+		if n.Schema != "" || n.Table != "" || n.Star {
+			return false
+		}
+		for _, p := range params {
+			if p.Name == n.Column {
+				return true
+			}
+		}
+	case *omniast.BinaryExpr:
+		switch n.Op {
+		case omniast.BinOpAdd, omniast.BinOpSub, omniast.BinOpMul:
+			return mysqlCalculationExpr(n.Left, params) && mysqlCalculationExpr(n.Right, params)
+		}
+	}
+	return false
 }

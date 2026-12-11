@@ -87,19 +87,24 @@ func definitionFingerprint(body string) string {
 
 // ValidObjectRef bounds a logical identity before allocating database resources.
 func ValidObjectRef(ref ObjectRef) bool {
-	valid := func(s string) bool {
-		return s != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 256 && !strings.ContainsRune(s, 0)
-	}
-	if !valid(ref.Database) || !valid(ref.Schema) || !valid(ref.Name) || len(ref.InputTypes) > 100 {
+	return validObjectName(ref.Name) && validObjectScope(ref)
+}
+
+func validObjectName(s string) bool {
+	return s != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 256 && !strings.ContainsRune(s, 0)
+}
+
+func validObjectScope(ref ObjectRef) bool {
+	if !validObjectName(ref.Database) || !validObjectName(ref.Schema) || len(ref.InputTypes) > 100 {
 		return false
 	}
 	for _, t := range ref.InputTypes {
-		if !valid(t.Name) || !valid(t.Schema) {
+		if !validObjectName(t.Name) || !validObjectName(t.Schema) {
 			return false
 		}
 	}
 	if ref.Kind == TriggerKind {
-		return valid(ref.Table) && len(ref.InputTypes) == 0
+		return validObjectName(ref.Table) && len(ref.InputTypes) == 0
 	}
 	if ref.Kind == EventKind {
 		return ref.Table == "" && len(ref.InputTypes) == 0

@@ -40,6 +40,7 @@ type ObjectPlanRequest struct {
 	OID           uint32               `json:"oid,omitempty"`
 	Baseline      string               `json:"baseline,omitempty"`
 	Definition    string               `json:"definition,omitempty"`
+	Comment       *string              `json:"comment,omitempty"`
 	NewName       string               `json:"new_name,omitempty"`
 	State         string               `json:"state,omitempty"`
 	Arguments     []ObjectArgument     `json:"arguments,omitempty"`
@@ -61,11 +62,14 @@ type ObjectStep struct {
 }
 
 type ObjectCommands struct {
-	ExecutionUser string
-	Recovery      *ObjectRecovery
-	Ref           ObjectRef
-	Steps         []ObjectStep
-	Fingerprint   string
+	VerifiedCalculation  bool `json:"-"` // Versioned, authorized, native MySQL 8.4 arithmetic function.
+	NativeMySQLProcedure bool `json:"-"` // True only for a procedure on a verified native MySQL server.
+	NativeMySQLFunction  bool `json:"-"` // True only for a stored function on a verified native MySQL server.
+	ExecutionUser        string
+	Recovery             *ObjectRecovery
+	Ref                  ObjectRef
+	Steps                []ObjectStep
+	Fingerprint          string
 }
 
 var ErrObjectChanged = errors.New("object or console context changed; reload the object and preview again")
@@ -74,13 +78,20 @@ var ErrObjectAlreadyExists = fmt.Errorf("the selected object already exists: %w"
 // A rebuild on the pinned connection after approval verifies the same effective
 // identity, native object and exact commands before the worker may send them.
 func BuildObjectCommands(ctx context.Context, conn *sql.Conn, d dialect.ID, req ObjectPlanRequest, authorize func(string) error, mask func(string, string) (string, bool)) (ObjectCommands, error) {
+	if req.Comment != nil && (d != dialect.MySQL || !req.Ref.Kind.IsRoutine() || req.Action != "edit" || req.Definition != "") {
+		return ObjectCommands{}, errors.New("a routine comment requires a separate MySQL edit request")
+	}
 	if d.UsesMySQLSyntax() {
 		return buildMySQLCommands(ctx, conn, d, req, authorize, mask)
 	}
 	if d != dialect.PostgreSQL {
 		return ObjectCommands{}, ErrCatalogUnsupported
 	}
-	if !ValidObjectRef(req.Ref) || !validObjectIdentifier(req.Ref.Name, 63) || len(req.Arguments) > 100 || DocumentExceedsLimit(req.Definition) {
+	// Source-first creation starts with a fixed database, schema and kind. Only
+	// the matching declaration may supply the missing name. Trigger drafts
+	// also pin the schema-qualified parent table before parsing the source.
+	sourceCreate := req.Action == "create" && (req.Ref.Kind.IsRoutine() || req.Ref.Kind == TriggerKind) && req.Ref.Name == "" && req.OID == 0 && req.Ref.InputTypes == nil && req.Baseline == ""
+	if !validObjectScope(req.Ref) || (!sourceCreate && (!validObjectName(req.Ref.Name) || !validObjectIdentifier(req.Ref.Name, 63))) || len(req.Arguments) > 100 || DocumentExceedsLimit(req.Definition) {
 		return ObjectCommands{}, errors.New("invalid object identity or document")
 	}
 	if err := catalogScopeAccess(ctx, conn, d, req.Ref.Database, req.Ref.Schema); err != nil {
@@ -90,7 +101,7 @@ func BuildObjectCommands(ctx context.Context, conn *sql.Conn, d dialect.ID, req 
 	if err != nil {
 		return ObjectCommands{}, err
 	}
-	if version < 100000 || req.Ref.Kind == ProcedureKind && version < 110000 {
+	if version < 100000 || req.Ref.Kind == ProcedureKind && version < 110000 || sourceCreate && req.Ref.Kind == TriggerKind && version < 140000 {
 		return ObjectCommands{}, ErrCatalogUnsupported
 	}
 	out := ObjectCommands{Ref: req.Ref}
@@ -109,7 +120,8 @@ func BuildObjectCommands(ctx context.Context, conn *sql.Conn, d dialect.ID, req 
 		// OID so that replacing the table invalidates an outstanding preview.
 		err = conn.QueryRowContext(ctx, `SELECT c.oid::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 		 WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p','f') AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
-		 AND (pg_catalog.pg_has_role(c.relowner,'USAGE') OR pg_catalog.has_table_privilege(c.oid,'TRIGGER'))`, req.Ref.Schema, req.Ref.Table).Scan(&instance)
+		 AND (pg_catalog.pg_has_role(c.relowner,'USAGE') OR pg_catalog.has_table_privilege(c.oid,'TRIGGER'))
+		 AND (NOT $3 OR (c.relkind='r' AND NOT c.relispartition))`, req.Ref.Schema, req.Ref.Table, version >= 140000 && (req.Action == "create" || req.Action == "edit")).Scan(&instance)
 		if errors.Is(err, sql.ErrNoRows) {
 			return out, ErrCatalogNotFound
 		}

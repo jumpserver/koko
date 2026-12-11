@@ -49,7 +49,11 @@ func ReadCatalogCapabilities(ctx context.Context, conn *sql.Conn, d dialect.ID, 
 			}
 			result.Collections["all"] = CatalogCollection{Kinds: append(append([]ObjectKind{"table", "view"}, kinds...), TriggerKind), Actions: []string{"list"}}
 			result.Collections["routine"] = CatalogCollection{Kinds: kinds, Actions: []string{"list", "inspect", "definition", "create", "edit", "rename", "drop", "invoke"}}
-			result.Collections["trigger"] = CatalogCollection{Kinds: []ObjectKind{TriggerKind}, Actions: []string{"list", "inspect", "definition", "create", "edit", "rename", "drop", "setState"}}
+			actions := []string{"list", "inspect", "definition", "create", "rename", "drop", "setState"}
+			if version >= 140000 {
+				actions = append(actions, "edit", "sourceEditor")
+			}
+			result.Collections["trigger"] = CatalogCollection{Kinds: []ObjectKind{TriggerKind}, Actions: actions}
 		}
 	}
 	return result, nil

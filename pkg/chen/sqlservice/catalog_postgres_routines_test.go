@@ -11,6 +11,8 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/jumpserver/koko/pkg/chen/dialect"
 )
 
 func TestPostgreSQLRoutineCatalog(t *testing.T) {
@@ -130,5 +132,59 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA $ns FROM PUBLIC`)
 	got := read(req)
 	if len(got) != 1 || got[0].OID != functions[0].OID {
 		t.Fatalf("unexpected EXECUTE-only view: %+v", got)
+	}
+	if req.ServerVersion >= 110000 {
+		exec("RESET ROLE")
+		for _, mode := range []string{"IN", "INOUT"} {
+			t.Run("source-first procedure "+mode, func(t *testing.T) {
+				name := "edit_" + strings.ToLower(mode)
+				source := "CREATE PROCEDURE " + req.Schema + "." + name + "(" + mode + " n integer) LANGUAGE plpgsql AS $$BEGIN n := n + 12; END$$"
+				ref := ObjectRef{Kind: ProcedureKind, Database: req.Database, Schema: req.Schema}
+				plan, err := BuildObjectCommands(ctx, conn, dialect.PostgreSQL, ObjectPlanRequest{Action: "create", Ref: ref, Definition: source}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plan.Ref.Name != name || !slices.Equal(plan.Ref.InputTypes, []ObjectTypeRef{{Schema: "pg_catalog", Name: "int4"}}) || len(plan.Steps) != 1 || plan.Steps[0].SQL != source {
+					t.Fatalf("unexpected procedure preview: %+v", plan)
+				}
+				if _, err := conn.ExecContext(ctx, plan.Steps[0].SQL); err != nil {
+					t.Fatal(err)
+				}
+				detail, err := PostgreSQLObjectDetail(ctx, conn, plan.Ref, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				value := "7"
+				call, err := pgInvoke(ctx, conn, detail, []ObjectArgument{{Mode: "value", Value: &value}}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := conn.QueryContext(ctx, call.BoundSQL, call.Args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				columns, err := rows.Columns()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "INOUT" {
+					var result int
+					if call.ResultRole != "output_parameters" || !slices.Equal(columns, []string{"n"}) || !rows.Next() || rows.Scan(&result) != nil || result != 19 {
+						t.Fatalf("unexpected procedure output: role=%q columns=%v value=%d", call.ResultRole, columns, result)
+					}
+				} else if len(columns) != 0 || call.ResultRole != "" {
+					t.Fatalf("unexpected result metadata for IN procedure: %q %v", call.ResultRole, columns)
+				}
+				if rows.Next() || rows.Err() != nil {
+					t.Fatalf("unexpected additional rows or error: %v", rows.Err())
+				}
+			})
+		}
+	}
+	if req.ServerVersion >= 140000 {
+		t.Run("ordinary trigger source editor", func(t *testing.T) {
+			checkPostgresTriggerEditor(t, ctx, conn, req.Database, req.Schema)
+		})
 	}
 }

@@ -205,10 +205,18 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	}
 	var runErr error
 	currentInFlight := false
+	var failedDefinitionSQL string
 	completedStatements := 0
 	objectTransaction := false
 	mysqlObject := e.objectPlan != nil && d.UsesMySQLSyntax() && e.objectPlan.req.Action != "readDefinition"
 	mysqlInvoke := mysqlObject && e.objectPlan.req.Action == "invoke"
+	mysqlRoutine := mysqlInvoke && (e.objectPlan.commands.NativeMySQLProcedure || e.objectPlan.commands.NativeMySQLFunction)
+	objectSuccess := "committed"
+	if mysqlRoutine {
+		// A successful invocation can return a value without writing anything.
+		// The idle protocol status describes the connection, not the body's effects.
+		objectSuccess = "completed"
+	}
 	if e.objectPlan != nil {
 		audit.Replay = e.objectPlan.replayAction(0)
 	}
@@ -363,7 +371,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				state, probeErr = editTransactionState(probe, c, d)
 			}
 			done()
-			if probeErr != nil || state != editTxIdle {
+			expected := editTxIdle
+			if e.objectPlan.idleCalculation && c.manualTx != nil {
+				expected = editTxActive
+			}
+			if probeErr != nil || state != expected {
 				nativeStepStatus = status
 				api, status = unknownTransaction(), "unknown"
 			}
@@ -420,8 +432,14 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			status = "unknown"
 			api = sourceContextError(restoreErr)
 		}
-		if completedStatements > 0 && !rolledBack {
-			message := fmt.Sprintf("%d earlier statement(s) completed and may already have taken effect. Do not automatically repeat the whole script. ", completedStatements)
+		completedWork := completedStatements
+		if mysqlRoutine && completedWork > 0 && e.objectPlan.commands.Steps[0].SessionVariables {
+			// Preparing OUT bindings is connection-local and has its own cleanup.
+			// Keep the native error from the CALL when this was its only prior step.
+			completedWork--
+		}
+		if completedWork > 0 && !rolledBack {
+			message := fmt.Sprintf("%d earlier statement(s) completed and may already have taken effect. Do not automatically repeat the whole script. ", completedWork)
 			if status == "unknown" {
 				api = &APIError{"execution_unknown", message + api.Message}
 			} else {
@@ -449,6 +467,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 					}
 				}
 				if step := &o.Steps[e.objectStep]; step.Status == "sent" {
+					if status == "failed" && !maskedDiagnostic && d == dialect.PostgreSQL {
+						o.DraftPosition = definitionErrorPosition(e.objectPlan.req, failedDefinitionSQL, err)
+					}
 					step.Status = status
 					if nativeStepStatus != "" {
 						step.Status, step.Durability = nativeStepStatus, "unknown"
@@ -460,8 +481,8 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				case status == "unknown":
 					o.Outcome = "unknown"
 				case completedStatements == len(o.Steps):
-					o.Outcome = "committed"
-				case completedStatements > 0:
+					o.Outcome = objectSuccess
+				case completedWork > 0:
 					o.Outcome = "partial"
 				default:
 					o.Outcome = "failed"
@@ -993,8 +1014,8 @@ func (v *Server) run(s *session, c *console, e *execution) {
 					failure(err, &APIError{"transaction_outcome_unknown", err.Error()})
 					return
 				}
-				v.publishTransaction(s, c, e, "implicit_commit")
 				if pending {
+					v.publishTransaction(s, c, e, "implicit_commit")
 					v.update(s, e, func(x *ExecutionView) { x.Transaction.PriorCommitted = true })
 				}
 				if err := e.beginDatabaseWork(s, c); err != nil {
@@ -1116,6 +1137,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		} else {
 			result, err := c.conn.ExecContext(executionContext(e.ctx, d, e.view.ID), statement.SQL, browseArgs...)
 			if err != nil {
+				failedDefinitionSQL = statement.SQL
 				confirmedCancel = isServerCancellation(err) || driverConfirmedCancellation(d, err)
 				failure(err, safeDatabaseError(err))
 				return
@@ -1147,9 +1169,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 					step.Durability = "session"
 				case unverifiedTransaction:
 					step.Durability = "unknown"
+				case e.objectPlan.idleCalculation:
+					// A scalar calculation did not stage a database change.
 				case objectTransaction || c.manualTx != nil:
 					step.Durability = "pending"
-				default:
+				case !mysqlRoutine:
 					step.Durability = "committed"
 				}
 			})
@@ -1245,8 +1269,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if !canceled {
 			x.Status = "succeeded"
 			if x.ObjectPlan != nil {
-				x.ObjectPlan.Outcome = "committed"
-				if c.manualTx != nil {
+				x.ObjectPlan.Outcome = objectSuccess
+				if mysqlRoutine && x.Transaction == nil {
+					// Every step passed the native transaction-state check above.
+					x.Transaction = &TransactionOutcome{TransactionView: *c.transaction.Load()}
+				}
+				if c.manualTx != nil && !e.objectPlan.idleCalculation {
 					x.ObjectPlan.Outcome = "staged"
 				} else {
 					for i := range x.ObjectPlan.Steps {

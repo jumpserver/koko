@@ -484,6 +484,11 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "session_unavailable", "Session or console is unavailable")
 		return
 	}
+	if c.executionConflictLocked(false) {
+		s.mu.Unlock()
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
 	if s.activeExecutionCountLocked() >= 256 {
 		s.mu.Unlock()
 		fail(w, 429, "execution_limit", "Too many active executions; wait for pending work to finish")

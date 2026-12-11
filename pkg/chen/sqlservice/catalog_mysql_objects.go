@@ -15,11 +15,12 @@ import (
 const EventKind ObjectKind = "event"
 
 type MySQLObjectProfile struct {
-	Product  dialect.ID
-	Version  dialect.Version
-	Contract string
-	fields   map[string]bool
-	eventDDL bool
+	Product     dialect.ID
+	Version     dialect.Version
+	Contract    string
+	fields      map[string]bool
+	eventDDL    bool
+	nativeMySQL bool
 }
 
 // OceanBase embeds its own release after the MySQL compatibility version.
@@ -101,6 +102,14 @@ func ReadMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID) (
 		p.Version, _, ok = dialect.ParseMariaDBVersion(banner.Product)
 	case d == dialect.MySQL:
 		p.Version, _, ok = dialect.ParseNumericVersion(banner.Reported)
+		if ok {
+			var distribution string
+			err := conn.QueryRowContext(ctx, MySQLVersionComment.Query()).Scan(&distribution)
+			if err != nil && !versionCommentUnavailable(err) {
+				return p, err
+			}
+			p.nativeMySQL = err == nil && nativeMySQLDistribution(banner.Reported, distribution)
+		}
 	}
 	if !ok {
 		return p, nil
@@ -119,6 +128,22 @@ func ReadMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID) (
 	p.Contract = definitionFingerprint(string(p.Product) + "\x00" + banner.Product + "\x00" + strings.Join(fields, ","))
 	return p, nil
 }
+
+// A MySQL wire connection alone does not identify the server implementation.
+func nativeMySQLDistribution(version, distribution string) bool {
+	distribution = strings.ToLower(strings.TrimSpace(distribution))
+	if strings.HasPrefix(distribution, "mysql community server") || strings.HasPrefix(distribution, "mysql enterprise server") {
+		return true
+	}
+	_, suffix, ok := dialect.ParseNumericVersion(version)
+	return distribution == "homebrew" && ok && suffix == ""
+}
+
+func (p MySQLObjectProfile) native84() bool {
+	return p.nativeMySQL && p.Version.Major == 8 && p.Version.Minor == 4
+}
+
+func (p MySQLObjectProfile) triggerSourceEditor() bool { return p.native84() }
 
 func (p MySQLObjectProfile) Actions(kind ObjectKind) []string {
 	var readable bool
@@ -144,7 +169,17 @@ func (p MySQLObjectProfile) Actions(kind ObjectKind) []string {
 			return actions
 		}
 	}
-	actions = append(actions, "create", "edit", "drop")
+	actions = append(actions, "create")
+	if !(p.nativeMySQL && (kind == FunctionKind || kind == TriggerKind)) {
+		actions = append(actions, "edit")
+	}
+	actions = append(actions, "drop")
+	if p.native84() && kind.IsRoutine() && p.has("ROUTINES", "ROUTINE_COMMENT", "DEFINER", "SECURITY_TYPE", "IS_DETERMINISTIC", "SQL_DATA_ACCESS", "SQL_MODE", "CHARACTER_SET_CLIENT", "COLLATION_CONNECTION", "DATABASE_COLLATION") {
+		actions = append(actions, "editComment")
+	}
+	if p.nativeMySQL && kind.IsRoutine() || p.triggerSourceEditor() && kind == TriggerKind {
+		actions = append(actions, "sourceEditor")
+	}
 	switch kind {
 	case ProcedureKind, FunctionKind:
 		if p.has("PARAMETERS", "SPECIFIC_SCHEMA", "SPECIFIC_NAME", "ROUTINE_TYPE", "ORDINAL_POSITION", "PARAMETER_MODE", "PARAMETER_NAME", "DATA_TYPE", "DTD_IDENTIFIER") {
@@ -165,6 +200,10 @@ func (p MySQLObjectProfile) addCollections(result *CatalogCapabilities) {
 		actions := p.Actions(g.kinds[0])
 		if len(actions) == 0 {
 			continue
+		}
+		if g.name == "routine" && p.nativeMySQL {
+			// The mixed routine collection also exposes procedure-only actions.
+			actions = append(p.Actions(ProcedureKind), "procedureSourceEditor", "functionSourceEditor")
 		}
 		result.Collections[g.name] = CatalogCollection{Kinds: g.kinds, Actions: actions}
 		all = append(all, g.kinds...)

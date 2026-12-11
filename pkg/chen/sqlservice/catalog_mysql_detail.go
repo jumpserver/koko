@@ -150,6 +150,12 @@ func MySQLObjectDetail(ctx context.Context, conn *sql.Conn, d dialect.ID, ref Ob
 	// Visibility is native to each INFORMATION_SCHEMA view. In particular, seeing
 	// a routine doesn't guarantee ALTER or EXECUTE with the current active roles.
 	props["privilege_check"] = "execution"
+	if p.native84() && ref.Kind.IsRoutine() {
+		// An account can see a routine (or even its definition) without ALTER ROUTINE.
+		if !mysqlCanAlterRoutine(ctx, conn, ref) {
+			result.Actions = slices.DeleteFunc(result.Actions, func(a string) bool { return a == "editComment" || a == "edit" || a == "drop" })
+		}
+	}
 	switch ref.Kind {
 	case FunctionKind, ProcedureKind:
 		if !p.has("PARAMETERS", "SPECIFIC_SCHEMA", "SPECIFIC_NAME", "ROUTINE_TYPE", "ORDINAL_POSITION", "PARAMETER_MODE", "PARAMETER_NAME", "DATA_TYPE", "DTD_IDENTIFIER") {

@@ -110,7 +110,7 @@ func relationsFromCatalog(ctx context.Context, conn *sql.Conn, d dialect.ID, req
 	}
 	defer rows.Close()
 	for rows.Next() {
-		relation, err := scanCatalogRelation(rows)
+		relation, err := scanCatalogRelation(rows, false)
 		if err != nil {
 			return nil, err
 		}

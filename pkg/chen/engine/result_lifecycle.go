@@ -59,6 +59,22 @@ func (s *session) releaseClosedConsoleResults(c *console) {
 	}
 }
 
+// Called with session.mu, after checking the request's idempotency key.
+func (c *console) executionConflictLocked(exclusive bool) bool {
+	for _, e := range c.requests {
+		if !exclusive && !e.exclusive {
+			continue
+		}
+		e.mu.RLock()
+		active := !terminal(e.view.Status)
+		e.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
 // A completed history entry must not consume the concurrency allowance. Keep
 // its identity for idempotent retry recovery until the console/session closes.
 func (s *session) activeExecutionCountLocked() int {

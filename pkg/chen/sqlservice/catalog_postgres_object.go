@@ -149,7 +149,7 @@ func readPostgresTriggerDetail(ctx context.Context, conn *sql.Conn, q postgresOb
  'argument_count',t.tgnargs,'arguments', ARRAY(
     SELECT pg_catalog.convert_from(pg_catalog.decode(m[1],'hex'),pg_catalog.current_setting('server_encoding'))
     FROM pg_catalog.regexp_matches(pg_catalog.encode(t.tgargs,'hex'),'((?:[1-9a-f][0-9a-f]|0[1-9a-f])*)00','g') m),
- 'table_kind',c.relkind,'old_table',t.tgoldtable,'new_table',t.tgnewtable,'comment',pg_catalog.obj_description(t.oid,'pg_trigger')),
+ 'table_kind',c.relkind,'is_partition',c.relispartition,'old_table',t.tgoldtable,'new_table',t.tgnewtable,'comment',pg_catalog.obj_description(t.oid,'pg_trigger')),
  f.nspname,f.proname,f.oid ` + q.from + `
  LEFT JOIN LATERAL (SELECT n.nspname,p.proname,p.oid FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
  WHERE p.oid=t.tgfoid AND ` + postgresRoutineVisible + `) f ON true WHERE ` + q.where
@@ -173,7 +173,10 @@ func readPostgresTriggerDetail(ctx context.Context, conn *sql.Conn, q postgresOb
 	if owner {
 		result.Actions = append(result.Actions, "definition", "setState")
 		if !isClone {
-			result.Actions = append(result.Actions, "edit", "rename", "drop")
+			result.Actions = append(result.Actions, "rename", "drop")
+			if q.version >= 140000 && result.Properties["table_kind"] == "r" && result.Properties["is_partition"] == false && result.Properties["is_constraint"] == false {
+				result.Actions = append(result.Actions, "edit", "sourceEditor")
+			}
 		}
 	}
 	return nil

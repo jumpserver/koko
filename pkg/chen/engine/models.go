@@ -172,6 +172,7 @@ type execution struct {
 	cancelRequested       atomic.Bool
 	deadlineExpired       atomic.Bool
 	transactionBoundary   bool // protected by mu
+	exclusive             bool // immutable after admission
 	submitReview          bool
 	confirmWarnings       bool
 	deadlineTimer         *time.Timer

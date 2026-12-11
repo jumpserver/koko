@@ -87,6 +87,9 @@ func pgObjectDDL(ctx context.Context, conn *sql.Conn, req ObjectPlanRequest, det
 		if err != nil {
 			return ref, nil, err
 		}
+		if !editing && ref.Kind.IsRoutine() && ref.Name == "" && len(names) == 2 {
+			ref.Name = names[1]
+		}
 		if !ref.Kind.IsRoutine() || f.IsProcedure != (ref.Kind == ProcedureKind) || !slices.Equal(names, []string{ref.Schema, ref.Name}) || f.Replace != editing {
 			return ref, nil, errors.New("use the selected qualified routine and the matching CREATE or CREATE OR REPLACE action")
 		}
@@ -115,10 +118,13 @@ func pgObjectDDL(ctx context.Context, conn *sql.Conn, req ObjectPlanRequest, det
 		return ref, []ObjectStep{{SQL: req.Definition}}, nil
 	}
 	t := node.GetCreateTrigStmt()
+	if t != nil && !editing && ref.Kind == TriggerKind && ref.Name == "" && validObjectIdentifier(t.Trigname, 63) {
+		ref.Name = t.Trigname
+	}
 	if t == nil || ref.Kind != "trigger" || t.Trigname != ref.Name || t.Relation.GetSchemaname() != ref.Schema || t.Relation.GetRelname() != ref.Table || t.Relation.GetCatalogname() != "" || t.Replace && !editing {
 		return ref, nil, errors.New("use the selected trigger and its schema-qualified table")
 	}
-	if detail.Properties["is_clone"] == true {
+	if t.Isconstraint || editing && !slices.Contains(detail.Actions, "sourceEditor") {
 		return ref, nil, ErrCatalogUnsupported
 	}
 	var valid bool
@@ -143,28 +149,20 @@ func pgObjectDDL(ctx context.Context, conn *sql.Conn, req ObjectPlanRequest, det
 	}
 	// PG 14+ supports native replacement of ordinary triggers. Preserve the
 	// operator's body and quoting, adding only the missing OR REPLACE token.
-	var steps []ObjectStep
-	if version >= 140000 && !t.Isconstraint && detail.Properties["is_constraint"] == false {
-		source := req.Definition
-		if !t.Replace {
-			tokens, err := pg.Scan(source)
-			if err != nil {
-				return ref, nil, err
-			}
-			for _, token := range tokens.Tokens {
-				if token.Token == pg.Token_CREATE {
-					source = source[:token.End] + " OR REPLACE" + source[token.End:]
-					break
-				}
+	source := req.Definition
+	if !t.Replace {
+		tokens, err := pg.Scan(source)
+		if err != nil {
+			return ref, nil, err
+		}
+		for _, token := range tokens.Tokens {
+			if token.Token == pg.Token_CREATE {
+				source = source[:token.End] + " OR REPLACE" + source[token.End:]
+				break
 			}
 		}
-		steps = []ObjectStep{{SQL: source}}
-	} else {
-		if t.Replace {
-			return ref, nil, errors.New("provide a strict CREATE definition for transactional trigger replacement")
-		}
-		steps = []ObjectStep{{SQL: "DROP TRIGGER " + pgObjectTarget(ref) + " RESTRICT"}, {SQL: req.Definition}}
 	}
+	steps := []ObjectStep{{SQL: source}}
 	// Native CREATE OR REPLACE also resets tgenabled to origin (O).
 	// Restore replica/always/disabled atomically with the new definition.
 	if state, _ := detail.Properties["state"].(string); state != "O" {
@@ -307,7 +305,10 @@ func pgInvoke(ctx context.Context, conn *sql.Conn, detail ObjectDetail, args []O
 		prefix = "SELECT "
 	}
 	if detail.Ref.Kind == ProcedureKind {
-		prefix, role = "CALL ", "output_parameters"
+		prefix, role = "CALL ", ""
+		if hasOutput {
+			role = "output_parameters"
+		}
 	}
 	prefix += pgIdent(detail.Ref.Schema) + "." + pgIdent(detail.Ref.Name) + "("
 	return ObjectStep{SQL: prefix + strings.Join(displayArgs, ", ") + suffix, PolicySQL: prefix + strings.Join(policyArgs, ", ") + suffix, BoundSQL: prefix + strings.Join(sqlArgs, ", ") + suffix, Args: inputs, ResultRole: role}, nil

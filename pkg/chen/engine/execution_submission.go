@@ -13,6 +13,7 @@ import (
 // Optional fields are omitted when encoding a prepared browse or paging request,
 // preserving the original five-field request's JSON byte budget.
 type executionRequest struct {
+	Exclusive             bool   `json:"exclusive,omitempty"`
 	ConsoleMode           bool   `json:"console_mode,omitempty"`
 	TransactionAction     string `json:"transaction_action,omitempty"`
 	TransactionOnPending  string `json:"transaction_on_pending,omitempty"`
@@ -119,11 +120,16 @@ func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, r
 	}
 	if old := c.requests[req.RequestID]; old != nil {
 		s.mu.Unlock()
-		if old.objectPlan != intent.objectPlan || old.consoleMode != req.ConsoleMode || old.transactionAction != req.TransactionAction || old.transactionOnPending != req.TransactionOnPending || old.transactionRevision != req.TransactionRevision || old.confirmImplicitCommit != req.ConfirmImplicitCommit || (old.queryPage != nil) != (queryPage != nil) || (queryPage != nil && old.queryPage.fingerprint != queryPage.fingerprint) || old.planMode != req.PlanMode || old.objectPlan == nil && old.sql != req.SQL || old.submitReview != req.SubmitReview || old.confirmWarnings != req.ConfirmWarnings || (old.export != nil) != isExport || (old.export != nil && old.export.format != req.Format) || (old.browse != nil) != (browse != nil) || old.edit != nil || (browse != nil && browse.plan != nil && (old.browse == nil || old.browse.plan == nil || old.browse.plan.fingerprint != browse.plan.fingerprint)) {
+		if old.exclusive != req.Exclusive || old.objectPlan != intent.objectPlan || old.consoleMode != req.ConsoleMode || old.transactionAction != req.TransactionAction || old.transactionOnPending != req.TransactionOnPending || old.transactionRevision != req.TransactionRevision || old.confirmImplicitCommit != req.ConfirmImplicitCommit || (old.queryPage != nil) != (queryPage != nil) || (queryPage != nil && old.queryPage.fingerprint != queryPage.fingerprint) || old.planMode != req.PlanMode || old.objectPlan == nil && old.sql != req.SQL || old.submitReview != req.SubmitReview || old.confirmWarnings != req.ConfirmWarnings || (old.export != nil) != isExport || (old.export != nil && old.export.format != req.Format) || (old.browse != nil) != (browse != nil) || old.edit != nil || (browse != nil && browse.plan != nil && (old.browse == nil || old.browse.plan == nil || old.browse.plan.fingerprint != browse.plan.fingerprint)) {
 			fail(w, 409, "idempotency_conflict", "Request ID already belongs to different SQL")
 			return
 		}
 		writeJSON(w, 202, old.snapshot())
+		return
+	}
+	if c.executionConflictLocked(req.Exclusive) {
+		s.mu.Unlock()
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
 		return
 	}
 	if p := intent.objectPlan; p != nil && (p.used || time.Now().After(p.expires)) {
@@ -138,6 +144,7 @@ func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, r
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	e := &execution{view: ExecutionView{ID: newID("exe_"), ConsoleID: c.id, Status: "queued", ResultIDs: []string{}, StatementResults: []StatementResult{}, AuditStatus: "pending"}, sql: req.SQL, documentVersion: req.DocumentVersion, ctx: ctx, cancel: cancel, cancelDone: make(chan struct{}), submitReview: req.SubmitReview, confirmWarnings: req.ConfirmWarnings}
+	e.exclusive = req.Exclusive
 	e.objectPlan = intent.objectPlan
 	if e.objectPlan != nil {
 		e.view.ObjectPlan = e.objectPlan.outcome()

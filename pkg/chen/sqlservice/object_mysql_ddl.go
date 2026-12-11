@@ -7,19 +7,28 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
+var ErrMySQLProcedureCommentClearUnsupported = errors.New("MySQL cannot clear an existing procedure comment with ALTER PROCEDURE. The current comment is preserved.")
+
+var ErrMySQLFunctionCommentClearUnsupported = errors.New("MySQL cannot clear an existing function comment with ALTER FUNCTION. The current comment is preserved.")
+var ErrMySQLRoutineCommentEncoding = errors.New("The routine comment or object name cannot be represented without loss in this MySQL connection.")
+var ErrMySQLRoutineCommentTooLong = errors.New("A MySQL routine comment can contain at most 65535 UTF-8 bytes.")
+
 type mysqlDDLHeader struct {
 	verb                 string
+	name                 string
 	kind                 ObjectKind
 	replace              bool
 	definer              string
 	definerStart         int
 	verbToken, kindToken token
 	nameToken            token
+	qualifiedTable       bool
 	next                 int
 	tokens               []token
 }
@@ -102,16 +111,25 @@ func mysqlObjectHeader(sql string, ref ObjectRef, opts AnalyzeOptions) (mysqlDDL
 	}
 	h.nameToken = ts[pos]
 	db, name, next, err := mysqlObjectName(ts, pos, ref.Database)
-	if err != nil || db != ref.Database || name != ref.Name {
+	if err != nil || db != ref.Database {
 		return h, errors.New("definition identity differs from the selected object")
 	}
+	if ref.Name == "" && (ref.Kind.IsRoutine() || ref.Kind == TriggerKind) && h.verb == "CREATE" {
+		if h.replace || h.definer != "" || next != pos+3 || !validObjectName(name) || utf8.RuneCountInString(name) > 64 {
+			return h, fmt.Errorf("use a schema-qualified CREATE %s with the current account as definer", strings.ToUpper(string(ref.Kind)))
+		}
+	} else if name != ref.Name {
+		return h, errors.New("definition identity differs from the selected object")
+	}
+	h.name = name
 	h.next = next
 	if ref.Kind == TriggerKind {
 		start := next
 		for start < len(ts) && !ts[start].is("ON") {
 			start++
 		}
-		tableDB, table, _, err := mysqlObjectName(ts, start+1, ref.Database)
+		tableDB, table, end, err := mysqlObjectName(ts, start+1, ref.Database)
+		h.qualifiedTable = end == start+4
 		if err != nil || tableDB != ref.Database || table != ref.Table {
 			return h, errors.New("trigger definition targets a different table")
 		}
@@ -216,6 +234,34 @@ func mysqlPlanDDL(req ObjectPlanRequest, profile MySQLObjectProfile, opts Analyz
 		if header.verb != "CREATE" || header.replace {
 			return nil, errors.New("first creation requires a strict CREATE")
 		}
+		if profile.triggerSourceEditor() && req.Ref.Kind == TriggerKind && (header.definer != "" || header.nameToken.start == header.tokens[header.next-1].start || !header.qualifiedTable) {
+			return nil, errors.New("use a schema-qualified CREATE TRIGGER and parent table with the current account as definer")
+		}
+		if profile.nativeMySQL && req.Ref.Kind == FunctionKind && (header.definer != "" || header.nameToken.start == header.tokens[header.next-1].start) {
+			return nil, errors.New("use a schema-qualified CREATE FUNCTION with the current account as definer")
+		}
+		return []ObjectStep{{SQL: source}}, nil
+	}
+	if profile.nativeMySQL && (req.Ref.Kind == TriggerKind || req.Ref.Kind == FunctionKind && (!profile.native84() || req.Comment == nil)) {
+		return nil, ErrCatalogUnsupported
+	}
+	if profile.nativeMySQL && req.Ref.Kind.IsRoutine() {
+		// Native MySQL cannot replace a procedure body without dropping it.
+		// Only an explicit COMMENT change is admitted for an existing procedure.
+		tail := header.tokens[header.next:]
+		if len(tail) > 0 && tail[len(tail)-1].kind == ';' {
+			tail = tail[:len(tail)-1]
+		}
+		if header.verb != "ALTER" || header.definer != "" || header.replace || len(tail) != 2 || !tail[0].is("COMMENT") || tail[1].kind != 's' || !tail[1].closed {
+			return nil, errors.New("existing MySQL routine source is read-only; only its comment can be changed")
+		}
+		// MySQL accepts COMMENT '' but keeps the previous dictionary value.
+		if tail[1].value == "" && myString(detail.Properties, "routine_comment") != "" {
+			if req.Ref.Kind == FunctionKind {
+				return nil, ErrMySQLFunctionCommentClearUnsupported
+			}
+			return nil, ErrMySQLProcedureCommentClearUnsupported
+		}
 		return []ObjectStep{{SQL: source}}, nil
 	}
 	if header.verb == "ALTER" && req.Ref.Kind == TriggerKind {
@@ -291,4 +337,87 @@ func mysqlEventAlter(ref ObjectRef, def ObjectDefinition, opts AnalyzeOptions, s
 		return ObjectStep{}, errors.New("an original native event DEFINER is required")
 	}
 	return ObjectStep{SQL: fmt.Sprintf("ALTER %s EVENT %s %s", h.definer, mysqlQualified(ref), suffix)}, nil
+}
+
+// Native 8.4 ALTER ... COMMENT retains the routine's stored creation context.
+// Require full, independently consistent metadata and a lossless SQL literal.
+// Empty SQL mode is valid. Missing creation environment fields are not.
+func checkMySQLRoutineComment(env mysqlPlanContext, req ObjectPlanRequest, old ObjectDefinition, detail ObjectDetail, opts AnalyzeOptions) error {
+	if old.Status != "complete" || old.Version == "" || old.Text == "" || !utf8.ValidString(old.Text) {
+		return ErrCatalogForbidden
+	}
+	for _, key := range []string{"sql_mode", "character_set_client", "collation_connection", "database_collation"} {
+		stored, ok := old.Environment[key]
+		catalog, visible := detail.Properties[key].(string)
+		if !ok || !visible || stored != catalog || key != "sql_mode" && stored == "" {
+			return ErrCatalogForbidden
+		}
+	}
+	for _, key := range []string{"definer", "security_type", "sql_data_access", "is_deterministic", "routine_type"} {
+		if myString(detail.Properties, key) == "" {
+			return ErrCatalogForbidden
+		}
+	}
+	if _, ok := detail.Properties["routine_comment"].(string); !ok {
+		return ErrCatalogForbidden
+	}
+	if known, _ := detail.Properties["parameters_available"].(bool); !known {
+		return ErrCatalogForbidden
+	}
+	if req.Ref.Kind == FunctionKind && myString(detail.Properties, "return_type") == "" {
+		return ErrCatalogForbidden
+	}
+	// SHOW CREATE and the catalog baseline must reach this UTF-8 Go application
+	// without result-set conversion replacing existing characters.
+	switch strings.ToLower(env.ResultCharset) {
+	case "utf8", "utf8mb3", "utf8mb4":
+	default:
+		return ErrMySQLRoutineCommentEncoding
+	}
+	var comment string
+	if req.Comment != nil {
+		comment = *req.Comment
+	} else {
+		// Legacy procedure requests can supply the original single ALTER syntax.
+		h, err := mysqlObjectHeader(req.Definition, req.Ref, opts)
+		if err != nil {
+			return err
+		}
+		if h.next+1 >= len(h.tokens) || !h.tokens[h.next].is("COMMENT") || h.tokens[h.next+1].kind != 's' {
+			return ErrCatalogUnsupported
+		}
+		literal := h.tokens[h.next+1]
+		mode, err := mysql.GetSQLMode(opts.MySQLSQLMode)
+		if err != nil {
+			return err
+		}
+		if !mode.HasNoBackslashEscapesMode() {
+			for i := 1; i+1 < len(literal.text); i++ {
+				if literal.text[i] == 92 {
+					i++
+					if literal.text[i] == '0' {
+						return ErrMySQLRoutineCommentEncoding
+					}
+				}
+			}
+		}
+		comment = literal.value
+	}
+	if len(comment) > 65535 {
+		return ErrMySQLRoutineCommentTooLong
+	}
+	if !utf8.ValidString(comment) || strings.IndexFunc(comment, func(r rune) bool { return r == 0 || r > 0xffff }) >= 0 {
+		return ErrMySQLRoutineCommentEncoding
+	}
+	// Go sends SQL as UTF-8. Non-ASCII SQL needs a lossless client and
+	// connection encoding; ASCII itself is shared by MySQL client charsets.
+	if strings.IndexFunc(req.Ref.Database+req.Ref.Name+comment, func(r rune) bool { return r > 127 }) >= 0 {
+		client := strings.ToLower(env.Charset)
+		collation := strings.ToLower(env.Collation)
+		if (client != "utf8" && client != "utf8mb3" && client != "utf8mb4") ||
+			!(strings.HasPrefix(collation, "utf8_") || strings.HasPrefix(collation, "utf8mb3_") || strings.HasPrefix(collation, "utf8mb4_")) {
+			return ErrMySQLRoutineCommentEncoding
+		}
+	}
+	return nil
 }
