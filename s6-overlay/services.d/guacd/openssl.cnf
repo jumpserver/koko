@@ -1,0 +1,5 @@
+.include /etc/ssl/openssl.cnf
+
+# Keep SSH algorithms available after VNC password authentication releases its providers.
+[default_sect]
+activate = 1
