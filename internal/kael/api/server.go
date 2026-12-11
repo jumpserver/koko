@@ -73,6 +73,7 @@ func (s *Server) routes() {
 	api := s.engine.Group("/kael/api/v1")
 	api.Use(s.authorize())
 	api.GET("/bootstrap", func(c *gin.Context) { c.JSON(http.StatusOK, s.service.Bootstrap()) })
+	api.POST("/command-suggestions", s.commandSuggestions)
 	api.GET("/assistants", s.assistants)
 	api.GET("/runtime-profiles", s.assistants)
 	api.GET("/conversations", s.listConversations)
@@ -207,6 +208,21 @@ func pagination(c *gin.Context) (int, int) {
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	return offset, limit
+}
+
+func (s *Server) commandSuggestions(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
+	var request service.SuggestionRequest
+	if !s.bind(c, &request) {
+		return
+	}
+	result, err := s.service.CommandSuggestions(c.Request.Context(), principal(c), request)
+	if err != nil {
+		s.writeError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
 }
 
 func (s *Server) createConversation(c *gin.Context) {
