@@ -34,11 +34,11 @@ func TestSVNCRedeemsSelectedSSHAccount(t *testing.T) {
 						return
 					}
 					if !request.ExpireNow {
-						_, _ = w.Write([]byte(`{"protocol":"svnc","actions":[{"value":"connect"}],"account":{"username":"desktop","secret":"vnc-secret"}}`))
+						_, _ = w.Write([]byte(`{"protocol":"svnc","actions":[{"value":"connect"}],"account":{"username":"vncuser","secret":"stale-password-before-redemption"}}`))
 						return
 					}
 					w.WriteHeader(tc.code)
-					_, _ = w.Write([]byte(`{"svnc":{"ssh_username":"transport","ssh_private_key":"agent-key","vnc_port":5903}}`))
+					_, _ = w.Write([]byte(`{"account":{"username":"vncuser","secret":"test-access-password-A"},"svnc":{"ssh_username":"vncuser","vnc_password":"rFb12345","vnc_port":5903}}`))
 				default:
 					http.NotFound(w, r)
 				}
@@ -60,8 +60,8 @@ func TestSVNCRedeemsSelectedSSHAccount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if sess.SVNC == nil || sess.SVNC.SSHUsername != "transport" || sess.SVNC.SSHPrivateKey != "agent-key" || sess.SVNC.VNCPort != 5903 ||
-				sess.Account.Username != "desktop" || sess.Account.Secret != "vnc-secret" {
+			if sess.SVNC == nil || sess.SVNC.SSHUsername != "vncuser" || sess.SVNC.VNCPassword != "rFb12345" || sess.SVNC.VNCPort != 5903 ||
+				sess.Account.Username != "vncuser" || sess.Account.Secret != "test-access-password-A" {
 				t.Fatal("selected SSH account or desktop credentials do not match the token")
 			}
 		})
