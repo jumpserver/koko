@@ -203,3 +203,16 @@ func readOnlySort(args []string) bool {
 	}
 	return true
 }
+
+func SuggestionRisk(environment, command, modelRisk string) string {
+	if modelRisk == "high" {
+		return "high"
+	}
+	if environment == "linux" && modelRisk == "low" && readOnlyShell(command) {
+		return "low"
+	}
+	if modelRisk == "medium" || modelRisk == "low" {
+		return "medium"
+	}
+	return "high"
+}

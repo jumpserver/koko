@@ -14,6 +14,7 @@ import (
 )
 
 type Config struct {
+	CommandSuggestionModel string
 	CodexBinary            string
 	Name                   string
 	CoreHost               string
@@ -61,6 +62,7 @@ func Load(path string) (Config, error) {
 	}
 	dataFolder := filepath.Join(root, "data")
 	result := Config{
+		CommandSuggestionModel: strings.TrimSpace(v.GetString("COMMAND_SUGGESTION_MODEL")),
 		CodexBinary:            strings.TrimSpace(v.GetString("CODEX_BINARY")),
 		Name:                   strings.TrimSpace(v.GetString("NAME")),
 		CoreHost:               strings.TrimRight(strings.TrimSpace(v.GetString("CORE_HOST")), "/"),

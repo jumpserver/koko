@@ -69,7 +69,12 @@ func translateStore(err error) error {
 	return serviceError(Internal, "storage_failed", "storage operation failed", err)
 }
 
+type CommandRiskChecker func(context.Context, domain.Principal, string, []string) ([]string, error)
+
 type Options struct {
+	CommandRisks      CommandRiskChecker
+	ModelConfig       model.ConfigLoader
+	SuggestionModel   string
 	Store             ports.Store
 	Engine            agentruntime.Engine
 	Bus               *event.Bus
@@ -89,6 +94,9 @@ type Options struct {
 }
 
 type Service struct {
+	commandRisks       CommandRiskChecker
+	modelConfig        model.ConfigLoader
+	suggestionModel    string
 	store              ports.Store
 	engine             agentruntime.Engine
 	bus                *event.Bus
@@ -154,7 +162,7 @@ func New(options Options) (*Service, error) {
 	if options.StorageKind == "" {
 		options.StorageKind = "memory"
 	}
-	return &Service{store: options.Store, engine: options.Engine, bus: options.Bus, logger: options.Logger, instanceID: options.InstanceID, workers: options.Workers, runTimeout: options.RunTimeout, toolResultTimeout: options.ToolResultTimeout, panelLease: options.PanelLease, registrationLease: options.RegistrationLease, eventRetention: options.EventRetention, artifactDir: options.ArtifactDir, maxArtifactBytes: options.MaxArtifactBytes, capability: options.Capability, storageKind: options.StorageKind, storageDurable: options.StorageDurable, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), active: make(map[string]context.CancelFunc)}, nil
+	return &Service{commandRisks: options.CommandRisks, modelConfig: options.ModelConfig, suggestionModel: options.SuggestionModel, store: options.Store, engine: options.Engine, bus: options.Bus, logger: options.Logger, instanceID: options.InstanceID, workers: options.Workers, runTimeout: options.RunTimeout, toolResultTimeout: options.ToolResultTimeout, panelLease: options.PanelLease, registrationLease: options.RegistrationLease, eventRetention: options.EventRetention, artifactDir: options.ArtifactDir, maxArtifactBytes: options.MaxArtifactBytes, capability: options.Capability, storageKind: options.StorageKind, storageDurable: options.StorageDurable, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), active: make(map[string]context.CancelFunc)}, nil
 }
 
 func (s *Service) Start(ctx context.Context) error {
