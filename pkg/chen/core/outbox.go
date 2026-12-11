@@ -54,6 +54,21 @@ type replayRequest struct {
 
 const nativeOutboxVersion = 2
 
+// The unchanged envelope owns both legacy files while held. With the worker
+// stopped, remove only this suffix to return the record to ordinary delivery.
+const heldReplaySuffix = ".session-not-visible"
+
+func (e *envelope) isRecoveredArchiveConfirmation() bool {
+	r, f := e.Replay, e.Finish
+	if r == nil || !r.Uploaded || r.Confirmed || !r.isArchive() ||
+		f == nil || !f.Recovered || f.Connected || f.ConnectionFailed || f.SessionID != r.SessionID ||
+		e.Command != nil || e.CommandSaved || e.Lifecycle != nil || e.TicketCancel != nil {
+		return false
+	}
+	id, err := uuid.Parse(r.SessionID)
+	return err == nil && id != uuid.Nil && id.String() == r.SessionID
+}
+
 var errLegacyOutbox = errors.New("existing Chen audit data belongs to an earlier deployment. Drain its pending commands, replays and session cleanup using that deployment before reusing CHEN_STATE_DIR")
 
 type outbox struct {
@@ -225,6 +240,21 @@ func WriteAuditJSON(dir, name string, value any) error {
 	return syncDirectory(dir)
 }
 
+func (o *outbox) holdReplay(path string) error {
+	// The spool owner lock and serialized flush give us a single writer.
+	held := path + heldReplaySuffix
+	if _, err := os.Lstat(held); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return os.ErrExist
+		}
+		return err
+	}
+	if err := os.Rename(path, held); err != nil {
+		return err
+	}
+	return syncDirectory(o.dir)
+}
+
 func syncDirectory(dir string) error {
 	file, err := os.Open(dir)
 	if err != nil {
@@ -264,7 +294,20 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				continue
 			}
 		}
+		eligibleForHold := entry.isRecoveredArchiveConfirmation()
 		if err := p.deliver(ctx, &entry, config); err != nil {
+			if eligibleForHold && !entry.Replay.Confirmed {
+				// No upload or other audit work was pending. Preserve the exact
+				// legacy JSON (including omitted fields) across confirmation retries.
+				if !errors.Is(err, errRecoveredSessionNotVisible) {
+					p.report("audit_delivery_deferred")
+				} else if err := p.spool.holdReplay(path); err != nil {
+					p.report("audit_spool_checkpoint_failed")
+				} else {
+					p.report("audit_recovered_legacy_replay_held")
+				}
+				continue
+			}
 			// Successful sub-operations are checkpointed. Unknown remote outcomes
 			// may be retried when Core accepted a request but its response was lost.
 			p.spool.mu.Lock()
