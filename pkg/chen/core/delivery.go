@@ -1,11 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 	sessionreplay "github.com/jumpserver/koko/pkg/replay"
@@ -27,7 +31,11 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	}
 	var pending error
 	if e.Replay != nil && !e.Replay.Confirmed {
-		pending = p.deliverReplay(ctx, e.Replay, config)
+		send := func(r *replayRequest) error { return p.uploadReplay(r, config) }
+		if e.isRecoveredArchiveConfirmation() {
+			send = p.confirmRecoveredArchive
+		}
+		pending = p.deliverReplay(ctx, e.Replay, send)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -102,7 +110,7 @@ type replayTransfer struct {
 // SDK and object-storage uploads have no request context. A single transfer
 // stays owned until its final result is collected, even across flush timeouts.
 // A slow upload therefore neither blocks command delivery nor starts copies.
-func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest, config func() (model.TerminalConfig, error)) error {
+func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest, send func(*replayRequest) error) error {
 	transfer := p.replays.transfer
 	if transfer == nil {
 		if !p.startRequest() {
@@ -113,7 +121,7 @@ func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest,
 		go func() {
 			defer p.requests.Done()
 			defer close(transfer.done)
-			transfer.err = p.uploadReplay(&transfer.request, config)
+			transfer.err = send(&transfer.request)
 		}()
 	}
 	if transfer.request.Path != replay.Path {
@@ -164,6 +172,58 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 	}
 	replay.Confirmed = true
 	return nil
+}
+
+var errRecoveredSessionNotVisible = errors.New("recovered_session_not_visible")
+
+// FinishReplyWithSize does not expose the response status. Use the same SDK
+// client, endpoint and payload here so we can distinguish the Core error code.
+func (p *CoreProvider) confirmRecoveredArchive(r *replayRequest) error {
+	deferred := errors.New("recovered_replay_confirmation_deferred")
+	url := fmt.Sprintf(service.SessionDetailURL, r.SessionID)
+	data := map[string]any{"has_replay": true, "replay_size": r.Size}
+	var body bytes.Buffer
+	resp, err := p.client.Call(http.MethodPatch, url, data, &body)
+	if err != nil || !directCoreJSON(resp) {
+		return deferred
+	}
+	var session struct {
+		ID        string `json:"id"`
+		HasReplay bool   `json:"has_replay"`
+		Size      *int64 `json:"replay_size"`
+		Code      string `json:"code"`
+	}
+	if json.Unmarshal(body.Bytes(), &session) != nil {
+		return deferred
+	}
+	switch {
+	case resp.StatusCode == http.StatusOK && session.ID == r.SessionID && session.HasReplay &&
+		session.Size != nil && *session.Size == r.Size:
+		r.Confirmed = true
+		return nil
+	case resp.StatusCode == http.StatusNotFound && session.Code == "object_does_not_exist":
+		// Core's object lookup is scoped. Cross-check the exact UUID with
+		// the same identity; even an explicit empty page warrants only a hold.
+		var page struct {
+			Count   *int              `json:"count"`
+			Results []json.RawMessage `json:"results"`
+		}
+		filter := map[string]string{"id": r.SessionID, "limit": "1", "fields_size": "mini"}
+		resp, err := p.client.Call(http.MethodGet, service.SessionListURL, nil, &page, filter)
+		if err == nil && directCoreJSON(resp) && resp.StatusCode == http.StatusOK &&
+			page.Count != nil && *page.Count == 0 && page.Results != nil && len(page.Results) == 0 {
+			return errRecoveredSessionNotVisible
+		}
+	}
+	return deferred
+}
+
+func directCoreJSON(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil || resp.Request.Response != nil {
+		return false
+	}
+	media, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(media), "application/json")
 }
 
 // Core resolves legacy object-storage keys using the UTC session start date.
