@@ -399,6 +399,38 @@ func (r *Runtime) sessionCall(ctx context.Context, s Session, operation string, 
 	return r.core.Call(ctx, path, extra, result)
 }
 
+// Only retry the status check while the user is completing authorization.
+// Credential release and dispatch must never be replayed by this loop.
+func (r *Runtime) checkOpeningSession(ctx context.Context, info Session) (Session, error) {
+	const maxRetries = 3
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Session{}, err
+		}
+		var checked Session
+		err := r.sessionCall(ctx, info, "check", nil, &checked)
+		if err == nil {
+			return checked, nil
+		}
+		var failure *CoreError
+		if info.Status != "awaiting_approval" || attempt == maxRetries || !errors.As(err, &failure) {
+			return Session{}, err
+		}
+		switch failure.Status {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			delay := max(time.Second<<attempt, time.Duration(failure.RetryAfterMS)*time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return Session{}, ctx.Err()
+			case <-time.After(delay):
+			}
+		default:
+			return Session{}, err
+		}
+	}
+}
+
 func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr string) {
 	s.mu.Lock()
 	info := s.info
@@ -413,8 +445,8 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 		s.mu.Unlock()
 	}
 	for {
-		var checked Session
-		if err := r.sessionCall(ctx, info, "check", nil, &checked); err != nil {
+		checked, err := r.checkOpeningSession(ctx, info)
+		if err != nil {
 			fail(err)
 			return
 		}
@@ -430,6 +462,7 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 		if checked.Status != "awaiting_approval" {
 			break
 		}
+		info.Status = checked.Status
 		s.mu.Lock()
 		s.info.Status = checked.Status
 		s.mu.Unlock()

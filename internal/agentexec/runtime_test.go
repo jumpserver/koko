@@ -268,6 +268,82 @@ func TestQueueTimeoutAndExecutionBudget(t *testing.T) {
 	})
 }
 
+func TestOpenSessionRetriesOnlyApprovalCheck(t *testing.T) {
+	r := fileTestRuntime(t)
+	s := &liveSession{info: Session{ID: "session", ActionID: "connect", Status: "awaiting_approval"}}
+	if err := r.journal.PutAction(Action{ID: "connect", Kind: "connect_asset", Status: "accepted"}, "capability"); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		checks, releases := 0, 0
+		r.core = coreFunc(func(_ context.Context, path string, _ any, out any) error {
+			switch path {
+			case "sessions/session/check/":
+				checks++
+				switch checks {
+				case 1, 2, 3, 6, 7:
+					return &CoreError{Status: 503}
+				case 4:
+					return respond(out, Session{Status: "awaiting_approval"})
+				case 5:
+					return &CoreError{Status: 429, RetryAfterMS: 3000}
+				case 8:
+					return respond(out, Session{Status: "ready"})
+				}
+			case "sessions/session/credentials/":
+				releases++
+				return &CoreError{Status: 503}
+			}
+			t.Fatalf("unexpected call %s after %d status checks", path, checks)
+			return nil
+		})
+		r.openSession(t.Context(), s, "")
+		if checks != 8 || releases != 1 || s.info.AuthorizationStatus != "ready" {
+			t.Fatalf("checks=%d credential requests=%d authorization=%s", checks, releases, s.info.AuthorizationStatus)
+		}
+		// Two bursts of errors, separated by a normal 2s approval poll.
+		if elapsed := time.Since(start); elapsed != (1+2+4+2+3+2+4)*time.Second {
+			t.Fatalf("unexpected polling duration %s", elapsed)
+		}
+	})
+}
+
+func TestOpeningSessionCheckStops(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		code, calls  int
+		cancel       bool
+	}{
+		{"retry limit", "awaiting_approval", 503, 4, false},
+		{"permission denied", "awaiting_approval", 403, 1, false},
+		{"already ready", "ready", 503, 1, false},
+		{"cancelled during backoff", "awaiting_approval", 503, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				failure := &CoreError{Status: tc.code}
+				r := &Runtime{core: coreFunc(func(context.Context, string, any, any) error {
+					calls++
+					return failure
+				})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var want error = failure
+				if tc.cancel {
+					time.AfterFunc(time.Millisecond, cancel)
+					want = context.Canceled
+				}
+				_, err := r.checkOpeningSession(ctx, Session{ID: "session", Status: tc.status})
+				if !errors.Is(err, want) || calls != tc.calls {
+					t.Fatalf("got err=%v calls=%d, want err=%v calls=%d", err, calls, want, tc.calls)
+				}
+			})
+		})
+	}
+}
+
 func TestFailedConnectionPreservesBoundedHandoffSession(t *testing.T) {
 	r := fileTestRuntime(t)
 	r.core = coreFunc(func(_ context.Context, path string, _ any, out any) error {
