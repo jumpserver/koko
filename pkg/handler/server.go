@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,7 @@ import (
 func NewServer(termCfg model.TerminalConfig, jmsService *service.JMService) *Server {
 	app := Server{
 		jmsService:    jmsService,
-		vscodeClients: make(map[string]*vscodeReq),
+		vscodeClients: make(map[string][]*vscodeReq),
 	}
 	app.UpdateTerminalConfig(termCfg)
 	go app.run()
@@ -27,7 +28,7 @@ type Server struct {
 	jmsService   *service.JMService
 	sync.Mutex
 
-	vscodeClients map[string]*vscodeReq
+	vscodeClients map[string][]*vscodeReq
 }
 
 func (s *Server) run() {
@@ -53,25 +54,40 @@ func (s *Server) GetTerminalConfig() model.TerminalConfig {
 func (s *Server) getVSCodeReq(reqId string) *vscodeReq {
 	s.Lock()
 	defer s.Unlock()
-	return s.vscodeClients[reqId]
+	clients := s.vscodeClients[reqId]
+	if len(clients) == 0 {
+		return nil
+	}
+	return clients[len(clients)-1]
 }
 
 func (s *Server) addVSCodeReq(vsReq *vscodeReq) {
 	s.Lock()
 	defer s.Unlock()
-	s.vscodeClients[vsReq.reqId] = vsReq
+	// A temporary X11 registration must restore the previous client on exit.
+	var clients []*vscodeReq
+	if vsReq.forwardX11 {
+		clients = s.vscodeClients[vsReq.reqId]
+	}
+	s.vscodeClients[vsReq.reqId] = append(clients, vsReq)
 }
 
 func (s *Server) deleteVSCodeReq(vsReq *vscodeReq) {
 	s.Lock()
 	defer s.Unlock()
-	delete(s.vscodeClients, vsReq.reqId)
+	clients := slices.DeleteFunc(s.vscodeClients[vsReq.reqId], func(req *vscodeReq) bool { return req == vsReq })
+	if len(clients) == 0 {
+		delete(s.vscodeClients, vsReq.reqId)
+	} else {
+		s.vscodeClients[vsReq.reqId] = clients
+	}
 }
 
 type vscodeReq struct {
-	reqId  string
-	user   *model.User
-	client *srvconn.SSHClient
+	reqId      string
+	user       *model.User
+	client     *srvconn.SSHClient
+	forwardX11 bool
 
 	expireInfo model.ExpireInfo
 	Actions    model.Actions

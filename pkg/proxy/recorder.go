@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	gossh "golang.org/x/crypto/ssh"
 
 	storage "github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/pkg/x11"
 )
 
 type CommandRecorder struct {
@@ -230,6 +234,21 @@ type ReplyRecorder struct {
 	err        error
 	file       *os.File
 	once       sync.Once
+	stopX11    func()
+}
+
+func (r *ReplyRecorder) ForwardX11(ctx context.Context, client *gossh.Client, session *gossh.Session, input func(bool) error) error {
+	if r.err != nil {
+		return r.err
+	}
+	opts := x11.Options{OnInput: input}
+	if !r.isNullStorage() {
+		opts.VideoPath = filepath.Join(r.dir, r.SessionID+".1.part.mp4")
+		opts.FFmpegPath = config.GetConf().X11FFmpegPath
+	}
+	stop, err := x11.Forward(ctx, client, session, opts)
+	r.stopX11 = stop
+	return err
 }
 
 func (r *ReplyRecorder) isNullStorage() bool {
@@ -253,6 +272,9 @@ func (r *ReplyRecorder) Record(p []byte) {
 }
 
 func (r *ReplyRecorder) End() {
+	if r.stopX11 != nil {
+		r.stopX11()
+	}
 	if r.isNullStorage() {
 		r.recordLifecycleLog(model.ReplayUploadFailure, string(model.ReasonErrNullStorage))
 		return
@@ -263,13 +285,13 @@ func (r *ReplyRecorder) End() {
 
 func (r *ReplyRecorder) uploadReplay() {
 	dir := r.dir
-	if info, err := os.Stat(filepath.Join(dir, r.SessionID+".cast")); err == nil && info.Size() == 0 {
+	err := asciinema.PrepareReplay(dir)
+	if errors.Is(err, replay.ErrEmptyReplay) {
 		_ = os.RemoveAll(dir)
 		return
 	}
 	r.recordLifecycleLog(model.ReplayUploadStart, "")
 	var size int64
-	err := asciinema.PrepareReplay(dir)
 	if err == nil {
 		size, err = UploadCastReplay(r.jmsService, r.storage, dir)
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/handler"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/x11"
 )
 
 const (
@@ -109,6 +110,9 @@ func NewSSHServer(jmsService *service.JMService) *Server {
 			ChannelTCPIPForward:       sshHandler.HandleSSHRequest,
 			ChannelCancelTCPIPForward: sshHandler.HandleSSHRequest,
 		},
+	}
+	if cf.EnableX11Forward {
+		srv.ChannelHandlers[sshChannelSession] = x11.SessionHandler
 	}
 	return &Server{srv, sshHandler}
 }

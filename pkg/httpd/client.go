@@ -16,6 +16,7 @@ import (
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
+	"github.com/jumpserver/koko/pkg/x11"
 )
 
 const sessionReadyIdle = 500 * time.Millisecond
@@ -65,6 +66,7 @@ type Client struct {
 	inputWriteMu sync.Mutex
 	inputSources []*inputSource
 	metrics      clientMetrics
+	display      *x11.Web
 	observerMu   sync.RWMutex
 	observer     *sessiontools.TerminalObserver
 

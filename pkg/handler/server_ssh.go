@@ -30,6 +30,7 @@ import (
 	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/pkg/sshcert"
 	"github.com/jumpserver/koko/pkg/utils"
+	"github.com/jumpserver/koko/pkg/x11"
 )
 
 const ctxID = "ctxID"
@@ -373,7 +374,8 @@ func (s *Server) proxyTokenInfo(sess ssh.Session, tokenInfo *model.ConnectToken)
 	if tokenInfo.Gateway != nil {
 		gateways = []model.Gateway{*tokenInfo.Gateway}
 	}
-	enableReused := config.GetConf().ReuseConnection
+	forwardX11 := x11.FromContext(sess.Context()) != nil
+	enableReused := config.GetConf().ReuseConnection && !forwardX11
 	reusedKey := GenerateSSHTokenResueKey(tokenInfo)
 
 	var (
@@ -408,26 +410,31 @@ func (s *Server) proxyTokenInfo(sess ssh.Session, tokenInfo *model.ConnectToken)
 	// Authentication has completed (or an existing client was reused), so the
 	// ephemeral private key is no longer needed for this connection.
 	tokenInfo.ClearSSHCertificateCredential()
-	//defer sshClient.Close()
 	vsReq := &vscodeReq{
 		reqId:      ctxId,
 		user:       &tokenInfo.User,
 		client:     sshClient,
+		forwardX11: forwardX11,
 		expireInfo: tokenInfo.ExpireAt,
 		forwards:   make(map[string]net.Listener),
 	}
 
-	go func() {
-		s.addVSCodeReq(vsReq)
-		defer s.deleteVSCodeReq(vsReq)
-		<-sess.Context().Done()
+	s.addVSCodeReq(vsReq)
+	release := func() {
+		s.deleteVSCodeReq(vsReq)
 		if sshClient.KeyId != "" {
 			srvconn.ReleaseClientCacheKey(sshClient.KeyId, sshClient)
 		} else {
 			_ = sshClient.Close()
 		}
 		logger.Infof("User %s end vscode request %s", vsReq.user, sshClient)
-	}()
+	}
+	if forwardX11 {
+		// X11 reverse channels belong to this shell or exec only.
+		defer release()
+	} else {
+		context.AfterFunc(sess.Context(), release)
+	}
 	if len(sess.Command()) != 0 {
 		s.proxyAssetCommand(sess, sshClient, tokenInfo)
 		return
@@ -458,6 +465,33 @@ func (s *Server) recordSessionLifecycle(sid string, event model.LifecycleEvent, 
 	logObj := model.SessionLifecycleLog{Reason: reason}
 	if err2 := s.jmsService.RecordSessionLifecycleLog(sid, event, logObj); err2 != nil {
 		logger.Errorf("Record session %s lifecycle %s failed: %s", sid, event, err2)
+	}
+}
+
+func (s *Server) startX11(ctx context.Context, sess ssh.Session, client *srvconn.SSHClient, remote *gossh.Session,
+	info *model.Session, expires model.ExpireInfo) func() {
+	if x11.FromContext(ctx) == nil {
+		return func() {}
+	}
+	cfg, err := s.jmsService.GetTerminalConfig()
+	if err != nil {
+		logger.Warnf("Session %s: cannot get X11 replay configuration: %v", info.ID, err)
+		utils.IgnoreErrWriteString(sess.Stderr(), "X11 forwarding unavailable.\r\n")
+		return func() {}
+	}
+	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(expires)+1, 0))
+	recorder, err := proxy.NewReplayRecord(info.ID, s.jmsService, proxy.NewReplayStorage(s.jmsService, &cfg),
+		&proxy.ReplyInfo{Session: info, TimeStamp: time.Now()})
+	if err == nil {
+		err = recorder.ForwardX11(ctx, client.Client, remote, nil)
+	}
+	if err != nil {
+		logger.Warnf("Session %s: X11 forwarding unavailable: %v", info.ID, err)
+		utils.IgnoreErrWriteString(sess.Stderr(), "X11 forwarding unavailable.\r\n")
+	}
+	return func() {
+		recorder.End()
+		cancel()
 	}
 }
 
@@ -547,6 +581,7 @@ func (s *Server) proxyAssetCommand(sess ssh.Session, sshClient *srvconn.SSHClien
 		<-ctx.Done()
 		_ = goSess.Close()
 	}()
+	defer s.startX11(ctx, sess, sshClient, goSess, &respSession, tokenInfo.ExpireAt)()
 
 	// to fix this issue: https://github.com/ploxiln/fab-classic/issues/46
 	// make pty for client when client required or command is login shell
@@ -671,16 +706,13 @@ func (s *Server) proxyVscodeShell(sess ssh.Session, vsReq *vscodeReq, sshClient 
 	s.recordSessionLifecycle(respSession.ID, model.AssetConnectSuccess, "")
 	defer goSess.Close()
 	defer sshClient.ReleaseSession(goSess)
-	stdOut, err := goSess.StdoutPipe()
-	if err != nil {
-		logger.Errorf("Get SSH session StdoutPipe failed: %s", err)
-		return err
-	}
+	goSess.Stdout = sess
 	stdin, err := goSess.StdinPipe()
 	if err != nil {
 		logger.Errorf("Get SSH session StdinPipe failed: %s", err)
 		return err
 	}
+	defer s.startX11(ctx, sess, sshClient, goSess, &respSession, tokenInfo.ExpireAt)()
 	err = goSess.Shell()
 	if err != nil {
 		logger.Errorf("Get SSH session shell failed: %s", err)
@@ -691,12 +723,18 @@ func (s *Server) proxyVscodeShell(sess ssh.Session, vsReq *vscodeReq, sshClient 
 
 	go func() {
 		_, _ = io.Copy(stdin, sess)
+		if vsReq.forwardX11 {
+			_ = stdin.Close()
+		}
 		logger.Infof("User %s vscode request %s stdin end", vsReq.user, sshClient)
 	}()
-	go func() {
-		_, _ = io.Copy(sess, stdOut)
-		logger.Infof("User %s vscode request %s stdOut end", vsReq.user, sshClient)
-	}()
+	if vsReq.forwardX11 {
+		// Wait for the shell and its output, not the entire SSH transport.
+		go func() {
+			_ = goSess.Wait()
+			cancel()
+		}()
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {

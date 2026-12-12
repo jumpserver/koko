@@ -17,6 +17,7 @@ const (
 	envelopeError           byte = 0x04
 	envelopeTerminalCreate  byte = 0x06
 	envelopeTerminalClose   byte = 0x07
+	envelopeTerminalX11     byte = 0x08
 
 	envelopeHeaderSize     = 6
 	envelopeTerminalIDSize = 4
@@ -49,6 +50,7 @@ type terminalCreateEnvelope struct {
 		Rows       int    `json:"rows"`
 		Cols       int    `json:"cols"`
 		Type       string `json:"type,omitempty"`
+		X11        bool   `json:"x11,omitempty"`
 		Kubernetes struct {
 			ID        string `json:"id,omitempty"`
 			Namespace string `json:"namespace,omitempty"`
@@ -112,7 +114,7 @@ func parseTerminalEnvelopePayload(payload []byte) (uint32, []byte, error) {
 	return terminalID, payload[envelopeTerminalIDSize:], nil
 }
 
-func buildTerminalOutputEnvelope(terminalID uint32, data []byte) ([]byte, error) {
+func buildTerminalBinaryEnvelope(kind byte, terminalID uint32, data []byte) ([]byte, error) {
 	if terminalID == 0 {
 		return nil, errTerminalIDRequired
 	}
@@ -122,7 +124,7 @@ func buildTerminalOutputEnvelope(terminalID uint32, data []byte) ([]byte, error)
 	}
 	result := make([]byte, envelopeHeaderSize+payloadLength)
 	result[0] = envelopeVersion
-	result[1] = envelopeTerminalOutput
+	result[1] = kind
 	binary.BigEndian.PutUint32(result[2:envelopeHeaderSize], uint32(payloadLength))
 	binary.BigEndian.PutUint32(result[envelopeHeaderSize:envelopeHeaderSize+envelopeTerminalIDSize], terminalID)
 	copy(result[envelopeHeaderSize+envelopeTerminalIDSize:], data)
@@ -140,7 +142,9 @@ func marshalEnvelopeJSON(value any) ([]byte, error) {
 func encodeMessageEnvelope(msg *Message) ([]byte, error) {
 	switch msg.Type {
 	case TerminalBinary, TerminalK8SBinary:
-		return buildTerminalOutputEnvelope(msg.TerminalId, msg.Raw)
+		return buildTerminalBinaryEnvelope(envelopeTerminalOutput, msg.TerminalId, msg.Raw)
+	case TerminalX11:
+		return buildTerminalBinaryEnvelope(envelopeTerminalX11, msg.TerminalId, msg.Raw)
 	case ERROR, TerminalError:
 		payload, err := marshalEnvelopeJSON(errorEnvelope{
 			Code: 500, Message: firstNonEmpty(msg.Err, msg.Data),
@@ -179,12 +183,16 @@ func encodeMessageEnvelope(msg *Message) ([]byte, error) {
 
 func decodeEnvelopeMessage(frame envelope) (*Message, error) {
 	switch frame.Type {
-	case envelopeTerminalInput:
+	case envelopeTerminalInput, envelopeTerminalX11:
 		terminalID, data, err := parseTerminalEnvelopePayload(frame.Payload)
 		if err != nil {
 			return nil, err
 		}
-		return &Message{Type: TerminalBinary, TerminalId: terminalID, Raw: data}, nil
+		kind := TerminalBinary
+		if frame.Type == envelopeTerminalX11 {
+			kind = TerminalX11
+		}
+		return &Message{Type: kind, TerminalId: terminalID, Raw: data}, nil
 	case envelopeTerminalCommand:
 		var command terminalCommandEnvelope
 		if err := json.Unmarshal(frame.Payload, &command); err != nil {

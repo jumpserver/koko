@@ -14,9 +14,11 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/sessiontools"
 	"github.com/jumpserver/koko/pkg/auth"
+	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
+	"github.com/jumpserver/koko/pkg/x11"
 )
 
 var _ Handler = (*tty)(nil)
@@ -250,7 +252,7 @@ func (h *tty) handleTerminalCreate(msg *Message) {
 		h.initialed = true
 	}
 	connectInfo := TerminalConnectData{
-		Rows: request.Params.Rows, Cols: request.Params.Cols,
+		Rows: request.Params.Rows, Cols: request.Params.Cols, X11: request.Params.X11,
 	}
 	if h.ws.wsParams.TargetType == TargetTypeShare {
 		data, _ := json.Marshal(connectInfo)
@@ -360,6 +362,12 @@ func (h *tty) handleTerminalInit(
 		KubernetesId: KubernetesId, Namespace: namespace,
 		Pod: pod, Container: container, TerminalId: terminalID,
 	}
+	if connectInfo.X11 && h.supportsX11() {
+		client.display = &x11.Web{Send: func(data []byte) {
+			h.ws.SendMessage(&Message{Type: TerminalX11, TerminalId: terminalID, Raw: data})
+		}}
+		client.ctx = x11.WithWeb(ctx, client.display)
+	}
 	h.clientsMu.Lock()
 	if h.clients == nil {
 		h.clients = make(map[uint32]*Client)
@@ -388,8 +396,22 @@ func (h *tty) handleTerminalInit(
 	go h.proxy(&h.wg, client)
 }
 
+func (h *tty) supportsX11() bool {
+	return h.ws.envelopeProtocol && h.ws.ConnectToken != nil && h.ws.ConnectToken.Protocol == srvconn.ProtocolSSH &&
+		h.ws.wsParams.TargetType != TargetTypeShare && h.ws.wsParams.TargetType != TargetTypeMonitor &&
+		config.GetConf().EnableX11Forward
+}
+
+func (h *tty) WebsocketCapabilities() map[string]any {
+	return map[string]any{"x11": h.supportsX11()}
+}
+
 func (h *tty) handleTerminalMessage(msg *Message) {
 	switch msg.Type {
+	case TerminalX11:
+		if client := h.getClient(msg.TerminalId); client != nil && client.display != nil {
+			client.display.Input(msg.Raw)
+		}
 	case TerminalData, TerminalBinary:
 		data := getDataBytes(msg)
 		if client := h.getClient(msg.TerminalId); client != nil {

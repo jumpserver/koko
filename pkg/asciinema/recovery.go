@@ -29,7 +29,7 @@ func rowTime(row []byte) (float64, error) {
 	return at, nil
 }
 
-// PrepareReplay packages the session cast as a single V5 recording.
+// PrepareReplay packages the session cast and any X11 capture as a V5 replay.
 func PrepareReplay(dir string) error {
 	m := replay.Manifest{ID: filepath.Base(dir), Type: "asciicast"}
 	if _, err := replay.Load(dir); !errors.Is(err, os.ErrNotExist) {
@@ -41,6 +41,11 @@ func PrepareReplay(dir string) error {
 		return err
 	}
 	defer f.Close()
+	if s, err := f.Stat(); err != nil {
+		return err
+	} else if s.Size() == 0 {
+		return replay.PrepareVideoReplay(dir)
+	}
 	h, end, err := compressCast(f, filepath.Join(dir, m.PartName()))
 	if err != nil {
 		return err
