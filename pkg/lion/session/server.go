@@ -81,11 +81,15 @@ func ParseWidthAndHeight(ctx *gin.Context, connectToken *model.ConnectToken) (in
 
 func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, error) {
 	var transport struct {
+		Code    string        `json:"code"`
 		Account model.Account `json:"account"`
 		SVNC    *SVNCSettings `json:"svnc"`
 	}
 	connectToken, err := s.JmsService.GetConnectTokenInfo(token, false)
 	if err != nil {
+		if connectToken.Code == "svnc_invalid_credentials" {
+			return TunnelSession{}, gateway.ErrSVNCAuth
+		}
 		msg := err.Error()
 		logger.Errorf("Get connect token err: %s", err.Error())
 		if connectToken.Error != "" {
@@ -177,7 +181,11 @@ func (s *Server) CreatByToken(ctx *gin.Context, token string) (TunnelSession, er
 	default:
 		if connectToken.Protocol == TypeSVNC {
 			// Read the SSH account selected by Core when redeeming the token.
-			if _, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true); err != nil || transport.SVNC == nil || transport.Account.Username != "vncuser" || transport.Account.Secret == "" {
+			_, err = s.JmsService.WithResponse(&transport).GetConnectTokenInfo(token, true)
+			if err != nil && transport.Code == "svnc_invalid_credentials" {
+				return TunnelSession{}, gateway.ErrSVNCAuth
+			}
+			if err != nil || transport.SVNC == nil || transport.Account.Username != "vncuser" || transport.Account.Secret == "" {
 				return TunnelSession{}, fmt.Errorf("%w: SVNC token redemption failed", ErrAPIService)
 			}
 			connectToken.Account = transport.Account

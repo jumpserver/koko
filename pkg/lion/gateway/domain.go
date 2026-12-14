@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -207,7 +208,7 @@ func (d *DomainGateway) createDestinationSSHClient(ctx context.Context) (_ *goss
 		}
 		return nil, nil, err
 	}
-	client, err := newSSHClient(ctx, conn, addr, d.sshConfig(d.Destination))
+	client, err := d.newSSHClient(ctx, conn, addr, d.Destination)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -227,18 +228,23 @@ func (d *DomainGateway) createGatewaySSHClient(ctx context.Context, gateway *mod
 	if err != nil {
 		return nil, err
 	}
-	return newSSHClient(ctx, conn, addr, d.sshConfig(gateway))
+	return d.newSSHClient(ctx, conn, addr, gateway)
 }
 
-func newSSHClient(ctx context.Context, conn net.Conn, addr string, config *gossh.ClientConfig) (*gossh.Client, error) {
+func (d *DomainGateway) newSSHClient(ctx context.Context, conn net.Conn, addr string, gateway *model.Gateway) (*gossh.Client, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	clientConn, chans, reqs, err := gossh.NewClientConn(conn, addr, config)
+	clientConn, chans, reqs, err := gossh.NewClientConn(conn, addr, d.sshConfig(gateway))
 	if !stop() || ctx.Err() != nil {
 		_ = conn.Close()
 		return nil, ctx.Err()
 	}
 	if err != nil {
 		_ = conn.Close()
+		// x/crypto/ssh has no typed client authentication error. Only classify the final SVNC hop.
+		if d.SVNCPassword != nil && gateway == d.Destination &&
+			strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate,") {
+			return nil, ErrSVNCAuth
+		}
 		return nil, err
 	}
 	return gossh.NewClient(clientConn, chans, reqs), nil

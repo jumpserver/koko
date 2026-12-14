@@ -18,6 +18,7 @@ import (
 
 	glider "github.com/gliderlabs/ssh"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/lion/session"
 	"github.com/pkg/sftp"
@@ -129,6 +130,19 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				sess.Gateway = &model.Gateway{Address: "127.0.0.1", Protocols: model.Protocols{{Name: "ssh", Port: jump.Addr().(*net.TCPAddr).Port}}, Account: model.Account{BaseAccount: model.BaseAccount{Username: "test", Secret: privateKey, SecretType: model.LabelValue{Value: "ssh_key"}}}}
 			}
 			conf := guacd.NewConfiguration()
+			password := sess.Account.Secret
+			sess.Account.Secret = "incorrect-password"
+			if _, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822"); !errors.Is(err, gateway.ErrSVNCAuth) {
+				t.Fatalf("expected SVNC authentication failure, got %v", err)
+			}
+			sess.Account.Secret = password
+			if useGateway {
+				sess.Gateway.Account.Username = "wrong-user"
+				if _, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822"); err == nil || errors.Is(err, gateway.ErrSVNCAuth) {
+					t.Fatalf("expected gateway failure, got %v", err)
+				}
+				sess.Gateway.Account.Username = "test"
+			}
 			stop, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822")
 			if err != nil {
 				t.Fatal(err)

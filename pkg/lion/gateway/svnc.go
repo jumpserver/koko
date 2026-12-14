@@ -64,7 +64,7 @@ func prepareManagedDesktop(parent context.Context, client *ssh.Client, password 
 		case <-ticker.C:
 			next, err := authenticatedDesktop(client, nil, password)
 			if err != nil {
-				if errors.Is(err, errVNCAuth) {
+				if errors.Is(err, ErrSVNCAuth) {
 					return false, err
 				}
 				continue
@@ -107,7 +107,7 @@ func openConfirmedDesktop(client *ssh.Client, peer net.Conn) (io.ReadWriteCloser
 	return ch, nil
 }
 
-var errVNCAuth = errors.New("SVNC managed desktop VNC authentication failed")
+var ErrSVNCAuth = errors.New("SVNC authentication failed")
 
 func authenticatedDesktop(client *ssh.Client, peer io.ReadWriter, password string) (ssh.Channel, error) {
 	ch, requests, err := client.OpenChannel("session", nil)
@@ -190,7 +190,7 @@ func authenticateRFB(agent io.ReadWriter, peer io.ReadWriter, password string) e
 		return err
 	}
 	if result != [4]byte{} {
-		return errVNCAuth
+		return ErrSVNCAuth
 	}
 	return nil
 }
