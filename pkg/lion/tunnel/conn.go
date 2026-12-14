@@ -337,9 +337,18 @@ func (t *Connection) Run(ctx *gin.Context) (err error) {
 	activeDetectTicker := time.NewTicker(time.Minute)
 	defer activeDetectTicker.Stop()
 	latestActive := time.Now()
+	var progressCh <-chan uploadProgress
+	if t.inputFilter != nil {
+		progressCh = t.inputFilter.progress
+	}
 
 	for {
 		select {
+		case progress := <-progressCh:
+			data, _ := json.Marshal(progress)
+			if writeErr := t.SendWsMessage(NewJmsEventInstruction("upload_progress", string(data))); writeErr != nil {
+				return writeErr
+			}
 		case event, ok := <-eventChan.eventCh:
 			if !ok {
 				return nil
