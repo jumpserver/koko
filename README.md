@@ -74,6 +74,8 @@ $ make run # 3. Run; builds usql from source and sets up libghostty-vt on first 
 
 `make build` produces `build/koko`, `build/kael` and `build/usql`. WebCLI still launches usql as a separate process. When running an unpacked release, put its directory first on `PATH`; `make dev` and the container already select the bundled binary.
 
+For SSH X11 forwarding in Luna on Apple Silicon, install [XQuartz](https://www.xquartz.org/). If `Xvnc` is missing, `make dev` and `make run` download and verify the [prebuilt Xvnc archive](https://github.com/LeeEirc/xvnc/releases/download/v1.16.2-1/xvnc-darwin-arm64.tar.gz). The cache in `third_party/xvnc` survives `make clean`. Run `make xvnc` to download it ahead of time. A failed download leaves ordinary SSH available. Recording also requires FFmpeg with `x11grab` and `libx264` when enabled by Core.
+
 [usql](tools/usql/README.md) is built from the KoKo root Go module. Its source was imported from [jumpserver-dev/usql v0.2.14](https://github.com/jumpserver-dev/usql/tree/3bb1da2711c04d84a3699aed75a209621e4eef86). Use `make usql` to build it alone and `CGO_ENABLED=0 go test ./tools/usql/...` to run its tests. Source-only changes ship with KoKo; rebuild the base image when module dependencies change. No separate usql release is needed.
 
 WebCLI and WebGUI share the driver-independent [dbkit module](pkg/dbkit/README.md). Test it separately with `go -C pkg/dbkit test ./...`.

@@ -10,6 +10,16 @@ case "${KAEL_ENABLED:-true}" in
 esac
 
 export PATH="$bin_dir:$PATH"
+if [[ $OSTYPE == darwin* && -x /opt/X11/bin/twm ]]; then
+    export PATH="$PATH:/opt/X11/bin"
+    if [[ $(uname -m) == arm64 && ${ENABLE_X11_FORWARD:-true} != false ]] && ! command -v Xvnc >/dev/null; then
+        if xvnc_dir=$(./utils/setup-xvnc.sh); then
+            export PATH="$xvnc_dir:$PATH"
+        else
+            echo "Web X11 unavailable. Run make xvnc to retry." >&2
+        fi
+    fi
+fi
 if [ "$enable_kael" = true ]; then
     CGO_ENABLED=0 go build -trimpath -o "$bin_dir/kael" ./cmd/kael
 fi
