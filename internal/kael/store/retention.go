@@ -17,8 +17,8 @@ import (
 	"github.com/jumpserver/koko/internal/kael/ports"
 )
 
-// RetentionOptions bounds local JSONL history. The journal and all event files
-// count as usage; only terminal conversations are evicted.
+// RetentionOptions bounds local JSONL history for terminal conversations and
+// standalone suggestion audits. The journal and all event files count as usage.
 type RetentionOptions struct {
 	KeepDays     int
 	MaxBytes     int64
@@ -176,12 +176,48 @@ func (p *jsonlPersistence) prune(previous, next *memoryState, now time.Time, pre
 		reclaim -= p.archiveSizes[eventArchiveName(id)+".jsonl"]
 	}
 	removeConversationSubgraphs(next, removed)
+	pruneSuggestionAudits(previous, next, cutoff, reclaim)
 	result := make([]string, 0, len(removed))
 	for id := range removed {
 		result = append(result, id)
 	}
 	p.prunePending = len(removed) == 100
 	return result
+}
+
+// Suggestion audits have no conversation to expire with. Only evict records
+// from earlier transactions, so a request never loses its own audit.
+func pruneSuggestionAudits(previous, next *memoryState, cutoff time.Time, reclaim int64) {
+	var ids []string
+	for id, audit := range next.audits {
+		if audit.Action != "command_suggestions" || audit.ConversationID != "" {
+			continue
+		}
+		if _, exists := previous.audits[id]; !exists {
+			continue
+		}
+		if reclaim > 0 {
+			ids = append(ids, id)
+		} else if audit.CreatedAt.Before(cutoff) {
+			delete(next.audits, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := next.audits[ids[i]].CreatedAt, next.audits[ids[j]].CreatedAt
+		if a.Equal(b) {
+			return ids[i] < ids[j]
+		}
+		return a.Before(b)
+	})
+	for _, id := range ids {
+		audit := next.audits[id]
+		if !audit.CreatedAt.Before(cutoff) && reclaim <= 0 {
+			break
+		}
+		delete(next.audits, id)
+		// Count only the known payload bytes, excluding gob and JSON overhead.
+		reclaim -= int64(len(id) + len(audit.ID) + len(audit.SubjectHash) + len(audit.OrganizationID) + len(audit.Action) + len(audit.Summary))
+	}
 }
 
 func maxTime(a, b time.Time) time.Time {

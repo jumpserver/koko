@@ -22,7 +22,7 @@ import (
 func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.Configuration, guacdAddr string) (func(), error) {
 	settings := sess.SVNC
 	sshPort := sess.Asset.ProtocolPort(session.TypeSVNC)
-	if settings == nil || settings.SSHUsername == "" || settings.SSHPrivateKey == "" || sshPort < 1 || sshPort > 65535 || settings.VNCPort < 1 || settings.VNCPort > 65535 {
+	if settings == nil || settings.SSHUsername != "vncuser" || len(settings.VNCPassword) != 8 || sess.Account == nil || sess.Account.Username != settings.SSHUsername || sess.Account.Secret == "" || sshPort < 1 || sshPort > 65535 || settings.VNCPort < 1 || settings.VNCPort > 65535 {
 		return nil, errors.New("missing or invalid SVNC connection settings")
 	}
 	// Use the same host trust policy as a Koko SSH login. guacd's independent
@@ -60,7 +60,8 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	if allLoopback(peers) {
 		bindHost = peers[0].String()
 	}
-	vncPassword := conf.GetParameter(guacd.VNCPassword)
+	vncPassword := settings.VNCPassword
+	conf.SetParameter(guacd.VNCPassword, vncPassword)
 	desktop := &gateway.DomainGateway{
 		SVNCPassword: &vncPassword,
 		BindHost:     bindHost, OnlyPeers: peers, SelectedGateway: sess.Gateway, VerifyDestinationHostKey: verify,
@@ -69,7 +70,7 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 			Name: sess.Asset.Name, Address: sess.Asset.Address,
 			Protocols: model.Protocols{{Name: "ssh", Port: sshPort}},
 			Account: model.Account{BaseAccount: model.BaseAccount{
-				Username: settings.SSHUsername, Secret: settings.SSHPrivateKey, SecretType: model.LabelValue{Value: "ssh_key"},
+				Username: settings.SSHUsername, Secret: sess.Account.Secret, SecretType: model.LabelValue{Value: "password"},
 			}},
 		},
 	}
@@ -111,7 +112,7 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	conf.SetParameter(guacd.SftpPort, strconv.Itoa(sftpPort))
 	conf.SetParameter(guacd.SftpHostKey, fmt.Sprintf("[%s]:%d %s", sftpHost, sftpPort, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey)))))
 	conf.SetParameter(guacd.SftpUsername, settings.SSHUsername)
-	conf.SetParameter(guacd.SftpPrivateKey, settings.SSHPrivateKey)
+	conf.SetParameter(guacd.SftpPassword, sess.Account.Secret)
 	conf.SetParameter(guacd.SftpRootDirectory, "/")
 	conf.SetParameter(guacd.SftpDisableDownload, session.ConvertBoolToString(!action.EnableDownload))
 	conf.SetParameter(guacd.SftpDisableUpload, session.ConvertBoolToString(!action.EnableUpload))

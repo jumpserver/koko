@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jumpserver/koko/pkg/chen/core"
@@ -33,6 +34,57 @@ func (v *Server) consoleTransactionState(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSON(w, 200, map[string]editTxState{"state": state})
+}
+
+// Look up the original close request without sending another transaction command.
+// A negative receipt is valid only for this live manual transaction. A later
+// explicit retry must reuse the request ID and revision checked by the worker.
+func (v *Server) rollbackReceipt(w http.ResponseWriter, r *http.Request) {
+	s, c, ctx, done := v.catalogConsole(w, r)
+	if s == nil {
+		return
+	}
+	defer done()
+	query := r.URL.Query()
+	requestID := query.Get("request_id")
+	revision, err := strconv.ParseUint(query.Get("transaction_revision"), 10, 64)
+	if err != nil || revision == 0 || requestID == "" || len(requestID) > 128 {
+		fail(w, 400, "invalid_transaction_action", "A rollback request ID and original transaction revision are required")
+		return
+	}
+	if err := v.auditCatalog(ctx, s, c, "rollback-receipt"); err != nil {
+		fail(w, 503, "audit_persistence_failed", "Rollback receipt access could not be audited")
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil || s.consoles[c.id] != c || c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil || s.grant.Check() != nil {
+		s.mu.Unlock()
+		fail(w, 409, "session_unavailable", "Session or console is unavailable")
+		return
+	}
+	if e := c.requests[requestID]; e != nil {
+		s.mu.Unlock()
+		if e.transactionAction != "rollback" || e.transactionRevision != revision {
+			fail(w, 409, "idempotency_conflict", "Request ID does not match the original rollback")
+			return
+		}
+		writeJSON(w, 200, map[string]ExecutionView{"execution": e.snapshot()})
+		return
+	}
+	tx := c.transaction.Load()
+	active := c.manual && c.manualTx != nil && tx != nil && tx.Manual && tx.State == "active" && tx.Revision == revision
+	busy := c.executionConflictLocked(true)
+	s.mu.Unlock()
+	if busy {
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
+	if !active {
+		fail(w, 409, "transaction_changed", "The original active manual transaction could not be verified")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"not_received": true})
 }
 
 type TransactionView struct {

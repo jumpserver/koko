@@ -166,14 +166,15 @@ func (s *SftpFile) Close() error {
 }
 
 type SftpConn struct {
-	permAccount *model.PermAccount
-	HomeDirPath string
-	client      *sftp.Client
-	sshClient   *SSHClient
-	sshSession  *gossh.Session
-	token       *model.ConnectToken
-	isClosed    bool
-	rootDirPath string
+	permAccount       *model.PermAccount
+	HomeDirPath       string
+	client            *sftp.Client
+	sshClient         *SSHClient
+	sshSession        *gossh.Session
+	stopTerminalClose func() bool
+	token             *model.ConnectToken
+	isClosed          atomic.Bool
+	rootDirPath       string
 
 	nextExpiredTime time.Time
 	refs            atomic.Int32
@@ -253,14 +254,28 @@ const (
 	FilenamePolicySuffix  = "suffix"
 )
 
+func (s *SftpConn) interruptTransport() {
+	if s.stopTerminalClose != nil {
+		_ = s.sshSession.Close()
+	} else if s.sshClient != nil {
+		_ = s.sshClient.Close()
+	}
+}
+
 func (s *SftpConn) Close() {
+	if s.isClosed.Swap(true) {
+		return
+	}
+	if s.stopTerminalClose != nil {
+		s.stopTerminalClose()
+	}
+	s.interruptTransport()
 	if s.client != nil {
 		_ = s.client.Close()
 	}
-	if s.sshClient != nil {
-		_ = s.sshClient.Close()
+	if s.sshSession != nil {
+		s.sshClient.ReleaseSession(s.sshSession)
 	}
-	s.isClosed = true
 }
 
 func NewFakeFile(name string, isDir bool) *FakeFileInfo {

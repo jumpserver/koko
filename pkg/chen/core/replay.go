@@ -293,10 +293,17 @@ func (p *CoreProvider) recoverReplays() error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		held := strings.HasSuffix(entry.Name(), ".json"+heldReplaySuffix)
+		if entry.IsDir() || (!held && !strings.HasSuffix(entry.Name(), ".json")) {
 			continue
 		}
 		e, err := readEnvelope(filepath.Join(p.spool.dir, entry.Name()))
+		if held && (err != nil || !e.isRecoveredArchiveConfirmation()) {
+			// Keep the unreadable record for inspection. Only a valid hold owns
+			// a path; ordinary orphan recovery and unrelated audit must continue.
+			p.report("audit_held_legacy_replay_invalid")
+			continue
+		}
 		if errors.Is(err, errInvalidReplayPath) {
 			p.report("audit_spool_file_invalid")
 			continue

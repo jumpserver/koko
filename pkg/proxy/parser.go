@@ -1332,6 +1332,12 @@ func isLinux(p *model.Platform) bool {
 	return isPlatform(p, linux)
 }
 
+// IsMFAPlatform reports whether SSH logins to assets on p skip the password
+// method and authenticate with keyboard-interactive only.
+func IsMFAPlatform(p *model.Platform) bool {
+	return isPlatform(p, mfaAuth)
+}
+
 func isPlatform(p *model.Platform, platform string) bool {
 	name := strings.ToLower(p.Name)
 	os := strings.ToLower(p.BaseOs)

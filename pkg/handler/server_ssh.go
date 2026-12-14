@@ -41,7 +41,7 @@ func (s *Server) PasswordAuth(ctx ssh.Context, password string) error {
 		logger.Info("Core API disable password auth")
 		return errors.New("password auth disabled")
 	}
-	sshAuthHandler := auth.SSHPasswordAndPublicKeyAuth(s.jmsService)
+	sshAuthHandler := auth.SSHPasswordAndPublicKeyAuth(s.jmsService, s.prepareDirectSFTP)
 	return sshAuthHandler(ctx, password, "")
 }
 
@@ -52,9 +52,13 @@ func (s *Server) PublicKeyAuth(ctx ssh.Context, key ssh.PublicKey) error {
 		logger.Info("Core API disable publickey auth")
 		return errors.New("publickey auth disabled")
 	}
-	sshAuthHandler := auth.SSHPasswordAndPublicKeyAuth(s.jmsService)
+	sshAuthHandler := auth.SSHPasswordAndPublicKeyAuth(s.jmsService, s.prepareDirectSFTP)
 	value := string(gossh.MarshalAuthorizedKey(key))
 	return sshAuthHandler(ctx, "", value)
+}
+
+func (s *Server) VerifiedPublicKeyAuth(ctx ssh.Context, key gossh.PublicKey) error {
+	return auth.VerifiedPublicKeyAuth(ctx, key, s.prepareDirectSFTP)
 }
 
 func (s *Server) SFTPHandler(sess ssh.Session) {
@@ -68,6 +72,22 @@ func (s *Server) SFTPHandler(sess ssh.Session) {
 	var sftpHandler *SftpHandler
 	termConf := s.GetTerminalConfig()
 	if directRequest, ok2 := directReq.(*auth.DirectLoginAssetReq); ok2 {
+		var sharedClient []srvconn.UserSftpOption
+		cacheToken := true
+		if prepared, ok := sess.Context().Value(directSFTPKey{}).(*directSFTPConnection); ok {
+			status, err := s.jmsService.CheckTokenStatus(prepared.token.Id)
+			if err != nil || status.Code != model.CodePermOk || prepared.token.ExpireAt.IsExpired(time.Now()) {
+				_ = prepared.client.Close()
+				utils.IgnoreErrWriteString(sess.Stderr(), "SFTP authorization expired or unavailable\r\n")
+				return
+			}
+			// Only a token the client logged in with was cached before.
+			cacheToken = directRequest.IsToken()
+			request := *directRequest
+			request.ConnectToken = prepared.token
+			directRequest = &request
+			sharedClient = append(sharedClient, srvconn.WithTerminalSSHClient(sess.Context(), prepared.client))
+		}
 		directRequest, _, err := s.prepareDirectRequest(sess, currentUser, directRequest, false)
 		if err != nil {
 			logger.Errorf("Prepare direct SFTP request failed: %s", err)
@@ -80,7 +100,7 @@ func (s *Server) SFTPHandler(sess ssh.Session) {
 			utils.IgnoreErrWriteString(sess.Stderr(), userFacingErrorDetail(err)+"\r\n")
 			return
 		}
-		if directRequest.IsToken() && config.GetConf().ConnectionTokenReusable {
+		if cacheToken && directRequest.IsToken() && config.GetConf().ConnectionTokenReusable {
 			tokenInfo := directRequest.ConnectToken
 			key := cache.CreateAddrCacheKey(sess.RemoteAddr(), tokenInfo.Id)
 			// 缓存 token 信息
@@ -93,7 +113,7 @@ func (s *Server) SFTPHandler(sess ssh.Session) {
 		opts = append(opts, DirectAssets(selectedAssets))
 		opts = append(opts, DirectTerminalConf(&termConf))
 		directSrv := NewDirectHandler(sess, s.jmsService, opts...)
-		sftpHandler = directSrv.NewSFTPHandler()
+		sftpHandler = directSrv.NewSFTPHandler(sharedClient...)
 	} else {
 		sftpHandler = s.NewSftpHandler(currentUser, addr)
 	}

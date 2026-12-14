@@ -1,5 +1,4 @@
 // Package model defines provider-neutral configuration and usage values.
-// Model execution belongs exclusively to the Codex harness.
 package model
 
 import (

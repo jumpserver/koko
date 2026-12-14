@@ -38,7 +38,7 @@ services:
       start_period: 20s
 
   guacd:
-    image: jumpserver/guacd:1.4.0
+    image: ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-310c1fd49e6b
     environment:
       GUACD_LOG_LEVEL: ${GUACD_LOG_LEVEL:-debug}
     restart: always

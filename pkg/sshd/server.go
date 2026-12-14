@@ -77,7 +77,12 @@ func NewSSHServer(jmsService *service.JMService) *Server {
 		MaxSessions:      int32(cf.SshMaxSessions),
 		ServerConfigCallback: func(ctx ssh.Context) *gossh.ServerConfig {
 			cfg := DefaultSSHSrvConfig()
-			return &gossh.ServerConfig{Config: cfg}
+			return &gossh.ServerConfig{
+				Config: cfg,
+				VerifiedPublicKeyCallback: func(_ gossh.ConnMetadata, key gossh.PublicKey, perms *gossh.Permissions, _ string) (*gossh.Permissions, error) {
+					return verifiedAuthResult(ctx, perms, sshHandler.VerifiedPublicKeyAuth(ctx, key))
+				},
+			}
 		},
 		Handler:                       sshHandler.SessionHandler,
 		LocalPortForwardingCallback:   sshHandler.LocalPortForwardingPermission,
@@ -106,6 +111,32 @@ func NewSSHServer(jmsService *service.JMService) *Server {
 		},
 	}
 	return &Server{srv, sshHandler}
+}
+
+// gliderlabs adapts its own authentication callbacks, but the post-signature
+// callback belongs to x/crypto. Preserve subsequent factors across that boundary.
+func verifiedAuthResult(ctx ssh.Context, perms *gossh.Permissions, err error) (*gossh.Permissions, error) {
+	var partial *ssh.PartialSuccessError
+	if !errors.As(err, &partial) {
+		return perms, err
+	}
+	var next gossh.ServerAuthCallbacks
+	if cb := partial.Next.KeyboardInteractiveCallback; cb != nil {
+		next.KeyboardInteractiveCallback = func(_ gossh.ConnMetadata, ask gossh.KeyboardInteractiveChallenge) (*gossh.Permissions, error) {
+			return verifiedAuthResult(ctx, perms, cb(ctx, ask))
+		}
+	}
+	if cb := partial.Next.PasswordCallback; cb != nil {
+		next.PasswordCallback = func(_ gossh.ConnMetadata, pwd []byte) (*gossh.Permissions, error) {
+			return verifiedAuthResult(ctx, perms, cb(ctx, string(pwd)))
+		}
+	}
+	if cb := partial.Next.PublicKeyCallback; cb != nil {
+		next.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+			return verifiedAuthResult(ctx, perms, cb(ctx, key))
+		}
+	}
+	return nil, &gossh.PartialSuccessError{Next: next}
 }
 
 type localForwardChannelData struct {

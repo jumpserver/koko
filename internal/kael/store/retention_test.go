@@ -179,3 +179,42 @@ func TestSplitRetentionPublishesPrunedState(t *testing.T) {
 		t.Fatal("terminal retention removed Core history")
 	}
 }
+
+func TestSplitRetentionPrunesSuggestionAudits(t *testing.T) {
+	s, p, _ := retentionStore(t)
+	s.persistence = &splitPersistence{core: &corePersistence{}, terminal: p}
+	now := time.Now().UTC()
+	old := now.Add(-8 * 24 * time.Hour)
+	s.state.audits["old"] = domain.AuditRecord{ID: "old", Action: "command_suggestions", CreatedAt: old}
+	s.state.audits["recent"] = domain.AuditRecord{ID: "recent", Action: "command_suggestions", CreatedAt: now}
+	s.state.audits["other"] = domain.AuditRecord{ID: "other", Action: "artifact.created", CreatedAt: old}
+	if err := p.Commit(newMemoryState(), s.state); err != nil {
+		t.Fatal(err)
+	}
+	p.prunedAt = time.Time{}
+	if err := s.Transaction(t.Context(), func(ports.Tx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	disk, _, err := loadJournal(p.journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []*memoryState{s.state, disk} {
+		if len(state.audits) != 2 || state.audits["recent"].ID == "" || state.audits["other"].ID == "" {
+			t.Fatal("expected only the expired suggestion audit to be removed from memory and disk")
+		}
+	}
+}
+
+func TestSuggestionAuditsEvictOldestUnderPressure(t *testing.T) {
+	previous := newMemoryState()
+	now := time.Now()
+	previous.audits["recent"] = domain.AuditRecord{Action: "command_suggestions", CreatedAt: now}
+	previous.audits["old"] = domain.AuditRecord{Action: "command_suggestions", CreatedAt: now.Add(-time.Hour)}
+	next := previous.clone()
+	next.audits["new"] = domain.AuditRecord{Action: "command_suggestions"}
+	pruneSuggestionAudits(previous, next, time.Time{}, 1)
+	if _, exists := next.audits["old"]; exists || len(next.audits) != 2 {
+		t.Fatal("capacity cleanup did not remove only the oldest committed suggestion audit")
+	}
+}

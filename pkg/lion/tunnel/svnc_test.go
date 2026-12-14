@@ -18,6 +18,7 @@ import (
 
 	glider "github.com/gliderlabs/ssh"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/lion/session"
 	"github.com/pkg/sftp"
@@ -79,8 +80,14 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 		agent   bool
 	}{{agent, desktop.Addr().String(), true}, {jump, agent.Addr().String(), false}, {desktopOnly, desktop.Addr().String(), false}} {
 		srv := &glider.Server{
+			PasswordHandler: func(c glider.Context, password string) error {
+				if server.listen != jump && c.User() == "vncuser" && password == "test-access-password-A" {
+					return nil
+				}
+				return errors.New("invalid access password")
+			},
 			PublicKeyHandler: func(c glider.Context, key glider.PublicKey) error {
-				if c.User() == "test" && glider.KeysEqual(key, signer.PublicKey()) {
+				if server.listen == jump && c.User() == "test" && glider.KeysEqual(key, signer.PublicKey()) {
 					return nil
 				}
 				return errors.New("invalid test identity")
@@ -114,7 +121,8 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 	for _, useGateway := range []bool{false, true} {
 		t.Run(fmt.Sprintf("gateway=%v", useGateway), func(t *testing.T) {
 			sess := session.TunnelSession{
-				SVNC:       &session.SVNCSettings{SSHUsername: "test", SSHPrivateKey: privateKey, VNCPort: desktop.Addr().(*net.TCPAddr).Port},
+				SVNC:       &session.SVNCSettings{SSHUsername: "vncuser", VNCPassword: "rFb12345", VNCPort: desktop.Addr().(*net.TCPAddr).Port},
+				Account:    &model.Account{BaseAccount: model.BaseAccount{Username: "vncuser", Secret: "test-access-password-A"}},
 				Asset:      &model.Asset{Address: "127.0.0.1", Protocols: model.Protocols{{Name: "svnc", Port: agent.Addr().(*net.TCPAddr).Port}}},
 				ActionPerm: &session.ActionPermission{EnableDownload: true, EnableUpload: true},
 			}
@@ -122,6 +130,19 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				sess.Gateway = &model.Gateway{Address: "127.0.0.1", Protocols: model.Protocols{{Name: "ssh", Port: jump.Addr().(*net.TCPAddr).Port}}, Account: model.Account{BaseAccount: model.BaseAccount{Username: "test", Secret: privateKey, SecretType: model.LabelValue{Value: "ssh_key"}}}}
 			}
 			conf := guacd.NewConfiguration()
+			password := sess.Account.Secret
+			sess.Account.Secret = "incorrect-password"
+			if _, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822"); !errors.Is(err, gateway.ErrSVNCAuth) {
+				t.Fatalf("expected SVNC authentication failure, got %v", err)
+			}
+			sess.Account.Secret = password
+			if useGateway {
+				sess.Gateway.Account.Username = "wrong-user"
+				if _, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822"); err == nil || errors.Is(err, gateway.ErrSVNCAuth) {
+					t.Fatalf("expected gateway failure, got %v", err)
+				}
+				sess.Gateway.Account.Username = "test"
+			}
 			stop, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822")
 			if err != nil {
 				t.Fatal(err)
@@ -141,6 +162,9 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 			if _, err = io.ReadFull(c, greeting); err != nil || string(greeting) != "RFB 003.008\n" {
 				t.Fatalf("RFB greeting %q: %v", greeting, err)
 			}
+			if conf.GetParameter(guacd.VNCPassword) != "rFb12345" {
+				t.Fatal("incorrect desktop password")
+			}
 			if conf.GetParameter(guacd.EnableSftp) != "true" {
 				t.Fatal("SFTP disabled")
 			}
@@ -153,7 +177,7 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			fileAddr := net.JoinHostPort(conf.GetParameter(guacd.SftpHostname), conf.GetParameter(guacd.SftpPort))
-			sc, err := ssh.Dial("tcp", fileAddr, &ssh.ClientConfig{User: "test", Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: verify, Timeout: 3 * time.Second})
+			sc, err := ssh.Dial("tcp", fileAddr, &ssh.ClientConfig{User: conf.GetParameter(guacd.SftpUsername), Auth: []ssh.AuthMethod{ssh.Password(conf.GetParameter(guacd.SftpPassword))}, HostKeyCallback: verify, Timeout: 3 * time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +214,7 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 			agentServer.AddHostKey(jumpSigner)
 			t.Cleanup(func() { agentServer.AddHostKey(signer) })
 			if unexpected, err := ssh.Dial("tcp", fileAddr, &ssh.ClientConfig{
-				User: "test", Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: verify, Timeout: 3 * time.Second,
+				User: conf.GetParameter(guacd.SftpUsername), Auth: []ssh.AuthMethod{ssh.Password(conf.GetParameter(guacd.SftpPassword))}, HostKeyCallback: verify, Timeout: 3 * time.Second,
 			}); err == nil {
 				unexpected.Close()
 				t.Fatal("file connection accepted a different host key in the same session")

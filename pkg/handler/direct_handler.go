@@ -166,7 +166,7 @@ type DirectHandler struct {
 	selectAccount *model.PermAccount
 }
 
-func (d *DirectHandler) NewSFTPHandler() *SftpHandler {
+func (d *DirectHandler) NewSFTPHandler(extra ...srvconn.UserSftpOption) *SftpHandler {
 	addr, _, _ := net.SplitHostPort(d.sess.RemoteAddr().String())
 	opts := make([]srvconn.UserSftpOption, 0, 5)
 	opts = append(opts, srvconn.WithUser(d.opts.User))
@@ -203,7 +203,7 @@ func (d *DirectHandler) NewSFTPHandler() *SftpHandler {
 		opts = append(opts, srvconn.WithConnectToken(d.opts.tokenInfo))
 	}
 	return &SftpHandler{
-		UserSftpConn: srvconn.NewUserSftpConn(d.jmsService, opts...),
+		UserSftpConn: srvconn.NewUserSftpConn(d.jmsService, append(opts, extra...)...),
 		recorder:     proxy.GetFTPFileRecorder(d.jmsService),
 	}
 }

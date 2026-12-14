@@ -593,12 +593,13 @@ func (u *UserSftpConn) generateSubFoldersFromAssets(assets []model.PermAsset) ma
 }
 
 type userSftpOption struct {
-	connectContext context.Context
-	user           *model.User
-	RemoteAddr     string
-	loginFrom      model.LabelField
-	assets         []model.PermAsset
-	token          *model.ConnectToken
+	terminalSSHClient *SSHClient
+	connectContext    context.Context
+	user              *model.User
+	RemoteAddr        string
+	loginFrom         model.LabelField
+	assets            []model.PermAsset
+	token             *model.ConnectToken
 
 	accountUsername string
 
@@ -610,6 +611,15 @@ type UserSftpOption func(*userSftpOption)
 // WithConnectContext bounds token-based connection setup, including SFTP startup.
 func WithConnectContext(ctx context.Context) UserSftpOption {
 	return func(o *userSftpOption) { o.connectContext = ctx }
+}
+
+// WithTerminalSSHClient opens SFTP on a channel owned by the file session.
+// The terminal retains ownership of the authenticated transport.
+func WithTerminalSSHClient(ctx context.Context, client *SSHClient) UserSftpOption {
+	return func(o *userSftpOption) {
+		o.connectContext = ctx
+		o.terminalSSHClient = client
+	}
 }
 
 func WithUser(user *model.User) UserSftpOption {
@@ -680,6 +690,7 @@ func NewUserSftpConn(jmsService *service.JMService, opts ...UserSftpOption) *Use
 	}
 	if u.assetDir != nil {
 		u.assetDir.connectContext = sftpOpts.connectContext
+		u.assetDir.terminalSSHClient = sftpOpts.terminalSSHClient
 	}
 	go u.run()
 	return &u

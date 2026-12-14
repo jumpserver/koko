@@ -1428,7 +1428,7 @@ func TestAssetTUIMultiSessionShortcutMode(t *testing.T) {
 		t.Fatalf("session workspace did not keep the tab row: %q", tabs)
 	}
 	active := assetTUIMultiFooterLine(300, true, 1, footerSession, translate)
-	wantActive := "enter:Enter session · tab:Next session · d:Duplicate session · r:Reconnect session · " +
+	wantActive := "enter:Enter session · t:Switch to plain text · tab:Next session · d:Duplicate session · r:Reconnect session · " +
 		"z:Immersive mode · x:Close session · q:Close all sessions · a:Asset list · ?:View help"
 	if strings.TrimSpace(active) != wantActive {
 		t.Fatalf("active shortcut footer has an unexpected order: %q", active)
@@ -1534,7 +1534,7 @@ func TestAssetTUIMultiSessionShortcutMode(t *testing.T) {
 		}
 	}
 	rows := helpDialogRows(helpRows)
-	if len(rows) != 29 || !rows[1].separator || rows[len(rows)-1].key != "enter, esc, i" ||
+	if len(rows) != 31 || !rows[1].separator || rows[len(rows)-1].key != "enter, esc, i" ||
 		rows[len(rows)-1].description != "Enter the current session" {
 		t.Fatalf("multi-session help does not use spaced help rows: %#v", rows)
 	}

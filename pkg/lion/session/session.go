@@ -10,9 +10,9 @@ import (
 )
 
 type SVNCSettings struct {
-	SSHUsername   string `json:"ssh_username"`
-	SSHPrivateKey string `json:"ssh_private_key"`
-	VNCPort       int    `json:"vnc_port"`
+	SSHUsername string `json:"ssh_username"`
+	VNCPassword string `json:"vnc_password"`
+	VNCPort     int    `json:"vnc_port"`
 }
 
 type TunnelSession struct {
@@ -100,7 +100,15 @@ func (s TunnelSession) configurationRDP() guacd.Configuration {
 	if s.AuthInfo != nil {
 		rdpConf.Security = s.AuthInfo.ConnectOptions.RDPSecurity
 	}
-	return rdpConf.GetGuacdConfiguration()
+	conf := rdpConf.GetGuacdConfiguration()
+	if s.Platform == nil {
+		return conf
+	}
+	rdpProtocol := s.Platform.GetProtocol(rdp)
+	if loadBalanceInfo, ok := rdpProtocol.Setting["load_balance_info"].(string); ok && loadBalanceInfo != "" {
+		conf.SetParameter(guacd.RDPLoadBalanceInfo, loadBalanceInfo)
+	}
+	return conf
 }
 
 // Core issues virtual usernames in this format for Tinker login tickets.

@@ -47,16 +47,17 @@ type Permissions struct {
 	Download bool `json:"can_download"`
 }
 type SessionView struct {
-	ID               string      `json:"id"`
-	Dialect          string      `json:"dialect"`
-	Asset            string      `json:"asset"`
-	Account          string      `json:"account"`
-	Permissions      Permissions `json:"permissions"`
-	ExpiresAt        time.Time   `json:"expires_at"`
-	State            string      `json:"state"`
-	CanCancel        bool        `json:"can_cancel"`
-	StateReason      string      `json:"state_reason,omitempty"`
-	CancellationMode string      `json:"cancellation_mode,omitempty"`
+	ExclusiveExecution bool        `json:"exclusive_execution,omitempty"`
+	ID                 string      `json:"id"`
+	Dialect            string      `json:"dialect"`
+	Asset              string      `json:"asset"`
+	Account            string      `json:"account"`
+	Permissions        Permissions `json:"permissions"`
+	ExpiresAt          time.Time   `json:"expires_at"`
+	State              string      `json:"state"`
+	CanCancel          bool        `json:"can_cancel"`
+	StateReason        string      `json:"state_reason,omitempty"`
+	CancellationMode   string      `json:"cancellation_mode,omitempty"`
 }
 type ConsoleView struct {
 	Transaction *TransactionView `json:"transaction,omitempty"`
@@ -292,7 +293,19 @@ func (s *session) viewLocked() SessionView {
 	if d == dialect.Dameng || d == dialect.DB2 {
 		mode = "connection"
 	}
-	return SessionView{s.id, string(d), s.grant.AssetName, s.grant.AccountName, Permissions{p.Copy, p.Paste, p.Upload, p.Download}, s.grant.ExpiresAt, state, supportsActiveCancellation(d), reason, mode}
+	return SessionView{
+		ID:                 s.id,
+		Dialect:            string(d),
+		Asset:              s.grant.AssetName,
+		Account:            s.grant.AccountName,
+		Permissions:        Permissions{p.Copy, p.Paste, p.Upload, p.Download},
+		ExpiresAt:          s.grant.ExpiresAt,
+		State:              state,
+		CanCancel:          supportsActiveCancellation(d),
+		StateReason:        reason,
+		CancellationMode:   mode,
+		ExclusiveExecution: true,
+	}
 }
 func (s *session) emit(kind string, data any) {
 	s.mu.Lock()

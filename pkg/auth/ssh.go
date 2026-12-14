@@ -20,19 +20,22 @@ var authErr = errors.New("auth failed")
 
 type SSHAuthFunc func(ctx ssh.Context, password, publicKey string) error
 
-func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService) SSHAuthFunc {
+// FinishSSHAuth runs after every JumpServer authentication factor succeeds.
+type FinishSSHAuth func(ssh.Context, gossh.KeyboardInteractiveChallenge) error
+
+func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService, finish FinishSSHAuth) SSHAuthFunc {
 	needPasswordAuthErr := &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
 		PasswordCallback: func(ctx1 ssh.Context, pwd string) error {
-			return SSHPasswordAndPublicKeyAuth(jmsService)(ctx1, pwd, "")
+			return SSHPasswordAndPublicKeyAuth(jmsService, finish)(ctx1, pwd, "")
 		},
 	}}
 	needPublicKeyAuthErr := &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
 		PublicKeyCallback: func(ctx1 ssh.Context, pub ssh.PublicKey) error {
 			key := string(gossh.MarshalAuthorizedKey(pub))
-			return SSHPasswordAndPublicKeyAuth(jmsService)(ctx1, "", key)
+			return SSHPasswordAndPublicKeyAuth(jmsService, finish)(ctx1, "", key)
 		},
 	}}
-	return func(ctx ssh.Context, password, publicKey string) error {
+	authenticate := func(ctx ssh.Context, password, publicKey string) error {
 		if password == "" && publicKey == "" {
 			logger.Errorf("SSH conn[%s] no password and publickey", ctx.SessionID())
 			return authErr
@@ -129,8 +132,18 @@ func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService) SSHAuthFunc {
 		case authConfirmRequired, authMFARequired:
 			action = actionPartialAccepted
 			ctx.SetValue(ContextKeyAuthStatus, authStatus)
+			platformDone := false
 			res = &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{
-				KeyboardInteractiveCallback: SSHKeyboardInteractiveAuth,
+				KeyboardInteractiveCallback: func(ctx ssh.Context, ask gossh.KeyboardInteractiveChallenge) error {
+					// A retry after a failed finish must not repeat the platform check.
+					if !platformDone {
+						if err := SSHKeyboardInteractiveAuth(ctx, ask); err != nil {
+							return err
+						}
+						platformDone = true
+					}
+					return finish(ctx, ask)
+				},
 			}}
 		default:
 			action = actionFailed
@@ -147,6 +160,44 @@ func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService) SSHAuthFunc {
 			action, authMethod, username, remoteAddr)
 		return res
 	}
+	return func(ctx ssh.Context, password, publicKey string) error {
+		err := authenticate(ctx, password, publicKey)
+		if publicKey != "" {
+			// PublicKeyCallback also answers unsigned key queries, so keep its
+			// result until VerifiedPublicKeyAuth sees a valid signature.
+			var next *ssh.PartialSuccessError
+			if err != nil && !errors.As(err, &next) {
+				return err
+			}
+			ctx.SetValue(pendingPublicKeyKey{}, pendingPublicKey{key: publicKey, next: next})
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return finish(ctx, nil)
+	}
+}
+
+type pendingPublicKeyKey struct{}
+
+type pendingPublicKey struct {
+	key  string
+	next *ssh.PartialSuccessError
+}
+
+// VerifiedPublicKeyAuth completes the public key accepted last: x/crypto caches
+// a single key result, so any other key is offered to PublicKeyCallback again.
+func VerifiedPublicKeyAuth(ctx ssh.Context, key gossh.PublicKey, finish FinishSSHAuth) error {
+	pending, ok := ctx.Value(pendingPublicKeyKey{}).(pendingPublicKey)
+	if !ok || pending.key != string(gossh.MarshalAuthorizedKey(key)) {
+		return authErr
+	}
+	ctx.SetValue(pendingPublicKeyKey{}, nil)
+	if pending.next != nil {
+		return pending.next
+	}
+	return finish(ctx, nil)
 }
 
 func SSHKeyboardInteractiveAuth(ctx ssh.Context, challenger gossh.KeyboardInteractiveChallenge) error {

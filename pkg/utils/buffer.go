@@ -13,13 +13,14 @@ type SyncBuffer struct {
 
 func (s *SyncBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	if s.maxSize > 0 && s.b.Len()+len(p) > s.maxSize {
-		// Discard the write if it would exceed maxSize
-		s.mu.Unlock()
-		return len(p), nil
+	defer s.mu.Unlock()
+
+	n := len(p)
+	if s.maxSize > 0 {
+		p = p[:min(n, s.maxSize-s.b.Len())]
 	}
-	n, err := s.b.Write(p)
-	s.mu.Unlock()
+	// Consume the full write even when only its prefix is recorded.
+	_, err := s.b.Write(p)
 	return n, err
 }
 

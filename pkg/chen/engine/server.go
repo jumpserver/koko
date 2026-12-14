@@ -70,6 +70,7 @@ func (v *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/consoles", v.createConsole)
 	mux.HandleFunc("DELETE "+apiPath+"/consoles/{cid}", v.deleteConsole)
 	mux.HandleFunc("GET "+apiPath+"/consoles/{cid}/transaction-state", v.consoleTransactionState)
+	mux.HandleFunc("GET "+apiPath+"/consoles/{cid}/rollback-receipt", v.rollbackReceipt)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/executions", v.submit)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/executions/{eid}/object-recovery", v.objectRecovery)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/object-plans/preview", v.previewObjectPlan)

@@ -69,8 +69,18 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA $ns FROM PUBLIC`)
 	}
 	window := req
 	window.Schema, window.Query = "pg_catalog", "row_number"
-	if got := read(window); len(got) != 0 {
-		t.Fatalf("unexpected system window routine: %+v", got)
+	// The substring search must exclude pg_catalog.row_number(), a built-in
+	// window function. Some versions also match its ordinary support function.
+	var supportOID uint32
+	if err := conn.QueryRowContext(ctx, "SELECT COALESCE(pg_catalog.to_regprocedure('pg_catalog.window_row_number_support(internal)')::oid, 0::oid)").Scan(&supportOID); err != nil {
+		t.Fatal(err)
+	}
+	wantMatches := 0
+	if supportOID != 0 {
+		wantMatches = 1
+	}
+	if got := read(window); len(got) != wantMatches || len(got) == 1 && (got[0].OID != supportOID || got[0].Ref.Kind != FunctionKind) {
+		t.Fatalf("unexpected row_number matches, expected only the ordinary support function if present: %+v", got)
 	}
 	window.Schema, window.Query = req.Schema+"_types", "user_window"
 	if got := read(window); len(got) != 1 || got[0].Ref.Name != "user_window" || got[0].Ref.Kind != "function" {

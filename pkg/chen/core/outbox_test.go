@@ -377,3 +377,263 @@ func TestRejectLegacyOutboxAndConcurrentOwner(t *testing.T) {
 		t.Fatalf("legacy replay: %v", err)
 	}
 }
+
+func TestRecoveredArchiveConfirmationEligibility(t *testing.T) {
+	const id = "246ad002-9e79-4e07-ad48-51927bda72d5"
+	for name, change := range map[string]func(*envelope){
+		"eligible":        nil,
+		"V5":              func(e *envelope) { e.Replay.Path = "session_recordings/2026-12-01/" + id },
+		"live close":      func(e *envelope) { e.Finish.Recovered = false },
+		"command":         func(e *envelope) { e.Command = &model.Command{SessionID: id} },
+		"lifecycle":       func(e *envelope) { e.Lifecycle = &lifecycleRequest{SessionID: id} },
+		"ticket":          func(e *envelope) { e.TicketCancel = &model.ReqInfo{} },
+		"another finish":  func(e *envelope) { e.Finish.SessionID = "other" },
+		"awaiting upload": func(e *envelope) { e.Replay.Uploaded = false },
+		"confirmed":       func(e *envelope) { e.Replay.Confirmed = true },
+		"noncanonical ID": func(e *envelope) {
+			const short = "246ad0029e794e07ad4851927bda72d5"
+			e.Replay.SessionID, e.Replay.Path, e.Finish.SessionID = short, short+".cast.gz", short
+		},
+	} {
+		e := envelope{
+			Replay: &replayRequest{SessionID: id, Path: id + ".cast.gz", Uploaded: true},
+			Finish: &finishRequest{SessionID: id, Recovered: true},
+		}
+		if change != nil {
+			change(&e)
+		}
+		if e.isRecoveredArchiveConfirmation() != (change == nil) {
+			t.Errorf("%s: incorrect hold eligibility", name)
+		}
+	}
+}
+
+func TestRecoveredLegacyReplayHoldAndResume(t *testing.T) {
+	const id = "246ad002-9e79-4e07-ad48-51927bda72d5"
+	const missing = `{"code":"object_does_not_exist"}`
+	const empty = `{"count":0,"results":[]}`
+	const present = `{"count":1,"results":[{"id":"` + id + `"}]}`
+	const missingSize = `{"id":"` + id + `","has_replay":true}`
+	replies := []struct {
+		name        string
+		patchStatus int
+		patchBody   string
+		listStatus  int
+		listBody    string
+	}{
+		{"temporary failure", 503, "{}", 0, ""},
+		{"bare 404", 404, "{}", 0, ""},
+		{"forbidden", 403, missing, 0, ""},
+		{"unverified 200", 200, "{}", 0, ""},
+		{"missing replay size", 200, missingSize, 0, ""},
+		{"wrong replay size", 200, `{"id":"` + id + `","has_replay":true,"replay_size":1}`, 0, ""},
+		{"lookup failed", 404, missing, 503, "{}"},
+		{"session visible", 404, missing, 200, present},
+		{"incomplete lookup", 404, missing, 200, `{"results":[]}`},
+		{"null results", 404, missing, 200, `{"count":0,"results":null}`},
+		{"absent", 404, missing, 200, empty},
+		{"confirmed", 200, "", 0, ""},
+	}
+	var stage, uploads, patches, lookups, finishes, commands atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := replies[stage.Load()]
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Test-Component") != "replay-test" {
+			t.Error("request did not use the configured component client")
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == service.TerminalConfigURL:
+		case r.Method == http.MethodPost && r.URL.Path == service.SessionListURL+id+"/replay/":
+			uploads.Add(1)
+		case r.Method == http.MethodPost && r.URL.Path == service.SessionCommandURL:
+			commands.Add(1)
+		case r.Method == http.MethodPatch && r.URL.Path == service.SessionListURL+id+"/":
+			if r.URL.Query().Get("is_finished") == "false" {
+				finishes.Add(1)
+				break
+			}
+			patches.Add(1)
+			var ack struct {
+				ID        string `json:"id"`
+				HasReplay bool   `json:"has_replay"`
+				Size      int64  `json:"replay_size"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil || !ack.HasReplay || ack.Size <= 1 {
+				t.Errorf("unexpected replay confirmation: %+v, %v", ack, err)
+			}
+			if reply.name == "confirmed" {
+				ack.ID = id
+				_ = json.NewEncoder(w).Encode(ack)
+				return
+			}
+			w.WriteHeader(reply.patchStatus)
+			_, _ = io.WriteString(w, reply.patchBody)
+			return
+		case r.Method == http.MethodGet && r.URL.Path == service.SessionListURL:
+			lookups.Add(1)
+			q := r.URL.Query()
+			if q.Get("id") != id || q.Get("limit") != "1" || q.Get("fields_size") != "mini" || reply.listStatus == 0 {
+				t.Errorf("%s: unexpected lookup %s", reply.name, r.URL)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(reply.listStatus)
+			_, _ = io.WriteString(w, reply.listBody)
+			return
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetHeader("X-Test-Component", "replay-test")
+	diagnostics := map[string]int{}
+	options := Options{SpoolDir: t.TempDir(), OnError: func(err error) { diagnostics[err.Error()]++ }}
+	p, err := NewCoreProvider(client, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.spool.close() }()
+
+	source := filepath.Join(p.replays.legacyDir, id+".cast")
+	const journal = "{\"version\":2,\"timestamp\":123}\n[1,\"o\",\"1\"]\n"
+	if err := os.WriteFile(source, []byte(journal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.recoverReplays(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("recovery entries %v: %v", files, err)
+	}
+	active, held := files[0], files[0]+".session-not-visible"
+	archive, err := os.ReadFile(source + ".gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy []byte
+	checkPending := func(path string) {
+		t.Helper()
+		e, err := readEnvelope(path)
+		if err != nil || e.Replay == nil || !e.Replay.Uploaded || e.Replay.Confirmed || e.Replay.Size != int64(len(archive)) ||
+			e.Finish == nil || !e.Finish.Recovered || e.Finish.SessionID != id {
+			t.Fatalf("expected an uploaded, unconfirmed recovery at %s: %+v, %v", path, e, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, legacy) {
+			t.Fatalf("legacy checkpoint bytes changed: %v", err)
+		}
+		plain, err := os.ReadFile(source)
+		if err != nil || string(plain) != journal {
+			t.Fatalf("journal changed: %v", err)
+		}
+		got, err := os.ReadFile(source + ".gz")
+		if err != nil || !bytes.Equal(got, archive) {
+			t.Fatalf("archive changed: %v", err)
+		}
+	}
+	absent := func(path string) {
+		t.Helper()
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be absent, got %v", path, err)
+		}
+	}
+	if err := p.spool.put(envelope{Command: &model.Command{SessionID: "other", RiskLevel: model.NormalLevel}}); err != nil {
+		t.Fatal(err)
+	}
+	// The first flush uploads the cast and persists its size before confirmation.
+	p.flush(t.Context())
+	checkpoint, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Earlier queues recorded the session ID without an explicit archive path.
+	legacy = bytes.Replace(checkpoint, []byte(`,"path":"`+id+`.cast.gz"`), nil, 1)
+	if bytes.Equal(legacy, checkpoint) {
+		t.Fatal("missing path in checkpoint fixture")
+	}
+	if err := os.WriteFile(active, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkPending(active)
+	for i, reply := range replies[1 : len(replies)-2] {
+		stage.Store(int32(i + 1))
+		before := lookups.Load()
+		p.flush(t.Context())
+		checkPending(active)
+		absent(held)
+		var want int32
+		if reply.listStatus != 0 {
+			want = 1
+		}
+		if lookups.Load()-before != want {
+			t.Fatalf("%s: unexpected lookup count", reply.name)
+		}
+	}
+	if uploads.Load() != 1 || finishes.Load() != 0 || commands.Load() != 1 {
+		t.Fatalf("uploads=%d finishes=%d independent commands=%d", uploads.Load(), finishes.Load(), commands.Load())
+	}
+
+	clear(diagnostics)
+	stage.Store(int32(len(replies) - 2))
+	if err := os.WriteFile(held, []byte("prior marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.flush(t.Context())
+	checkPending(active)
+	if len(diagnostics) != 1 || diagnostics["audit_spool_checkpoint_failed"] != 1 {
+		t.Fatalf("unexpected collision diagnostic: %v", diagnostics)
+	}
+	if data, err := os.ReadFile(held); err != nil || string(data) != "prior marker" {
+		t.Fatalf("existing marker overwritten: %q, %v", data, err)
+	}
+	if err := os.Remove(held); err != nil {
+		t.Fatal(err)
+	}
+	p.flush(t.Context())
+	checkPending(held)
+	absent(active)
+	if err := p.spool.close(); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(options.SpoolDir, "unrelated.json.session-not-visible")
+	if err := os.WriteFile(bad, []byte("unreadable checkpoint"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewCoreProvider(client, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p = restarted
+	if err := p.spool.put(envelope{Command: &model.Command{SessionID: "after-restart", RiskLevel: model.NormalLevel}}); err != nil {
+		t.Fatal(err)
+	}
+	before := patches.Load()
+	p.flush(t.Context())
+	if files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json")); err != nil || len(files) != 0 || patches.Load() != before {
+		t.Fatalf("restart requeued held replay: %v, %v", files, err)
+	}
+	checkPending(held)
+	if data, err := os.ReadFile(bad); err != nil || string(data) != "unreadable checkpoint" || commands.Load() != 2 {
+		t.Fatalf("restart altered unrelated checkpoint or blocked commands: %v, commands=%d", err, commands.Load())
+	}
+	if err := os.Rename(held, active); err != nil {
+		t.Fatal(err)
+	}
+	stage.Store(int32(len(replies) - 1))
+	p.flush(t.Context())
+	absent(source)
+	absent(source + ".gz")
+	absent(active)
+	absent(held)
+	if len(diagnostics) != 3 || diagnostics["audit_recovered_legacy_replay_held"] != 1 || diagnostics["audit_held_legacy_replay_invalid"] != 1 {
+		t.Fatalf("unexpected hold or restart diagnostics: %v", diagnostics)
+	}
+	if uploads.Load() != 1 || finishes.Load() != 1 || patches.Load() != before+1 {
+		t.Fatalf("restored delivery: uploads=%d finishes=%d patches=%d", uploads.Load(), finishes.Load(), patches.Load()-before)
+	}
+}

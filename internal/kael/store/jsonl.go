@@ -34,6 +34,11 @@ const (
 
 var errJournalRecordTooLarge = errors.New("JSONL store transaction exceeds its size limit")
 
+type journalOverflow struct{ excess int }
+
+func (e *journalOverflow) Error() string { return errJournalRecordTooLarge.Error() }
+func (e *journalOverflow) Unwrap() error { return errJournalRecordTooLarge }
+
 type statePersistence interface {
 	Commit(previous, next *memoryState) error
 	Close() error
@@ -321,8 +326,8 @@ func encodeJournalRecord(payload journalPayload) ([]byte, error) {
 	if err := gob.NewEncoder(&encoded).Encode(payload); err != nil {
 		return nil, fmt.Errorf("encode JSONL store record: %w", err)
 	}
-	if encoded.Len() > maxJournalRecordBytes/2 {
-		return nil, errJournalRecordTooLarge
+	if excess := encoded.Len() - maxJournalRecordBytes/2; excess > 0 {
+		return nil, &journalOverflow{excess: excess}
 	}
 	digest := sha256.Sum256(encoded.Bytes())
 	record := journalRecord{Version: journalVersion, CreatedAt: time.Now().UTC(), Payload: base64.StdEncoding.EncodeToString(encoded.Bytes()), Checksum: hex.EncodeToString(digest[:])}
@@ -378,7 +383,11 @@ func (p *jsonlPersistence) Commit(previous, next *memoryState) error {
 		p.reclaiming = false
 	}
 	pressure := p.reclaiming
-	reclaim := max(p.diskBytes+archiveBytes-p.retention.MaxBytes/10*8, p.retention.MinFreeBytes+archiveBytes+reserve-free)
+	var reclaim int64
+	if pressure {
+		reclaim = max(p.diskBytes+archiveBytes-p.retention.MaxBytes/10*8, p.retention.MinFreeBytes+archiveBytes+reserve-free)
+	}
+	auditCount := len(next.audits)
 	removed := p.prune(previous, next, now, pressure, reclaim)
 	if len(removed) > 0 {
 		delta = diffPersistentState(previous, next)
@@ -387,7 +396,8 @@ func (p *jsonlPersistence) Commit(previous, next *memoryState) error {
 			return err
 		}
 	}
-	snapshot := len(removed) > 0 || p.size >= compactJournalBytes || p.records >= compactJournalRecords || pressure && now.Sub(p.compactedAt) >= time.Minute
+	pruned := len(removed) > 0 || len(next.audits) < auditCount
+	snapshot := pruned || p.size >= compactJournalBytes || p.records >= compactJournalRecords || pressure && now.Sub(p.compactedAt) >= time.Minute
 	if delta.empty() && !snapshot {
 		return nil
 	}
@@ -397,6 +407,15 @@ func (p *jsonlPersistence) Commit(previous, next *memoryState) error {
 		payload = journalPayload{Snapshot: &state}
 	}
 	line, err := encodeJournalRecord(payload)
+	// A snapshot can hit its record limit before the disk quota is reached.
+	var overflow *journalOverflow
+	if snapshot && errors.As(err, &overflow) {
+		pruneSuggestionAudits(previous, next, time.Time{}, int64(overflow.excess))
+		if len(next.audits) < len(payload.Snapshot.Audits) {
+			payload.Snapshot.Audits = next.audits
+			line, err = encodeJournalRecord(payload)
+		}
+	}
 	if err != nil {
 		return err
 	}

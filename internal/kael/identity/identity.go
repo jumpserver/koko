@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -235,3 +237,30 @@ func normalizeOrigin(value string) string {
 }
 
 func firstForwarded(value string) string { return strings.TrimSpace(strings.Split(value, ",")[0]) }
+
+func (a *CoreAuthenticator) CommandRisks(ctx context.Context, principal domain.Principal, sessionID string, commands []string) ([]string, error) {
+	body, err := json.Marshal(map[string][]string{"commands": commands})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.BaseURL+"/api/v1/terminal/sessions/"+url.PathEscape(sessionID)+"/command-risks/", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-JMS-ORG", principal.OrganizationID)
+	if err = CoreCredentialsFromContext(ctx).Apply(req); err != nil {
+		return nil, err
+	}
+	resp, err := a.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("check command filters: HTTP %d", resp.StatusCode)
+	}
+	var result []string
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&result)
+	return result, err
+}
