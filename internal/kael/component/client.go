@@ -269,12 +269,27 @@ func (c *Client) ModelConfig(ctx context.Context) (kaelmodel.Config, error) {
 	if err := ctx.Err(); err != nil {
 		return kaelmodel.Config{}, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var value terminalConfig
-	response, err := c.client.Get(terminalConfigPath, &value)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.coreURL+terminalConfigPath, nil)
 	if err != nil {
-		return kaelmodel.Config{}, responseError("load model configuration from TerminalConfig", response, err)
+		return kaelmodel.Config{}, err
+	}
+	request.Header.Set("X-JMS-ORG", "ROOT")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "application/json")
+	if err = (&httplib.SigAuth{KeyID: c.accessKeyID, SecretID: c.accessKeySecret}).Sign(request); err != nil {
+		return kaelmodel.Config{}, err
+	}
+	response, err := c.openAPIClient.Do(request)
+	if err != nil {
+		return kaelmodel.Config{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return kaelmodel.Config{}, fmt.Errorf("load TerminalConfig: HTTP %d", response.StatusCode)
+	}
+	var value terminalConfig
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&value); err != nil {
+		return kaelmodel.Config{}, err
 	}
 	return modelConfig(value)
 }

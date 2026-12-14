@@ -18,8 +18,14 @@ func (p *splitPersistence) Commit(previous, next *memoryState) error {
 	audit := auditChanges(previous, next)
 	previousTerminal := terminalPersistableState(previous)
 	nextTerminal := terminalPersistableState(next)
+	auditCount := len(nextTerminal.audits)
 	if err := p.terminal.Commit(previousTerminal, nextTerminal); err != nil {
 		return fmt.Errorf("persist Terminal AI runtime state: %w", err)
+	}
+	if len(nextTerminal.audits) < auditCount {
+		for _, id := range removedKeys(previousTerminal.audits, nextTerminal.audits) {
+			delete(next.audits, id)
+		}
 	}
 	removed := make(map[string]struct{})
 	for id, conversation := range next.conversations {
