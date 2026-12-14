@@ -99,7 +99,7 @@ func TestManagedSVNCLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if _, err := prepareManagedDesktop(t.Context(), client, "wrong"); !errors.Is(err, errVNCAuth) {
+	if _, err := prepareManagedDesktop(t.Context(), client, "wrong"); !errors.Is(err, ErrSVNCAuth) {
 		t.Fatalf("invalid VNC credentials: %v", err)
 	}
 	if _, err := prepareManagedDesktop(t.Context(), client, "testpass"); err == nil || submissions.Load() != 0 {

@@ -9,15 +9,20 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/pkg/lion/gateway"
 )
 
 func TestSVNCRedeemsSelectedSSHAccount(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		code int
+		name    string
+		code    int
+		redeem  bool
+		wantErr error
 	}{
-		{"authorized", http.StatusOK},
-		{"denied", http.StatusForbidden},
+		{"authorized", http.StatusOK, false, nil},
+		{"denied", http.StatusForbidden, false, ErrAPIService},
+		{"invalid credentials on inspection", http.StatusBadRequest, false, gateway.ErrSVNCAuth},
+		{"invalid credentials on redemption", http.StatusBadRequest, true, gateway.ErrSVNCAuth},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +36,11 @@ func TestSVNCRedeemsSelectedSSHAccount(t *testing.T) {
 					}
 					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 						t.Error(err)
+						return
+					}
+					if tc.code == http.StatusBadRequest && request.ExpireNow == tc.redeem {
+						w.WriteHeader(tc.code)
+						_, _ = w.Write([]byte(`{"code":"svnc_invalid_credentials","detail":"invalid account"}`))
 						return
 					}
 					if !request.ExpireNow {
@@ -51,9 +61,9 @@ func TestSVNCRedeemsSelectedSSHAccount(t *testing.T) {
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
 			sess, err := (&Server{JmsService: jms}).CreatByToken(ctx, "test-token")
-			if tc.code != http.StatusOK {
-				if !errors.Is(err, ErrAPIService) {
-					t.Fatalf("expected redemption failure, got %v", err)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected %v, got %v", tc.wantErr, err)
 				}
 				return
 			}

@@ -5,8 +5,20 @@ import (
 	"io"
 	"testing"
 
+	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 )
+
+func TestSVNCConnectionError(t *testing.T) {
+	for _, fallback := range []JMSGuacamoleError{ErrAPIFailed, ErrGatewayFailed} {
+		if got := connectionError(gateway.ErrSVNCAuth, fallback); got.code != 769 {
+			t.Fatalf("expected authentication error, got %v", got)
+		}
+		if got := connectionError(io.EOF, fallback); got != fallback {
+			t.Fatalf("expected %v, got %v", fallback, got)
+		}
+	}
+}
 
 func TestGuacdErrorInstruction(t *testing.T) {
 	for _, tc := range []struct {

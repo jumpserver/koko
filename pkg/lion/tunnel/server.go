@@ -124,7 +124,7 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 	tunnelSession, err := g.SessionService.CreatByToken(ctx, tokenId)
 	if err != nil {
 		logger.Errorf("Create token session err: %+v", err)
-		errIns := NewJMSGuacamoleError(1006, err.Error())
+		errIns := connectionError(err, NewJMSGuacamoleError(1006, err.Error()))
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 		return
 	}
@@ -212,7 +212,8 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 		}
 		if err = forwardErr; err != nil {
 			logger.Errorf("Start domain gateway err: %+v", err)
-			_ = ws.WriteMessage(websocket.TextMessage, []byte(ErrGatewayFailed.String()))
+			errIns := connectionError(err, ErrGatewayFailed)
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 			if err = tunnelSession.ConnectedFailedCallback(err); err != nil {
 				logger.Errorf("Update session connect status failed %+v", err)
 			}
