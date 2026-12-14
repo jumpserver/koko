@@ -162,7 +162,10 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 		return
 	}
-	p, _ := json.Marshal(tunnelSession)
+	p, _ := json.Marshal(struct {
+		session.TunnelSession
+		UploadProgress bool `json:"upload_progress"`
+	}{tunnelSession, true})
 	ins := NewJmsEventInstruction("session", string(p))
 	if err = ws.WriteMessage(websocket.TextMessage, []byte(ins.String())); err != nil {
 		logger.Errorf("Write session message err: %+v", err)
@@ -275,8 +278,10 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 		streams:          map[string]OutStreamResource{},
 	}
 	inputFilter := InputStreamInterceptingFilter{
-		tunnel:  &conn,
-		streams: map[string]*InputStreamResource{},
+		write:    conn.WriteTunnelMessage,
+		done:     conn.done,
+		streams:  make(map[string]chan error),
+		progress: make(chan uploadProgress, 1),
 	}
 	conn.outputFilter = &outFilter
 	conn.inputFilter = &inputFilter
@@ -303,6 +308,7 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 
 	}()
 	_ = conn.Run(ctx)
+	close(conn.done)
 	g.Cache.Delete(&conn)
 	if err = tunnelSession.DisConnectedCallback(); err != nil {
 		logger.Errorf("Session DisConnectedCallback err: %+v", err)
@@ -396,8 +402,12 @@ func (g *GuacamoleTunnelServer) UploadFile(ctx *gin.Context) {
 			ctx.JSON(http.StatusBadRequest, ErrorResponse(err))
 			return
 		}
+		files := form.File["file"]
+		if len(files) != 1 {
+			ctx.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
 		logger.Infof("User %s upload file %s", user, filename)
-		recorder := proxy.GetFTPFileRecorder(g.JmsService)
 		fileLog := model.FTPLog{
 			ID:         common.UUID(),
 			User:       tun.Sess.User.String(),
@@ -410,32 +420,27 @@ func (g *GuacamoleTunnelServer) UploadFile(ctx *gin.Context) {
 			DateStart:  common.NewNowUTCTime(),
 			Session:    tun.Sess.ID,
 		}
-		files := form.File["file"]
-		for _, file := range files {
-			fdReader, err := file.Open()
-			if err != nil {
-				return
-			}
-			stream := InputStreamResource{
-				streamIndex: index,
-				reader:      fdReader,
-				done:        make(chan struct{}),
-			}
-			tun.inputFilter.addInputStream(&stream)
-			stream.Wait()
-			if err := stream.WaitErr(); err != nil {
-				logger.Errorf("Session[%s] upload file %s err: %s", tun, filename, err)
-				g.SessionService.AuditFileOperation(fileLog)
-				continue
-			}
-			logger.Infof("Session[%s] upload file %s success", tun, filename)
-			fileLog.IsSuccess = true
+		fdReader, err := files[0].Open()
+		if err != nil {
+			logger.Errorf("Session[%s] open upload file %s err: %s", tun, filename, err)
 			g.SessionService.AuditFileOperation(fileLog)
-			_, _ = fdReader.(io.Seeker).Seek(0, io.SeekStart)
-			if err1 := recorder.Record(&fileLog, fdReader); err1 != nil {
-				logger.Errorf("Record file %s err: %s", filename, err1)
-			}
-			_ = fdReader.Close()
+			ctx.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		defer fdReader.Close()
+		err = tun.inputFilter.upload(ctx.Request.Context(), index, fdReader, files[0].Size)
+		fileLog.IsSuccess = err == nil
+		g.SessionService.AuditFileOperation(fileLog)
+		if err != nil {
+			logger.Errorf("Session[%s] upload file %s err: %s", tun, filename, err)
+			ctx.AbortWithStatus(http.StatusBadGateway)
+			return
+		}
+		logger.Infof("Session[%s] upload file %s success", tun, filename)
+		recorder := proxy.GetFTPFileRecorder(g.JmsService)
+		_, _ = fdReader.Seek(0, io.SeekStart)
+		if err1 := recorder.Record(&fileLog, fdReader); err1 != nil {
+			logger.Errorf("Record file %s err: %s", filename, err1)
 		}
 		return
 	}
