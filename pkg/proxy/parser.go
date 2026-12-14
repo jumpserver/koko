@@ -3,9 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
-
 	"strings"
 	"sync"
 	"time"
@@ -14,12 +12,12 @@ import (
 	"github.com/LeeEirc/terminalparser"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
-	"github.com/jumpserver/koko/pkg/srvconn"
 
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/utils"
 	"github.com/jumpserver/koko/pkg/zmodem"
 )
@@ -74,11 +72,11 @@ type Parser struct {
 	TerminalParser *TerminalParser
 
 	isScreenMode bool
-	isEditMode   bool
+	inVimState   bool
+	modeLock     sync.RWMutex
+	outputLock   sync.Mutex
 
-	inVimState bool
-	once       sync.Once
-	lock       sync.RWMutex
+	lastInputWasCR bool
 
 	command       string
 	output        string
@@ -90,6 +88,7 @@ type Parser struct {
 	confirmStatus commandConfirmStatus
 
 	zmodemParser          *zmodem.ZmodemParser
+	zmodemStartBuf        bytes.Buffer
 	enableDownload        bool
 	enableUpload          bool
 	abortedFileTransfer   bool
@@ -140,38 +139,35 @@ func (p *Parser) resetCurrentCmdFilterRule() {
 	p.currentCmdFilterRule = CommandRule{}
 }
 
-func (p *Parser) CurrentScreenType() int {
-	if isWindows(p.platform) {
-		return WindowsScreen
-	}
-	switch p.protocolType {
-	case srvconn.ProtocolMongoDB:
-		return MongoScreen
-	case srvconn.ProtocolMySQL,
-		srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql,
-		srvconn.ProtocolClickHouse,
-		srvconn.ProtocolOracle,
-		srvconn.ProtocolSQLServer:
-		return UsqlScreen
-	default:
-	}
-	return LinuxScreen
+// PTY dimensions are supplied by the client. Bound native memory before
+// narrowing to uint16, including the temporary VT used for command output.
+func validTerminalSize(w, h int) bool {
+	const maxCells = 1 << 20
+	return w > 0 && w <= 65535 && h > 0 && h <= 65535 && w <= maxCells/h
 }
 
-func (p *Parser) initial(w, h int) {
-	screenType := p.CurrentScreenType()
-	p.TerminalParser = &TerminalParser{IsEnter: p.isEnterKeyPress,
-		EmitCommands:      p.EmitCommandEvent,
-		usqlScreenParser:  terminalparser.NewUSqlParser(),
-		winScreenParser:   terminalparser.NewWindowsParser(),
-		mongoScreenParser: terminalparser.NewMongoShParser(),
-		screenType:        screenType,
-		preScreenType:     screenType,
-		Screen:            terminalparser.NewScreen(h, w)}
+func (p *Parser) initial(w, h int) error {
+	if !validTerminalSize(w, h) {
+		return fmt.Errorf("create terminal parser: %w", terminalparser.ErrInvalidSize)
+	}
+	terminal, err := terminalparser.New(
+		terminalparser.WithSize(uint16(w), uint16(h)),
+		terminalparser.WithMaxScrollback(0),
+	)
+	if err != nil {
+		return fmt.Errorf("create terminal parser: %w", err)
+	}
+	p.TerminalParser = &TerminalParser{
+		IsEnter:      p.isEnterKeyPress,
+		EmitCommands: p.EmitCommandEvent,
+		Terminal:     terminal,
+		width:        uint16(w),
+		height:       uint16(h),
+	}
 	p.closed = make(chan struct{})
 	p.cmdRecordChan = make(chan *ExecutedCommand, 1024)
 	p.disableInputAsCmd = config.GetConf().DisableInputAsCommand
+	return nil
 }
 
 func (p *Parser) SetUserInputFilter(filter func([]byte) []byte) {
@@ -195,6 +191,10 @@ func (p *Parser) ParseStream(userInChan chan *exchange.RoomMessage, srvInChan <-
 			}
 			// 会话结束，结算命令结果
 			p.sendCommandRecord()
+			p.TerminalParser.TryMultipleCommands()
+			if err := p.TerminalParser.Close(); err != nil {
+				logger.Errorf("Session %s: close terminal parser failed: %s", p.id, err)
+			}
 			close(p.cmdRecordChan)
 			close(p.userOutputChan)
 			close(p.srvOutputChan)
@@ -206,11 +206,22 @@ func (p *Parser) ParseStream(userInChan chan *exchange.RoomMessage, srvInChan <-
 		zmodemTicker := time.NewTicker(time.Second)
 		defer zmodemTicker.Stop()
 		lastActiveTime := time.Now()
+		var pendingInput []byte
 		for {
+			input := userInChan
+			var output chan<- []byte
+			if pendingInput != nil {
+				// Keep draining remote echo while the connection writer is busy.
+				input = nil
+				output = p.userOutputChan
+			}
 			select {
+			case output <- pendingInput:
+				pendingInput = nil
+				continue
 			case <-p.closed:
 				return
-			case msg, ok := <-userInChan:
+			case msg, ok := <-input:
 				if !ok {
 					return
 				}
@@ -223,10 +234,8 @@ func (p *Parser) ParseStream(userInChan chan *exchange.RoomMessage, srvInChan <-
 				if len(b) > 0 {
 					b = p.ParseUserInput(b)
 				}
-				select {
-				case <-p.closed:
-					return
-				case p.userOutputChan <- b:
+				if len(b) > 0 {
+					pendingInput = b
 				}
 
 			case b, ok := <-srvInChan:
@@ -305,28 +314,25 @@ func (p *Parser) ParseStream(userInChan chan *exchange.RoomMessage, srvInChan <-
 	return p.userOutputChan, p.srvOutputChan
 }
 
+func (p *Parser) acceptsLF() bool {
+	return session.UsesShellACL(p.protocolType, p.platform) || (p.platform != nil && isLinux(p.platform))
+}
+
 func (p *Parser) isEnterKeyPress(b []byte) bool {
-	if bytes.LastIndex(b, charEnter) == 0 {
+	if bytes.Contains(b, charEnter) || (bytes.Contains(b, charLF) && p.acceptsLF()) {
 		return true
 	}
-	if len(b) > 1 && bytes.HasSuffix(b, charLF) && isLinux(p.platform) {
-		return true
-	}
-	// 多行命令，会有 \r 字符，此处也需要拦截
-	if bytes.ContainsRune(b, '\r') {
-		return true
-	}
-	if p.TerminalParser != nil && p.TerminalParser.screenType == UsqlScreen {
-		// terminal 右键粘贴时，没有 \r 只有 \n
-		if bytes.ContainsRune(b, '\n') && bytes.ContainsRune(b, ';') {
-			return true
-		}
-	}
-	return false
+	// v4 usql runs in a PTY. A right-click paste can contain LF without CR.
+	_, usql := usqlProtocolAlias[p.protocolType]
+	return usql && bytes.Contains(b, charLF) && bytes.ContainsRune(b, ';')
 }
 
 // parseInputState 切换用户输入状态, 并结算命令和结果
 func (p *Parser) parseInputState(b []byte) []byte {
+	lastInputWasCR := p.lastInputWasCR
+	if len(b) > 0 {
+		p.lastInputWasCR = false
+	}
 	if p.awaitingZmodemSrvOO {
 		// 下载结束阶段客户端回给远端的 ZFIN 必须原样通过，不能当作 shell 命令解析。
 		return b
@@ -495,6 +501,8 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			p.confirmStatus.SetStatus(StatusNone)
 			p.srvOutputChan <- []byte("\r\n")
 			p.TerminalParser.resetCommand()
+			p.resetCurrentCmdFilterRule()
+			p.setCurrentCmdStatusLevel(model.NormalLevel)
 			p.command = ""
 			return p.breakInputPacket()
 		default:
@@ -538,6 +546,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				default:
 					// 默认是取消 不执行
 					p.setCurrentCmdStatusLevel(model.ReviewCancel)
+					p.TerminalParser.resetCommand()
 					p.srvOutputChan <- []byte("\r\n")
 					p.userOutputChan <- p.breakInputPacket()
 				}
@@ -546,6 +555,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			}()
 		case "n":
 			p.setCurrentCmdStatusLevel(model.ReviewCancel)
+			p.TerminalParser.resetCommand()
 			p.confirmStatus.SetStatus(StatusNone)
 			p.srvOutputChan <- []byte("\r\n")
 			return p.breakInputPacket()
@@ -555,6 +565,11 @@ func (p *Parser) parseInputState(b []byte) []byte {
 		}
 		return nil
 	}
+	// A split CRLF must not submit the same command twice before remote echo.
+	if lastInputWasCR && bytes.Equal(b, charLF) && p.acceptsLF() {
+		return b
+	}
+	p.lastInputWasCR = bytes.HasSuffix(b, charEnter)
 	if currentCmd, ok1 := p.TerminalParser.WriteInput(b); ok1 {
 		p.sendCommandRecord()
 		p.command = currentCmd
@@ -591,7 +606,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			default:
 			}
 		}
-		if strings.Contains(p.command, "\r") {
+		if strings.Contains(p.command, "\r") || (strings.Contains(p.command, "\n") && p.acceptsLF()) {
 			// 先记录一次 多行命令的输入，output 暂且为空
 			p.sendCommandToChan()
 			p.command = ""
@@ -756,24 +771,10 @@ func (p *Parser) scheduleZmodemPromptRedraw() {
 	}
 }
 
-func (p *Parser) supportMultiCmd() bool {
-	switch p.protocolType {
-	case model.ProtocolSSH,
-		model.ProtocolTelnet,
-		model.ProtocolK8S:
-		return true
-	default:
-		return false
-	}
-}
-
 func (p *Parser) IsNeedParse() bool {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	if p.inVimState {
-		return false
-	}
-	return true
+	p.modeLock.RLock()
+	defer p.modeLock.RUnlock()
+	return !p.inVimState
 }
 
 func (p *Parser) forbiddenCommand(cmd string) {
@@ -795,42 +796,129 @@ func (p *Parser) ParseUserInput(b []byte) []byte {
 	return nb
 }
 
-// parseZmodemState 解析数据，查看是不是处于zmodem状态
-// 处于zmodem状态不会再解析命令
-func (p *Parser) parseZmodemState(b []byte) {
-	p.zmodemParser.Parse(b)
-}
+const maxZmodemStartFrameSize = 64
 
-// parseVimState 解析vim的状态，处于vim状态中，里面输入的命令不再记录
-func (p *Parser) parseVimState(b []byte) {
-	if !p.isEditMode && IsEditEnterMode(b) {
-		p.isEditMode = true
-		logger.Debugf("Session %s enter edit mode", p.id)
+// filterZmodemStart 返回可以安全送入终端解析器的数据。可能被拆包的 rz/sz
+// 启动帧会被短暂缓存；原始数据仍由 splitCmdStream 原样转发给终端用户。
+func (p *Parser) filterZmodemStart(b []byte) []byte {
+	data := b
+	if p.zmodemStartBuf.Len() > 0 {
+		p.zmodemStartBuf.Write(b)
+		data = bytes.Clone(p.zmodemStartBuf.Bytes())
+		p.zmodemStartBuf.Reset()
 	}
-	if p.isEditMode {
-		//if !p.inVimState && !p.isScreenMode {
-		//	fmt.Println("-----------hexdump---------")
-		//	fmt.Println(hex.Dump(b))
-		//}
-		if !p.isScreenMode && isNewScreen(b) {
-			p.isScreenMode = true
-			p.inVimState = false
-			logger.Debugf("Session %s In screen state: true", p.id)
-		}
-		if !p.isScreenMode && !p.inVimState && matchMark(b, vimMarks) {
-			p.inVimState = true
-			logger.Debugf("Session %s In vim state: true", p.id)
-			if terminalDebug {
-				fmt.Println("-----------vim hexdump---------")
-				fmt.Println(hex.Dump(b))
+
+	prefix := zmodem.HexHeaderPrefix
+	start := bytes.Index(data, prefix)
+	if start < 0 {
+		maxPrefix := min(len(data), len(prefix)-1)
+		for size := maxPrefix; size > 0; size-- {
+			if bytes.Equal(data[len(data)-size:], prefix[:size]) {
+				p.zmodemStartBuf.Write(data[len(data)-size:])
+				return data[:len(data)-size]
 			}
 		}
+		return data
 	}
-	if p.isEditMode && IsEditExitMode(b) {
-		p.isEditMode = false
+
+	header := data[start:]
+	// DecodeHexFrameHeader needs the LF byte, which may arrive after a split CR.
+	if bytes.IndexByte(header, '\n') < 0 && bytes.IndexByte(header, 0x8a) < 0 {
+		if len(header) <= maxZmodemStartFrameSize {
+			p.zmodemStartBuf.Write(header)
+			return data[:start]
+		}
+		return data
+	}
+
+	p.zmodemParser.Parse(header)
+	if p.zmodemParser.IsStartSession() {
+		return data[:start]
+	}
+	return data
+}
+
+// updateTerminalMode combines the VT alternate-screen state with the command
+// that entered it. Vim-like programs update the screen but suspend command
+// parsing; tmux/screen continue normal command parsing inside the multiplexer.
+func (p *Parser) updateTerminalMode(b []byte) {
+	alternate := p.TerminalParser.IsScreenAlternate()
+	p.modeLock.Lock()
+	defer p.modeLock.Unlock()
+	if !alternate {
 		p.inVimState = false
 		p.isScreenMode = false
-		logger.Debugf("Session %s exit ( edit | vim | screen) mode", p.id)
+		return
+	}
+
+	if p.inVimState {
+		// Exiting a nested editor may leave the tmux alternate screen active.
+		if IsEditExitMode(b) {
+			p.inVimState = false
+		}
+		return
+	}
+	// VT detects a split alternate-screen sequence across consecutive reads.
+	// Only a nested editor in tmux needs an additional enter marker.
+	if (!p.isScreenMode || IsEditEnterMode(b)) && isTerminalEditorCommand(p.command) {
+		p.inVimState = true
+		return
+	}
+	if isTerminalMultiplexerCommand(p.command) || isNewScreen(b) {
+		p.isScreenMode = true
+		p.inVimState = false
+		return
+	}
+	if !p.isScreenMode && matchMark(b, vimMarks) {
+		// Compatibility fallback for editors launched by shell wrappers that
+		// hide the executable name. It is only evaluated after VT confirms that
+		// the alternate screen is active.
+		p.inVimState = true
+	}
+}
+
+func terminalCommandName(command string) string {
+	for word := range strings.FieldsSeq(command) {
+		field := strings.Trim(word, "'\"")
+		if strings.Contains(field, "=") || field == "sudo" || field == "env" ||
+			field == "command" || field == "exec" {
+			continue
+		}
+		if index := strings.LastIndexByte(field, '/'); index >= 0 {
+			field = field[index+1:]
+		}
+		return field
+	}
+	return ""
+}
+
+func isTerminalMultiplexerCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "tmux", "screen":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalEditorCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "vi", "view", "vim", "vimdiff", "nvim", "nano", "emacs",
+		"less", "more", "man", "top", "htop":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Parser) consumeTerminalOutput(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	p.TerminalParser.FeedScreen(b)
+	p.updateTerminalMode(b)
+	if p.IsNeedParse() {
+		p.TerminalParser.ProcessOutput(b)
 	}
 }
 
@@ -843,6 +931,7 @@ func (p *Parser) splitCmdStream(b []byte) []byte {
 		}
 	}
 
+	original := b
 	lang := i18n.NewLang(p.i18nLang)
 	if p.zmodemParser.IsStartSession() {
 		p.zmodemParser.MarkActive()
@@ -878,24 +967,30 @@ func (p *Parser) splitCmdStream(b []byte) []byte {
 		}
 		return b
 	} else {
-		p.parseVimState(b)
-		if p.inVimState {
+		// Editor repaint data may contain arbitrary control bytes. Continue to
+		// update TerminalVT, but don't interpret it as zmodem or command output.
+		if !p.IsNeedParse() {
+			p.consumeTerminalOutput(b)
+			return original
+		}
+		parseBytes := p.filterZmodemStart(b)
+		if p.zmodemParser.IsStartSession() {
+			p.consumeTerminalOutput(parseBytes)
+			logger.Infof("Zmodem start session %s", p.zmodemParser.Status())
+			if p.rejectOversizedZmodemDownloadOffer() {
+				return nil
+			}
+			return original
+		}
+		b = parseBytes
+		if p.zmodemParser.ConsumeLastAbort() {
+			b = sanitizeZmodemAbortOutput(b)
+			p.consumeTerminalOutput(b)
 			return b
 		}
-		p.parseZmodemState(b)
-		if p.rejectOversizedZmodemDownloadOffer() {
-			return nil
-		}
-		if p.zmodemParser.ConsumeLastAbort() {
-			return sanitizeZmodemAbortOutput(b)
-		}
 	}
-	if p.zmodemParser.IsStartSession() {
-		logger.Infof("Zmodem start session %s", p.zmodemParser.Status())
-		return b
-	}
-	p.TerminalParser.Feed(b)
-	return b
+	p.consumeTerminalOutput(b)
+	return original
 }
 
 // sanitizeZmodemAbortOutput removes protocol frames while preserving remote errors and the shell prompt.
@@ -962,26 +1057,19 @@ func sanitizeZmodemAbortOutput(b []byte) []byte {
 
 // ParseServerOutput 解析服务器输出
 func (p *Parser) ParseServerOutput(b []byte) []byte {
-	p.lock.Lock()
-	defer p.lock.Unlock()
+	p.outputLock.Lock()
+	defer p.outputLock.Unlock()
 	return p.splitCmdStream(b)
 }
 
 // IsMatchCommandRule 判断命令是不是在过滤规则中
 func (p *Parser) IsMatchCommandRule(command string) (CommandRule,
 	string, bool) {
-	for i := range p.cmdFilterACLs {
-		rule := p.cmdFilterACLs[i]
-		item, allowed, cmd := rule.Match(command)
-		switch allowed {
-		case model.ActionAccept, model.ActionWarning, model.ActionNotifyAndWarn:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		case model.ActionReview, model.ActionReject:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		default:
-		}
+	match := session.MatchTerminalCommandACL(p.cmdFilterACLs, command, session.UsesShellACL(p.protocolType, p.platform))
+	if match.ACL == nil {
+		return CommandRule{}, "", false
 	}
-	return CommandRule{}, "", false
+	return CommandRule{Acl: match.ACL, Item: match.Item}, match.Text, true
 }
 
 type CommandRule struct {
@@ -1205,11 +1293,10 @@ func matchMark(p []byte, marks [][]byte) bool {
 */
 
 const (
-	h3c     = "h3c"
-	huawei  = "huawei"
-	cisco   = "cisco"
-	linux   = "linux"
-	windows = "windows"
+	h3c    = "h3c"
+	huawei = "huawei"
+	cisco  = "cisco"
+	linux  = "linux"
 
 	mfaAuth = "mfa"
 )
@@ -1228,10 +1315,6 @@ func isCisco(p *model.Platform) bool {
 
 func isLinux(p *model.Platform) bool {
 	return isPlatform(p, linux)
-}
-
-func isWindows(p *model.Platform) bool {
-	return isPlatform(p, windows)
 }
 
 func isPlatform(p *model.Platform, platform string) bool {

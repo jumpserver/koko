@@ -2,11 +2,8 @@ package proxy
 
 import (
 	"bytes"
-	"encoding/hex"
-	"fmt"
 	"os"
 	"regexp"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"unicode"
@@ -15,21 +12,7 @@ import (
 	"github.com/jumpserver/koko/pkg/logger"
 )
 
-var terminalDebug = false
-
-func init() {
-	if os.Getenv("TERMINALPARSER") != "" {
-		terminalDebug = true
-	}
-}
-
-const (
-	LinuxScreen = iota + 1
-	UsqlScreen
-	MongoScreen
-	TmuxScreen
-	WindowsScreen
-)
+var terminalDebug = os.Getenv("TERMINALPARSER") != ""
 
 func DefaultEnterKeyPressHandler(p []byte) bool {
 	return bytes.ContainsRune(p, '\r')
@@ -44,15 +27,10 @@ const (
 	OutputState
 )
 
-type ScreenParser interface {
-	Feed([]byte)
-	GetCursorRow() string
-}
-
 type TerminalParser struct {
 	InputBuf bytes.Buffer
 	Ps1sStr  string
-	Screen   *terminalparser.Screen
+	Terminal *terminalparser.TerminalVT
 	state    int
 	once     sync.Once
 	mux      sync.Mutex
@@ -64,160 +42,147 @@ type TerminalParser struct {
 
 	EmitCommands func(cmd, out string)
 
-	tmuxParser *terminalparser.TmuxParser
-	isSubMode  bool
-
 	srvOutputBuf bytes.Buffer
-
-	screenType    int
-	preScreenType int
-	//screenParser ScreenParser
-
-	winScreenParser   *terminalparser.WindowsParser
-	mongoScreenParser *terminalparser.MongoShParser
-	usqlScreenParser  *terminalparser.USqlParser
+	width        uint16
+	height       uint16
 }
 
 func (s *TerminalParser) SetState(state int) {
 	s.state = state
 }
 
-func (s *TerminalParser) CheckSubScreen(b []byte) {
-	if !s.isSubMode && IsEditEnterMode(b) {
-		s.isSubMode = true
-		s.tmuxParser = terminalparser.NewTmuxParser()
-		s.screenType = TmuxScreen
-	}
-	if s.isSubMode && IsEditExitMode(b) {
-		s.isSubMode = false
-		s.tmuxParser = nil
-		s.srvOutputBuf.Reset()
-		s.screenType = s.preScreenType
-	}
-}
-
 func (s *TerminalParser) resetCommand() {
+	s.mux.Lock()
+	defer s.mux.Unlock()
 	s.cmd = ""
 	s.commands = nil
+	s.resetInput()
 }
 
 func (s *TerminalParser) GetCursorRow() string {
-	switch s.screenType {
-	case LinuxScreen:
-		row := s.Screen.GetCursorRow()
-		return row.String()
-	case UsqlScreen:
-		row := s.usqlScreenParser.TmuxScreen.GetCursorRow()
-		return row.String()
-	case MongoScreen:
-		row := s.mongoScreenParser.TmuxScreen.GetCursorRow()
-		return row.String()
-	case TmuxScreen:
-		row := s.tmuxParser.TmuxScreen.GetCursorRow()
-		return row.String()
-	default:
-		row := s.Screen.GetCursorRow()
-		return row.String()
+	row, err := s.Terminal.CursorRow()
+	if err != nil {
+		return ""
 	}
+	return row
+}
+
+func (s *TerminalParser) cursorLogicalLine() string {
+	line, err := s.Terminal.CursorLogicalLine()
+	if err != nil {
+		return s.GetCursorRow()
+	}
+	return line
 }
 
 func (s *TerminalParser) feed(p []byte) {
-	defer func() {
-		if r := recover(); r != nil {
-			if terminalDebug {
-				fmt.Printf("Recovered from panic: %s %s\n", r, string(debug.Stack()))
-			}
-		}
-	}()
-
-	switch s.screenType {
-	case UsqlScreen:
-		s.usqlScreenParser.Feed(p)
-	case MongoScreen:
-		s.mongoScreenParser.Feed(p)
-	case TmuxScreen:
-		s.tmuxParser.Feed(p)
-	//case LinuxScreen:
-	//	s.Screen.Feed(p)
-	//	s.ResizeRows()
-	default:
-		// 默认就是 LinuxScreen
-		s.Screen.Feed(p)
-		s.ResizeRows()
+	if _, err := s.Terminal.Write(p); err != nil {
+		logger.Warnf("Terminal parser feed failed: %s", err)
 	}
 	if terminalDebug {
-		fmt.Println("---------Feed-------------")
-		fmt.Println(hex.Dump(p))
-		fmt.Println("current row: ", s.GetCursorRow())
-		fmt.Println()
+		logger.Debugf("Terminal parser fed %d bytes in state %d", len(p), s.state)
 	}
 }
 
 func (s *TerminalParser) Feed(p []byte) {
-	defer func() {
-		if r := recover(); r != nil {
-			if terminalDebug {
-				fmt.Printf("Recovered from panic: %s %s\n", r, string(debug.Stack()))
-			}
-		}
-	}()
 	s.mux.Lock()
 	defer s.mux.Unlock()
-	// 检测是否是 tmux 和 screen 的情况
-	s.CheckSubScreen(p)
 
 	s.feed(p)
+	s.processOutput(p)
+}
 
-	if s.state == OutputState {
-		// output 且解析出 cmd 才写入 output 减少内存
-		if s.srvOutputBuf.Len() < maxBufSize {
-			s.srvOutputBuf.Write(p)
-		} else {
-			// 长时间输出达到最大值，直接命令结算一次
-			outputBuf := s.TrySrvOutput()
-			if s.EmitCommands != nil {
-				s.EmitCommands(s.cmd, outputBuf)
-				s.cmd = ""
-				return
-			}
-		}
-		ps1 := s.Ps1sStr
-		half := len(ps1) / 2
-		halfPs1 := ps1[:half]
-		rowStr := s.GetCursorRow()
-		// 单行的命令解析
-		if strings.HasPrefix(rowStr, halfPs1) && s.cmd != "" {
-			outputBuf := s.TrySrvOutput()
-			if s.EmitCommands != nil {
-				s.EmitCommands(s.cmd, outputBuf)
-			}
-			if terminalDebug {
-				// 从这里找上一个匹配的 ps1 row，然后这之间的 rows 就是output
-				fmt.Println("============= match ps1 command================")
-				fmt.Println("ps1: ", s.Ps1sStr)
-				fmt.Println("command input:  ", s.cmd)
-				fmt.Println("command output: ", outputBuf)
-				fmt.Println("===============================================")
-				// 这个时候应该是 输入状态了，命令结束了
-			}
-			s.cmd = ""
-			return
-		}
+// FeedScreen only updates VT state. It is used by full-screen editors so
+// alternate-screen transitions remain observable without parsing keystrokes
+// or recording editor repaint data as command output.
+func (s *TerminalParser) FeedScreen(p []byte) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	s.feed(p)
+}
 
-		// 多行命令 解析需要等完整输出，等下次输入的结果中，解析数据。参见WriteInput 里对 len(s.commands) >= 1  的处理
+// ProcessOutput parses command completion after the same bytes have already
+// been applied through FeedScreen.
+func (s *TerminalParser) ProcessOutput(p []byte) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	s.processOutput(p)
+}
+
+func (s *TerminalParser) processOutput(p []byte) {
+	if s.state != OutputState {
+		return
+	}
+	// Keep a bounded copy for the one-shot parse, even when a large chunk
+	// crosses the limit. The live terminal has already consumed the full frame.
+	s.srvOutputBuf.Write(p[:min(len(p), maxBufSize-s.srvOutputBuf.Len())])
+	if s.cmd == "" || s.EmitCommands == nil {
+		// Pasted commands are settled together when the next input arrives.
+		return
+	}
+	prefix := s.promptPrefix()
+	if s.srvOutputBuf.Len() == maxBufSize || (prefix != "" && strings.HasPrefix(s.cursorLogicalLine(), prefix)) {
+		s.EmitCommands(s.cmd, s.trySrvOutput())
+		s.cmd = ""
 	}
 }
 
-func (s *TerminalParser) OnSize() {
-
+// The terminal trims trailing spaces, so even a single "$" can be the prompt.
+func (s *TerminalParser) promptPrefix() string {
+	return s.Ps1sStr[:(len(s.Ps1sStr)+1)/2]
 }
 
-func (s *TerminalParser) TrySrvOutput() string {
+func (s *TerminalParser) IsScreenAlternate() bool {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	alternate, err := s.Terminal.IsScreenAlternate()
+	return err == nil && alternate
+}
+
+func (s *TerminalParser) Resize(width, height int) error {
+	if !validTerminalSize(width, height) {
+		return terminalparser.ErrInvalidSize
+	}
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	if err := s.Terminal.Resize(uint16(width), uint16(height), 0, 0); err != nil {
+		return err
+	}
+	s.width = uint16(width)
+	s.height = uint16(height)
+	return nil
+}
+
+func (s *TerminalParser) Close() error {
+	return s.Terminal.Close()
+}
+
+func (s *TerminalParser) parseSrvOutputRows() []string {
 	output := s.srvOutputBuf.Bytes()
-	if s.tmuxParser != nil {
-		output = tmuxBar2Regx.ReplaceAll(output, []byte{})
+	if len(output) == 0 {
+		return nil
 	}
-	outputs := terminalparser.ParseOutput(output)
+	output = tmuxBar2Regx.ReplaceAll(output, nil)
+	options := []terminalparser.Option{terminalparser.WithMaxScrollback(500)}
+	if s.width > 0 && s.height > 0 {
+		options = append(options, terminalparser.WithSize(s.width, s.height))
+	}
+	outputs, err := terminalparser.Parse(output, options...)
+	if err != nil {
+		logger.Warnf("Terminal output parse failed: %s", err)
+	}
+	return outputs
+}
+
+func (s *TerminalParser) resetSrvOutput() {
+	s.srvOutputBuf.Reset()
+	if s.srvOutputBuf.Cap() > maxBufSize {
+		s.srvOutputBuf = bytes.Buffer{}
+	}
+}
+
+func (s *TerminalParser) trySrvOutput() string {
+	outputs := s.parseSrvOutputRows()
 	var str strings.Builder
 	ps1 := strings.TrimSpace(s.Ps1sStr)
 	for _, o := range outputs {
@@ -228,44 +193,15 @@ func (s *TerminalParser) TrySrvOutput() string {
 			str.WriteString("\n")
 		}
 	}
-	s.srvOutputBuf.Reset()
-	if s.srvOutputBuf.Cap() > maxBufSize {
-		s.srvOutputBuf = bytes.Buffer{}
-	}
+	s.resetSrvOutput()
 	return str.String()
 }
 
 func (s *TerminalParser) TryOutput() string {
+	s.mux.Lock()
+	defer s.mux.Unlock()
 	s.cmd = ""
-	return s.TrySrvOutput()
-}
-
-func (s *TerminalParser) ResizeRows() {
-	rowsLen := len(s.Screen.Rows)
-	if rowsLen >= 2000 {
-		newRows := make([]*terminalparser.Row, 1000, 2000)
-		oldRows := s.Screen.Rows
-		oldY := s.Screen.Cursor.Y
-		keep := 1000
-		start := rowsLen - keep
-		if start < 0 {
-			start = 0
-		}
-		latestRows := oldRows[start:]
-		copy(newRows, latestRows)
-		s.Screen.Rows = newRows
-		if oldY >= len(latestRows) {
-			s.Screen.Cursor.Y = len(latestRows)
-		}
-		// for gc
-		for i := 0; i < start; i++ {
-			oldRows[i] = nil
-		}
-		// for gc
-		oldRows = nil
-		latestRows = nil
-		logger.Debugf("Resize Y: %d, row Len: %d", s.Screen.Cursor.Y, len(s.Screen.Rows))
-	}
+	return s.trySrvOutput()
 }
 
 func IsPrintable(s string) bool {
@@ -295,141 +231,112 @@ func (s *TerminalParser) WriteInput(chars []byte) (string, bool) {
 	})
 
 	// 复制粘贴多行命令执行
-	s.TryMultipleCommands()
+	s.tryMultipleCommands()
 
 	isEnterFunc := DefaultEnterKeyPressHandler
 	if s.IsEnter != nil {
 		isEnterFunc = s.IsEnter
 	}
 
-	/*
-		如果是多行命令，先完全解析下 input 内容做拦截，具体的执行命令及结果，则从命令解析器里面查找内容
-	*/
-	s.InputBuf.Write(chars)
-	if isEnterFunc(chars) {
-		inputStr := strings.TrimSpace(s.InputBuf.String())
-		s.state = OutputState
-		//if s.isSubMode {
-		//	cmd = s.TryTmuxInput()
-		//} else {
-		//	// 针对多行命令，从最新一行，往前查找到最近一次的 ps1 之间的都是命令
-		//	cmd = s.TryInput()
-		//}
-		cmd := s.TryLastRowInput()
-		if cmd == "" && len(chars) > 1 {
-			//从返回值解析，cmd 为 空的情况下，当前输入的则为
-			cmd = strings.TrimSpace(string(chars))
-			if strings.Contains(cmd, "\r") {
-				// 多行命令
-				s.commands = strings.Split(cmd, "\r")
-			}
-		} else {
-			s.cmd = cmd
-			suffixCmd := cmd[len(cmd)/2:]
-			if IsPrintable(inputStr) {
-				if strings.Contains(inputStr, suffixCmd) {
-					cmd = inputStr
-				} else if strings.Contains(inputStr, "\r") {
-					s.commands = strings.Split(inputStr, "\r")
-					cmd = inputStr
-				}
-			}
-			if s.cmd == "" && cmd != "" && len(s.commands) == 0 {
-				if IsPasswordPrompt(s.Ps1sStr) {
-					if terminalDebug {
-						fmt.Println("============ password Input ignore =============")
-						fmt.Println("ps1: ", s.Ps1sStr)
-						fmt.Println("inputStr:", inputStr)
-					}
-					cmd = ""
-					s.cmd = cmd
-				}
-			}
-		}
-		if terminalDebug {
-			// 从这里找上一个匹配的 ps1 row，然后这之间的 rows 就是output
-			fmt.Println("============= enter command================")
-			fmt.Println("ps1: ", s.Ps1sStr)
-			fmt.Println("command input1:  ", cmd)
-			fmt.Println("command input2:  ", s.cmd)
-			fmt.Println("commands :  ", s.commands)
-			fmt.Println("===============================================")
-			// 这个时候应该是 输出状态了，命令结束了
-		}
-		return cmd, true
-	}
-	if s.state == OutputState {
+	isEnter := isEnterFunc(chars)
+	// Nothing typed has been echoed yet, so the cursor line is the prompt.
+	// A chunk that is only the Enter key may instead confirm a command that
+	// is already on the editing line (for example bash histverify), so keep
+	// the previous prompt for it.
+	if s.state == OutputState && (!isEnter || len(bytes.Trim(chars, "\r\n")) != 0) {
 		s.state = InputState
+		// A previous paste may have left an unfinished line on the screen.
 		s.Ps1sStr = s.GetPs1()
 	}
-	return "", false
-}
+	s.InputBuf.Write(chars)
+	if !isEnter {
+		return "", false
+	}
 
-func (s *TerminalParser) TryTmuxInput() string {
-	lastLine := s.tmuxParser.TmuxScreen.GetCursorRow()
-	cmd := strings.TrimPrefix(lastLine.String(), s.Ps1sStr)
-	s.InputBuf.Reset()
-	return strings.TrimSpace(cmd)
-}
-
-func (s *TerminalParser) TryInput() string {
-	lastLine := s.Screen.GetCursorRow()
-	cmd := strings.TrimPrefix(lastLine.String(), s.Ps1sStr)
-	s.InputBuf.Reset()
-	return strings.TrimSpace(cmd)
+	input := s.InputBuf.String()
+	s.state = OutputState
+	cmd := s.TryLastRowInput()
+	echoed := cmd != ""
+	// Without echo at a password prompt, only the lines after the first
+	// terminator in a paste may be commands. Never log the raw input.
+	if !echoed && IsPasswordPrompt(s.Ps1sStr) {
+		end := strings.IndexAny(input, "\r\n")
+		if end < 0 {
+			return "", true
+		}
+		input = strings.TrimLeft(input[end+1:], "\r\n")
+		cmd = strings.TrimSpace(input)
+	} else {
+		// Printable input can fill in delayed echo or text scrolled off screen.
+		// For edits and history navigation use the terminal's logical line.
+		typed := strings.TrimSpace(input)
+		if IsPrintable(typed) && (strings.Contains(typed, cmd[len(cmd)/2:]) || strings.ContainsAny(typed, "\r\n")) {
+			cmd = typed
+		} else if cmd == "" && len(chars) > 1 {
+			cmd = strings.TrimSpace(string(chars))
+		}
+	}
+	// A paste may reach us before its echo. In that case the next prompt
+	// prefix could still be the echoed command rather than its completion.
+	s.cmd = ""
+	if strings.ContainsRune(cmd, '\r') || (strings.ContainsRune(cmd, '\n') && isEnterFunc(charLF)) {
+		// Keep the trailing separator so the last submitted command is
+		// distinguishable from an unfinished line at the end of a paste.
+		lines := strings.ReplaceAll(strings.ReplaceAll(input, "\r\n", "\n"), "\r", "\n")
+		s.commands = strings.Split(lines, "\n")
+		s.InputBuf.WriteString(s.commands[len(s.commands)-1])
+	} else if echoed {
+		s.cmd = cmd
+	}
+	return cmd, true
 }
 
 func (s *TerminalParser) TryLastRowInput() string {
-	rowStr := s.GetCursorRow()
-	cmd := strings.TrimPrefix(rowStr, s.Ps1sStr)
-	s.InputBuf.Reset()
+	cmd := strings.TrimPrefix(s.cursorLogicalLine(), s.Ps1sStr)
+	s.resetInput()
 	return strings.TrimSpace(cmd)
 }
 
-func (s *TerminalParser) GetPs1() string {
-	rowStr := s.GetCursorRow()
-	return strings.TrimSuffix(rowStr, s.InputBuf.String())
+func (s *TerminalParser) resetInput() {
+	clear(s.InputBuf.Bytes())
+	s.InputBuf.Reset()
+	if s.InputBuf.Cap() > maxBufSize {
+		s.InputBuf = bytes.Buffer{}
+	}
 }
 
-func (s *TerminalParser) FindCommands(cmds []string, startCmd string) {
+func (s *TerminalParser) GetPs1() string {
+	return strings.TrimSuffix(s.cursorLogicalLine(), s.InputBuf.String())
+}
+
+func (s *TerminalParser) findCommands(rows, cmds []string, startCmd string) {
 	// 从最后一行开始往前查询命令
 	outputs := make([]string, 0, 10)
-	rows := s.Screen.Rows
 	j := len(rows) - 1
 
 	// 去除 startCMd的干扰
-	for j > 0 {
+	for j >= 0 {
 		row := rows[j]
 		j--
-		if strings.Contains(row.String(), startCmd) {
+		if strings.Contains(row, startCmd) {
 			break
 		}
 	}
-	ps1 := s.Ps1sStr
-	half := len(ps1) / 2
-	halfPs1 := ps1[:half]
-	if terminalDebug {
-		fmt.Println("ps1: ", ps1, " halfPs1: ", halfPs1)
-	}
+	halfPs1 := s.promptPrefix()
 	for i := len(cmds) - 1; i >= 0; i-- {
 		currentCommand := cmds[i]
 		if currentCommand == "" {
 			continue
 		}
-		for j > 0 {
-			row := rows[j]
-			rowStr := row.String()
+		for j >= 0 {
+			rowStr := rows[j]
 			j--
-			if strings.Contains(rowStr, currentCommand) && strings.Contains(rowStr, halfPs1) {
+			// The prompt preceding the first echo may predate the output buffer.
+			if j < 0 && rowStr == currentCommand || strings.Contains(rowStr, currentCommand) && strings.Contains(rowStr, halfPs1) {
 				// 匹配到 当前的命令，获取下所有的output
 				output := reverseString(outputs)
 				if s.EmitCommands != nil {
 					s.EmitCommands(currentCommand, output)
-					if terminalDebug {
-						fmt.Println("-----------EmitCommands----------- ")
-						fmt.Println("command input:  ", currentCommand)
-						fmt.Println("command output: ", output)
-					}
 				}
 				outputs = make([]string, 0, 10)
 				break
@@ -442,11 +349,7 @@ func (s *TerminalParser) FindCommands(cmds []string, startCmd string) {
 	}
 }
 
-func (s *TerminalParser) TryMultipleCommands() {
-	if s.screenType != LinuxScreen {
-		// 仅 linux screen方式支持
-		return
-	}
+func (s *TerminalParser) tryMultipleCommands() {
 	if len(s.commands) >= 1 {
 		commands := s.commands
 
@@ -459,15 +362,17 @@ func (s *TerminalParser) TryMultipleCommands() {
 			//排除最后一个未执行的
 			commands = commands[:len(commands)-1]
 		}
-		if terminalDebug {
-			for i := len(commands) - 1; i >= 0; i-- {
-				cmd := commands[i]
-				fmt.Printf("may be command: `%s`\n", cmd)
-			}
-		}
-		s.FindCommands(commands, startCommand)
+		rows := s.parseSrvOutputRows()
+		s.findCommands(rows, commands, startCommand)
+		s.resetSrvOutput()
 		s.commands = nil
 	}
+}
+
+func (s *TerminalParser) TryMultipleCommands() {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	s.tryMultipleCommands()
 }
 
 func reverseString(rows []string) string {
@@ -486,6 +391,7 @@ var passwordPromptRegexps = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\[sudo]\s*password\s*for\s+.*:`), // [sudo] password for user:
 	regexp.MustCompile(`(?i)enter\s+passphrase\s+for\s+.*:`), // SSH/GPG 私钥 passphrase
 	regexp.MustCompile(`(?i)passphrase\s+for\s+key\s+.*:`),   // git/ssh key 提示
+	regexp.MustCompile(`(?i)password\s+for\s+'.*':?$`),       // git: Password for 'https://user@host':
 	regexp.MustCompile(`(?i)请输入密码[:：]?$`),
 	regexp.MustCompile(`(?i)mot de passe[:：]?$`),
 	regexp.MustCompile(`(?i)contraseña[:：]?$`),
@@ -499,22 +405,7 @@ func IsPasswordPrompt(ps1 string) bool {
 			return true
 		}
 	}
-	return false
+	return isLocalizedPasswordPrompt(ps1)
 }
 
-// 合并的正则表达式，匹配以下四种模式：
-// 1. 隐藏光标: ESC[?25l
-// 2. ANSI颜色转义序列: ESC[数字m
-// 3. ANSI位置转义序列: ESC[数字;数字H
-// 4. 数字开头的状态栏格式: [数字] 空格 内容 空格 内容...
-// 0D 0A \r \n
-var (
-	tmuxBarRegx = regexp.MustCompile(`\x1b\[\?(\d+)l\x1b\[(\d+)m\x1b\[(\d+)m\x1b\[(\d+);(\d+)H\[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+\x1b\(B.*\x1b\[\?(\d+)l\x1b\[\?(\d+)h`)
-	// \[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+
-
-	// 可能包含 \r\n
-	//tmuxBar1Regx = regexp.MustCompile(`\r\n\[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+\x1b\(B`)
-
-	// 不包含 \r\n
-	tmuxBar2Regx = regexp.MustCompile(`\[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+\x1b\(B`)
-)
+var tmuxBar2Regx = regexp.MustCompile(`\[(\d+)]\s+\d+:.+\s+.+\s+.+\s+.+\x1b\(B`)

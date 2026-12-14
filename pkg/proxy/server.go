@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -227,7 +226,7 @@ func (s *Server) ZmodemFileTransferEvent(zinfo *zmodem.ZFileInfo, status bool) {
 	}
 }
 
-func (s *Server) GetFilterParser() *Parser {
+func (s *Server) GetFilterParser() (*Parser, error) {
 	var (
 		enableUpload   bool
 		enableDownload bool
@@ -242,24 +241,23 @@ func (s *Server) GetFilterParser() *Parser {
 	zParser := zmodem.New()
 	zParser.FileEventCallback = s.ZmodemFileTransferEvent
 	protocol := s.connOpts.authInfo.Protocol
-	filterRules := s.connOpts.authInfo.CommandFilterACLs
 	platform := s.connOpts.authInfo.Platform
-	// 过滤规则排序
-	sort.Sort(model.CommandACLs(filterRules))
 	pty := s.UserConn.Pty()
 	parser := Parser{
 		id:             s.ID,
 		protocolType:   protocol,
 		jmsService:     s.jmsService,
-		cmdFilterACLs:  filterRules,
+		cmdFilterACLs:  session.OrderedCommandACLs(s.connOpts.authInfo.CommandFilterACLs),
 		enableDownload: enableDownload,
 		enableUpload:   enableUpload,
 		zmodemParser:   zParser,
 		i18nLang:       s.connOpts.i18nLang,
 		platform:       &platform,
 	}
-	parser.initial(pty.Window.Width, pty.Window.Height)
-	return &parser
+	if err := parser.initial(pty.Window.Width, pty.Window.Height); err != nil {
+		return nil, err
+	}
+	return &parser, nil
 }
 
 func (s *Server) GetReplayRecorder() *ReplyRecorder {

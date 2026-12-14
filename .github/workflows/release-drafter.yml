@@ -10,55 +10,50 @@ jobs:
   create-release:
     name: Create Release
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go_version: [ 'stable' ]
-        node_version: [ '20' ]
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.npm
-            ~/.cache
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-build-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-build-
-
-      - name: Get version
-        id: get_version
-        run: |
-          TAG=$(basename ${GITHUB_REF})
-          echo "TAG=$TAG" >> $GITHUB_OUTPUT
-
       - name: Create Release
-        id: create_release
         uses: release-drafter/release-drafter@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           config-name: release-config.yml
-          version: ${{ steps.get_version.outputs.TAG }}
-          tag: ${{ steps.get_version.outputs.TAG }}
+          version: ${{ github.ref_name }}
+          tag: ${{ github.ref_name }}
 
+  build:
+    name: Build ${{ matrix.target }}
+    needs: create-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-amd64
+            runner: macos-15-intel
+          - target: darwin-arm64
+            runner: macos-15
+          - target: linux-amd64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node_version }}
+          node-version: '20'
+          cache: yarn
+          cache-dependency-path: ui/yarn.lock
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go_version }}
-          cache: false
+          go-version-file: go.mod
 
       - name: Make Build
-        id: make_build
-        run: |
-         make all -s && ls build
+        run: make "${{ matrix.target }}" -s
         env:
-          VERSION: ${{ steps.get_version.outputs.TAG }}
+          VERSION: ${{ github.ref_name }}
 
       - name: Release Upload Assets
         uses: softprops/action-gh-release@v2

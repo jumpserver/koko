@@ -595,3 +595,28 @@ msgstr "網路不通（網路不可達）"
 #: pkg/proxy/parser.go
 msgid "File exceeds maximum transfer size: %s"
 msgstr "檔案超過最大傳輸大小：%s"
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"%s 的密碼:\n"
+"[sudo] %s 的密碼:\n"
+"再次輸入新密碼:\n"
+"再次輸入新的 %s 密碼:\n"
+"再次輸入新的 密碼:\n"
+"再輸入一遍新密碼:\n"
+"密碼:\n"
+"新 %s 密碼:\n"
+"新 密碼:\n"
+"新密碼:\n"
+"目前密碼:\n"
+"目前的 %s 密碼:\n"
+"目前的密碼:\n"
+"第一因素:\n"
+"第一因素（目前密碼）:\n"
+"第二因素:\n"
+"第二因素（選填）:\n"
+"舊密碼:\n"
+"輸入 PIN:"
