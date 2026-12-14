@@ -106,6 +106,72 @@ func TestParserSkipsCommandFilterInsideEditors(t *testing.T) {
 	}
 }
 
+func TestParserEditModeMarksSplitAcrossReads(t *testing.T) {
+	const (
+		enter  = "\r\n\x1b[?1049h\x1b[24;1H\x1b[?1h\x1b=\r"
+		exit   = "\r\x1b[K\x1b[?1l\x1b>\x1b[?1049l\r\n" + editorTestPrompt
+		markAt = len("\r\x1b[K\x1b[?1l\x1b>")
+	)
+	openLess := func(t *testing.T, chunks ...string) *Parser {
+		p := newEditorTestParser(t)
+		if enterLine(p, "less /etc/services") {
+			t.Fatal("less should be allowed")
+		}
+		for _, chunk := range chunks {
+			p.ParseServerOutput([]byte(chunk))
+		}
+		p.ParseServerOutput([]byte("ftp 21/tcp\r\n:"))
+		if enterLine(p, "/tcp") {
+			t.Fatal("search inside less must not be checked as a command")
+		}
+		p.ParseUserInput([]byte("q"))
+		return p
+	}
+	assertFilteredAgain := func(t *testing.T, p *Parser) {
+		t.Helper()
+		if !p.IsNeedParse() {
+			t.Fatal("leaving the alternate screen should resume command parsing")
+		}
+		if !enterLine(p, "rm -rf /tmp/x") {
+			t.Fatal("commands after leaving less must be filtered again")
+		}
+	}
+
+	for cut := markAt + 1; cut < markAt+len("\x1b[?1049l"); cut++ {
+		p := openLess(t, enter)
+		p.ParseServerOutput([]byte(exit[:cut]))
+		p.ParseServerOutput([]byte(exit[cut:]))
+		assertFilteredAgain(t, p)
+	}
+
+	var enterBytes []string
+	for i := range enter {
+		enterBytes = append(enterBytes, enter[i:i+1])
+	}
+	p := openLess(t, enterBytes...)
+	for i := range exit {
+		p.ParseServerOutput([]byte(exit[i : i+1]))
+	}
+	assertFilteredAgain(t, p)
+}
+
+func TestParserEditModeSwitchesInOrder(t *testing.T) {
+	p := newEditorTestParser(t)
+	if enterLine(p, "vim /etc/hosts") {
+		t.Fatal("vim should be allowed")
+	}
+	p.ParseServerOutput([]byte("\r\n\x1b[?1049h\x1b[H\x1b[2J~"))
+	// vim leaves and re-enters the alternate screen around ":!cmd".
+	p.ParseServerOutput([]byte("\x1b[?1049l\r\nPress ENTER\x1b[?1049h\x1b[H\x1b[2J~"))
+	if !p.inVimState {
+		t.Fatal("re-entering vim in the same read should keep command parsing suspended")
+	}
+	p.ParseServerOutput([]byte("\x1b[?1049l\x1b[?1049h~\x1b[?1049l\r\n" + editorTestPrompt))
+	if !p.IsNeedParse() {
+		t.Fatal("the last switch in a read decides the state")
+	}
+}
+
 func TestParserKeepsCommandFilterInsideTmux(t *testing.T) {
 	p := newEditorTestParser(t)
 	if enterLine(p, "tmux") {
