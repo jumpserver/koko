@@ -807,7 +807,7 @@ func (p *Parser) IsNeedParse() bool {
 
 func (p *Parser) forbiddenCommand(cmd string) {
 	lang := i18n.NewLang(p.i18nLang)
-	fbdMsg := fmt.Sprintf(lang.T("Command `%s` is forbidden"), cmd)
+	fbdMsg := commandForbiddenMessage(lang, cmd)
 	p.srvOutputChan <- []byte("\r\n" + utils.WrapperWarn(fbdMsg))
 	p.output = fbdMsg
 	p.sendCommandToChan()

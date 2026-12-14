@@ -190,11 +190,22 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 	if !s.allowsCommandKind(req.Kind) {
 		return deny("unsupported command kind for database session")
 	}
+	forbidden := func(text string) (commandcontrol.Decision, error) {
+		lang := s.connOpts.getLang()
+		command := terminalReviewText(text)
+		// Bound only the terminal notice, leaving the ACL input and audit intact.
+		limit := commandcontrol.MaxMessageBytes - len(utils.WrapperString(commandForbiddenMessage(lang, "..."), utils.Red))
+		if len(command) > limit {
+			command = strings.ToValidUTF8(command[:limit], "") + "..."
+		}
+		message := utils.WrapperString(commandForbiddenMessage(lang, command), utils.Red)
+		return commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Deny, Message: message, Notice: true}, nil
+	}
 	rule, err := s.matchDatabaseACL(aclInputs...)
 	item.CmdFilterACLId, item.CmdGroupId = rule.ACLID, rule.ItemID
 	if err != nil {
 		item.RiskLevel = model.RejectLevel
-		return deny(err.Error())
+		return forbidden(item.Command)
 	}
 	if item.actor.primary && item.actor.source == model.CommandSourceAI && req.ParentID == 0 && s.consumeDatabaseGrant(req, rule) {
 		if rule.Action == model.ActionReview {
@@ -207,7 +218,11 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 	switch rule.Action {
 	case model.ActionReject:
 		item.RiskLevel = model.RejectLevel
-		return deny("command rejected by ACL")
+		// Match the terminal parser only when the match is part of the safe display text.
+		if !nested && !item.private && rule.Matched != "" && strings.Contains(item.Command, rule.Matched) {
+			return forbidden(rule.Matched)
+		}
+		return forbidden(item.Command)
 	case model.ActionWarning:
 		item.RiskLevel = model.WarningLevel
 	case model.ActionNotifyAndWarn, model.ActionReview:
@@ -217,14 +232,14 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 		}
 		reviewText := item.Command
 		if item.private {
-			return deny("database command cannot be safely displayed for confirmation")
+			return forbidden(item.Command)
 		}
 		if nested {
 			// Generated arguments can contain earlier query results. Only present
 			// them if the actor already supplied this exact public command.
 			if parent.private || req.Command != parent.Command {
 				item.RiskLevel = model.RejectLevel
-				return deny("generated database operation cannot be displayed in full for confirmation")
+				return forbidden(item.Command)
 			}
 			reviewText = parent.Command
 		}
@@ -292,7 +307,7 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 			}
 			if !approved {
 				item.RiskLevel = model.ReviewReject
-				return deny("command review rejected")
+				return forbidden(item.Command)
 			}
 			item.RiskLevel = model.ReviewAccept
 		}
@@ -304,7 +319,7 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 		}
 	case model.ActionAccept, model.ActionUnknown:
 	default:
-		return deny("unsupported command ACL action")
+		return forbidden(item.Command)
 	}
 	if err := ctx.Err(); err != nil {
 		return commandcontrol.Decision{}, err
@@ -473,10 +488,9 @@ func (c *databaseController) confirm(ctx context.Context, cancel context.CancelF
 		return err
 	}
 	lang := c.server.connOpts.getLang()
-	command := terminalReviewText(sql)
-	message := command + utils.CharNewLine + commandWarningPrompt(lang)
+	message := commandWarningPrompt(lang)
 	if action == model.ActionReview {
-		message = commandReviewPrompt(lang, command)
+		message = commandReviewPrompt(lang, terminalReviewText(sql))
 	}
 	for {
 		if err := c.display(ctx, utils.CharNewLine+message+utils.CharNewLine, prompt); err != nil {

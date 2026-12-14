@@ -46,6 +46,7 @@ type message struct {
 	Raw          string            `json:"raw,omitempty"`
 	Action       Action            `json:"action,omitempty"`
 	Message      string            `json:"message,omitempty"`
+	Notice       bool              `json:"notice,omitempty"`
 	Status       ExecutionStatus   `json:"status,omitempty"`
 	RowsAffected *int64            `json:"rows_affected,omitempty"`
 	RowsReturned *int64            `json:"rows_returned,omitempty"`

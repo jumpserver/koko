@@ -260,6 +260,9 @@ func (c *Client) Execute(ctx context.Context, req Request, run func(context.Cont
 		}
 		fallthrough
 	case Deny, Abort:
+		if decision.Action != Abort && decision.Notice && decision.Message != "" {
+			return DenialNotice(decision.Message)
+		}
 		e := ErrDenied
 		if decision.Action == Abort {
 			e = ErrSessionCanceled

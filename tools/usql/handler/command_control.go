@@ -27,7 +27,11 @@ var (
 )
 
 func (h *Handler) controlInterrupted(err error) bool {
-	return h.control != nil && (h.control.Closed() || errors.Is(err, commandcontrol.ErrSessionCanceled) || errors.Is(err, commandcontrol.ErrCommandCanceled))
+	if h.control == nil {
+		return false
+	}
+	_, denied := errors.AsType[commandcontrol.DenialNotice](err)
+	return denied || h.control.Closed() || errors.Is(err, commandcontrol.ErrSessionCanceled) || errors.Is(err, commandcontrol.ErrCommandCanceled)
 }
 
 func (h *Handler) discardPending() {
