@@ -26,26 +26,28 @@ git clone https://github.com/jumpserver/koko.git
 
 2.编译应用
 
-在 koko 项目下构建应用.
+安装 Go 1.26 或更高版本、C 编译器、`pkg-config`、Node.js 20 和 Yarn，在项目根目录执行以下命令。
+
 ```shell
-make
+make local
 ```
-> 如果构建成功，会在项目下自动生成 build 文件夹，里面包含当前分支各种架构版本的压缩包。
-默认构建的 VERSION 为 [branch name]-[commit]。
-因为使用go mod进行依赖管理，可以设置环境变量 GOPROXY=https://goproxy.io 代理下载部分依赖包。
+
+`make local` 和 `make all` 均构建前端并在 `build/` 下生成当前平台的安装包。发布时分别在 Linux 和 macOS 上原生构建 amd64、arm64 两种架构的安装包。
+
+KoKo 通过 CGO 链接 libghostty-vt 1.1.0。若 `pkg-config` 找不到该版本的 `libghostty-vt-static`，构建脚本会下载[预编译库](https://github.com/LeeEirc/libghostty-vt/releases/tag/ghostty-58deb5fb9250-zig-0.17.1)，按 SHA256SUMS 校验后缓存到 `third_party/libghostty-vt/`。离线构建时可将 `PKG_CONFIG_PATH` 指向已安装库的 `lib/pkgconfig` 目录。
 
 ## 使用 (以 Linux amd64 服务器为例)
 
 1.拷贝压缩包文件到对应的服务器
 
 ```
-通过 make 构建默认的压缩包，文件名如下: 
-koko-[branch name]-[commit]-linux-amd64.tar.gz
+koko-Unknown-linux-amd64.tar.gz
 ```
 
 2.解压编译的压缩包
 ```shell
-tar xzvf koko-[branch name]-[commit]-linux-amd64.tar.gz
+tar xzvf koko-Unknown-linux-amd64.tar.gz
+cd koko-Unknown-linux-amd64
 ```
 
 3.创建配置文件config.yml，配置参数请参考[config_example.yml](https://github.com/jumpserver/koko/blob/master/config_example.yml)文件
@@ -55,8 +57,6 @@ touch config.yml
 
 4.运行koko
 ```shell
-cd koko-[branch name]-[commit]-linux-amd64
-
 ./koko
 ```
 
@@ -72,9 +72,10 @@ $ vim config.yml  # 2. 修改配置文件, 编辑其中的地址 和 bootstrap k
 CORE_HOST: http://127.0.0.1:8080
 BOOTSTRAP_TOKEN: PleaseChangeMe<改成和core一样的>
 
-$ go run cmd/koko/koko.go # 3. 运行, 运行需要 go 如果没有，golang.org 下载安装
+$ make run # 3. 首次运行时构建前端并启动服务
 ```
 
+直接执行 Go 命令前，先用 `make koko-ui` 构建前端，再设置 `CGO_ENABLED=1` 和 `PKG_CONFIG_PATH="$(./utils/setup-libghostty-vt.sh)"`。
 
 2. 运行 ui 前端
 

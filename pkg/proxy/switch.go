@@ -164,7 +164,10 @@ func (s *SwitchSession) generateCommandResult(item *ExecutedCommand) *model.Comm
 // Bridge 桥接两个链接
 func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerConnection) (err error) {
 
-	parser := s.p.GetFilterParser()
+	parser, err := s.p.GetFilterParser()
+	if err != nil {
+		return err
+	}
 	logger.Infof("Conn[%s] create ParseEngine success", userConn.ID())
 	replayRecorder := s.p.GetReplayRecorder()
 	logger.Infof("Conn[%s] create replay success", userConn.ID())
@@ -172,8 +175,8 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	done := make(chan struct{})
 	userInputMessageChan := make(chan *exchange.RoomMessage, 1)
 	// 处理数据流
-	userOutChan, srvOutChan := parser.ParseStream(userInputMessageChan, srvInChan)
 	parser.SetUserInputFilter(s.filterUserInput)
+	userOutChan, srvOutChan := parser.ParseStream(userInputMessageChan, srvInChan)
 
 	defer func() {
 		close(done)
@@ -345,6 +348,10 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 		case win, ok := <-winCh:
 			if !ok {
 				return
+			}
+			if err := parser.TerminalParser.Resize(win.Width, win.Height); err != nil {
+				logger.Warnf("Session[%s] resize terminal parser failed: %s", s.ID, err)
+				continue
 			}
 			_ = srvConn.SetWinSize(win.Width, win.Height)
 			logger.Infof("Session[%s] Window server change: %d*%d",

@@ -1,4 +1,5 @@
 FROM golang:1.26.3-trixie AS stage-go-build
+FROM ghcr.io/jumpserver-dev/libghostty-vt:ghostty-58deb5fb9250-zig-0.17.1-build-4.1 AS libghostty-vt
 
 FROM node:20-trixie
 COPY --from=stage-go-build /usr/local/go/ /usr/local/go/
@@ -73,7 +74,14 @@ RUN --mount=type=cache,target=/usr/local/share/.cache/yarn,sharing=locked,id=kok
 
 WORKDIR /opt/koko/
 
-ENV CGO_ENABLED=0
+COPY --from=libghostty-vt /opt/libghostty-vt /opt/libghostty-vt
+ENV CGO_ENABLED=1
+ENV PKG_CONFIG_PATH=/opt/libghostty-vt/lib/pkgconfig
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && pkg-config --exact-version=1.1.0 libghostty-vt-static
+
 ENV GO111MODULE=on
 
 COPY go.mod go.sum ./

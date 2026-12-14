@@ -21,12 +21,19 @@ KOKOLDFLAGS+=-X 'main.Goversion=$(GOVERSION)'
 KOKOLDFLAGS+=-X 'main.Version=$(VERSION)'
 KOKOLDFLAGS+=-X 'github.com/jumpserver/koko/pkg/config.CipherKey=$(CipherKey)'
 
-KOKOBUILD=CGO_ENABLED=0 go build -trimpath -ldflags "$(KOKOLDFLAGS) ${LDFLAGS}"
+KOKOBUILD=build -trimpath -ldflags "$(KOKOLDFLAGS) ${LDFLAGS}"
 
 UIDIR=ui
 
+define koko_go
+	@set -e; \
+	export GOOS=$(1) GOARCH=$(2) CGO_ENABLED=1; \
+	pc="$$(./utils/setup-libghostty-vt.sh)"; \
+	PKG_CONFIG_PATH="$$pc$${PKG_CONFIG_PATH:+:$$PKG_CONFIG_PATH}" go $(3)
+endef
+
 define make_artifact_full
-	GOOS=$(1) GOARCH=$(2) $(KOKOBUILD) -o $(BUILDDIR)/$(NAME)-$(1)-$(2) $(KOKOSRCFILE)
+	$(call koko_go,$(1),$(2),$(KOKOBUILD) -o $(BUILDDIR)/$(NAME)-$(1)-$(2) $(KOKOSRCFILE))
 	mkdir -p $(BUILDDIR)/$(NAME)-$(VERSION)-$(1)-$(2)/locale/
 	cp $(BUILDDIR)/$(NAME)-$(1)-$(2) $(BUILDDIR)/$(NAME)-$(VERSION)-$(1)-$(2)/$(NAME)
 	cp README.md $(BUILDDIR)/$(NAME)-$(VERSION)-$(1)-$(2)/README.md
@@ -40,22 +47,15 @@ define make_artifact_full
 	rm -rf $(BUILDDIR)/$(NAME)-$(VERSION)-$(1)-$(2) $(BUILDDIR)/$(NAME)-$(1)-$(2)
 endef
 
-build:
-	GOARCH=$(GOARCH) GOOS=$(GOOS) $(KOKOBUILD) -o $(BUILDDIR)/$(NAME) $(KOKOSRCFILE)
+.PHONY: build all local koko-ui libghostty-vt
+build: $(UIDIR)/dist/index.html
+	$(call koko_go,$(GOOS),$(GOARCH),$(KOKOBUILD) -o $(BUILDDIR)/$(NAME) $(KOKOSRCFILE))
 
-all: koko-ui
-	$(call make_artifact_full,darwin,amd64)
-	$(call make_artifact_full,darwin,arm64)
-	$(call make_artifact_full,linux,amd64)
-	$(call make_artifact_full,linux,arm64)
-	$(call make_artifact_full,linux,mips64le)
-	$(call make_artifact_full,linux,ppc64le)
-	$(call make_artifact_full,linux,s390x)
-	$(call make_artifact_full,linux,riscv64)
-	$(call make_artifact_full,linux,loong64)
+all: local
+	@echo "CGO builds are packaged per platform. make all now builds only $(GOOS)-$(GOARCH)."
 
 local: koko-ui
-	$(call make_artifact_full,$(shell go env GOOS),$(shell go env GOARCH))
+	$(call make_artifact_full,$(GOOS),$(GOARCH))
 
 darwin-amd64: koko-ui
 	$(call make_artifact_full,darwin,amd64)
@@ -69,22 +69,10 @@ linux-amd64: koko-ui
 linux-arm64: koko-ui
 	$(call make_artifact_full,linux,arm64)
 
-linux-loong64: koko-ui
-	$(call make_artifact_full,linux,loong64)
+libghostty-vt:
+	@./utils/setup-libghostty-vt.sh
 
-linux-mips64le: koko-ui
-	$(call make_artifact_full,linux,mips64le)
-
-linux-ppc64le: koko-ui
-	$(call make_artifact_full,linux,ppc64le)
-
-linux-s390x: koko-ui
-	$(call make_artifact_full,linux,s390x)
-
-linux-riscv64: koko-ui
-	$(call make_artifact_full,linux,riscv64)
-
-koko-ui:
+koko-ui $(UIDIR)/dist/index.html:
 	@echo "build ui"
 	@cd $(UIDIR) && yarn install && yarn build
 
@@ -104,8 +92,8 @@ clean:
 	-rm -rf $(UIDIR)/dist/*
 
 .PHONY: run
-run:
-	go run ./cmd/koko/
+run: $(UIDIR)/dist/index.html
+	$(call koko_go,$(GOOS),$(GOARCH),run ./cmd/koko/)
 
 .PHONY: run-ui
 run-ui:

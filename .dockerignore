@@ -4,3 +4,4 @@ logs/*
 data/*
 release/*
 ui/node_modules/
+third_party/libghostty-vt/
