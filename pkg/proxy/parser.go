@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +79,13 @@ type Parser struct {
 	inVimState bool
 	once       sync.Once
 	lock       sync.RWMutex
+
+	// isEditorCommand 由命令名（vim/less 等）判定进入 vim 状态，退出备用屏幕前保持
+	isEditorCommand bool
+	// editMarkTail 保存上次输出末尾可能未完整的备用屏幕标记
+	editMarkTail []byte
+	// lastInputCommand 最近一次回车提交的命令，命令结算后仍保留，用于判断谁进入了备用屏幕
+	lastInputCommand string
 
 	command       string
 	output        string
@@ -558,6 +565,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 	if currentCmd, ok1 := p.TerminalParser.WriteInput(b); ok1 {
 		p.sendCommandRecord()
 		p.command = currentCmd
+		p.lastInputCommand = currentCmd
 		p.cmdCreateDate = time.Now()
 		if rule, cmd, ok := p.IsMatchCommandRule(currentCmd); ok {
 			logger.Infof("command_rule_matched session_id=%q command=%q matched_command=%q acl_id=%q acl_name=%q rule_id=%q rule_name=%q action=%q",
@@ -803,11 +811,15 @@ func (p *Parser) parseZmodemState(b []byte) {
 
 // parseVimState 解析vim的状态，处于vim状态中，里面输入的命令不再记录
 func (p *Parser) parseVimState(b []byte) {
-	if !p.isEditMode && IsEditEnterMode(b) {
-		p.isEditMode = true
-		logger.Debugf("Session %s enter edit mode", p.id)
+	// 备用屏幕的进入/退出标记可能被拆到两次输出里，按出现顺序处理
+	for _, enter := range p.scanEditModeSwitches(b) {
+		if enter {
+			p.enterEditMode()
+		} else {
+			p.exitEditMode()
+		}
 	}
-	if p.isEditMode {
+	if p.isEditMode && !p.isEditorCommand {
 		//if !p.inVimState && !p.isScreenMode {
 		//	fmt.Println("-----------hexdump---------")
 		//	fmt.Println(hex.Dump(b))
@@ -826,11 +838,120 @@ func (p *Parser) parseVimState(b []byte) {
 			}
 		}
 	}
-	if p.isEditMode && IsEditExitMode(b) {
-		p.isEditMode = false
-		p.inVimState = false
-		p.isScreenMode = false
-		logger.Debugf("Session %s exit ( edit | vim | screen) mode", p.id)
+}
+
+func (p *Parser) enterEditMode() {
+	if p.isEditMode {
+		return
+	}
+	p.isEditMode = true
+	logger.Debugf("Session %s enter edit mode", p.id)
+	// The command that switched to the alternate screen tells editors and
+	// pagers (whose keystrokes are not shell commands) from tmux/screen.
+	switch command := p.lastInputCommand; {
+	case isTerminalEditorCommand(command):
+		p.inVimState = true
+		p.isEditorCommand = true
+		logger.Debugf("Session %s In vim state: true (%s)", p.id, command)
+	case isTerminalMultiplexerCommand(command):
+		p.isScreenMode = true
+		logger.Debugf("Session %s In screen state: true (%s)", p.id, command)
+	}
+}
+
+func (p *Parser) exitEditMode() {
+	if !p.isEditMode {
+		return
+	}
+	p.isEditMode = false
+	p.inVimState = false
+	p.isScreenMode = false
+	p.isEditorCommand = false
+	logger.Debugf("Session %s exit ( edit | vim | screen) mode", p.id)
+}
+
+type editModeSwitch struct {
+	pos   int
+	enter bool
+}
+
+// scanEditModeSwitches 按出现顺序返回备用屏幕切换（true 为进入）。
+// 拼上上次输出的末尾再匹配，只取结束于本次输出的标记，被拆开的标记也只处理一次
+func (p *Parser) scanEditModeSwitches(b []byte) []bool {
+	tailLen := len(p.editMarkTail)
+	data := make([]byte, 0, tailLen+len(b))
+	data = append(append(data, p.editMarkTail...), b...)
+	keep := min(len(data), maxEditMarkLen-1)
+	p.editMarkTail = append(p.editMarkTail[:0], data[len(data)-keep:]...)
+
+	var switches []editModeSwitch
+	for _, group := range []struct {
+		marks [][]byte
+		enter bool
+	}{{enterMarks, true}, {exitMarks, false}} {
+		for _, mark := range group.marks {
+			for from := 0; ; {
+				i := bytes.Index(data[from:], mark)
+				if i < 0 {
+					break
+				}
+				i += from
+				from = i + 1
+				if i+len(mark) > tailLen {
+					switches = append(switches, editModeSwitch{pos: i, enter: group.enter})
+				}
+			}
+		}
+	}
+	sort.Slice(switches, func(i, j int) bool { return switches[i].pos < switches[j].pos })
+	result := make([]bool, len(switches))
+	for i := range switches {
+		result[i] = switches[i].enter
+	}
+	return result
+}
+
+var maxEditMarkLen = func() int {
+	n := 0
+	for _, mark := range append(append([][]byte{}, enterMarks...), exitMarks...) {
+		n = max(n, len(mark))
+	}
+	return n
+}()
+
+func terminalCommandName(command string) string {
+	fields := strings.Fields(command)
+	for len(fields) > 0 {
+		field := strings.Trim(fields[0], "'\"")
+		fields = fields[1:]
+		if strings.Contains(field, "=") || field == "sudo" || field == "env" ||
+			field == "command" || field == "exec" {
+			continue
+		}
+		if index := strings.LastIndexByte(field, '/'); index >= 0 {
+			field = field[index+1:]
+		}
+		return field
+	}
+	return ""
+}
+
+func isTerminalMultiplexerCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "tmux", "screen":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalEditorCommand(command string) bool {
+	switch terminalCommandName(command) {
+	case "vi", "view", "vim", "vimdiff", "nvim", "nano", "emacs",
+		"less", "more", "man", "top", "htop":
+		return true
+	default:
+		return false
 	}
 }
 
