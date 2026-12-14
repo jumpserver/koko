@@ -129,6 +129,10 @@ func stripNewLine(cmd string) string {
 	return cmd
 }
 
+func commandForbiddenMessage(lang i18n.LanguageCode, command string) string {
+	return fmt.Sprintf(lang.T("Command `%s` is forbidden"), command)
+}
+
 func commandWarningPrompt(lang i18n.LanguageCode) string {
 	return lang.T("The command you executed is risky and an alert notification will be sent to the administrator. Do you want to continue?[Y/N]")
 }
