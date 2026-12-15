@@ -557,7 +557,12 @@ func (g *GuacamoleTunnelServer) Share(ctx *gin.Context) {
 	defer ws.Close()
 	record, err := auth.JoinShareRoom(ctx, g.JmsService)
 	if err != nil {
-		instruction := NewJMSGuacamoleError(1006, err.Error())
+		instruction := ErrAPIFailed
+		if reason, ok := record.Err.(string); ok && reason != "" {
+			instruction = NewJMSGuacamoleError(1012, reason)
+		} else {
+			logger.Errorf("Join share room failed: %s", err)
+		}
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(instruction.String()))
 		return
 	}
