@@ -268,6 +268,46 @@ func TestQueueTimeoutAndExecutionBudget(t *testing.T) {
 	})
 }
 
+func TestCommandApprovalRetriesOnlyAuthorize(t *testing.T) {
+	r := fileTestRuntime(t)
+	r.running = make(chan struct{}, 1)
+	a := Action{ID: "cmd", SessionID: "session", Kind: "execute_command", Status: "accepted"}
+	if err := r.journal.PutAction(a, "capability"); err != nil {
+		t.Fatal(err)
+	}
+	s := &liveSession{info: Session{ID: a.SessionID, Status: "active", SessionToken: "capability"},
+		connection: &assetexec.Connection{}, gate: make(chan struct{}, 1)}
+	synctest.Test(t, func(t *testing.T) {
+		checks, claims := 0, 0
+		r.core = coreFunc(func(_ context.Context, path string, _ any, out any) error {
+			switch path {
+			case "actions/cmd/authorize/":
+				checks++
+				switch checks {
+				case 1, 3:
+					return &CoreError{Status: 503}
+				case 2:
+					return respond(out, Action{Status: "awaiting_approval"})
+				case 4:
+					return respond(out, Action{Status: "queued"})
+				}
+			case "sessions/session/check/":
+				return nil
+			case "actions/cmd/claim/":
+				claims++
+				return &CoreError{Status: 503}
+			}
+			t.Fatalf("unexpected Core call %s", path)
+			return nil
+		})
+		r.run(t.Context(), a, s)
+		rec, err := r.journal.Action(a.ID)
+		if err != nil || checks != 4 || claims != 1 || rec.Action.Status != "unknown" {
+			t.Fatalf("checks=%d claims=%d status=%s err=%v", checks, claims, rec.Action.Status, err)
+		}
+	})
+}
+
 func TestOpenSessionRetriesOnlyApprovalCheck(t *testing.T) {
 	r := fileTestRuntime(t)
 	s := &liveSession{info: Session{ID: "session", ActionID: "connect", Status: "awaiting_approval"}}
