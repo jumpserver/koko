@@ -51,6 +51,7 @@ type Manifest struct {
 
 type Part struct {
 	Name     string `json:"name"`
+	Track    string `json:"track,omitempty"`
 	Start    int64  `json:"start"`
 	End      int64  `json:"end"`
 	Duration int64  `json:"duration"`
@@ -76,10 +77,12 @@ func (m *Manifest) Commit(dir string, durationMS int64) error {
 	}
 	m.Files = []Part{{Name: name, End: durationMS, Duration: durationMS, Size: info.Size()}}
 	if m.Type == "asciicast" {
+		m.Files[0].Track = "terminal"
 		video, start, err := x11Part(dir)
 		if err == nil {
 			// An empty type lets Luna choose the player from each part's suffix.
 			m.Type = ""
+			video.Track = "x11"
 			video.Start = max(0, start.Sub(m.DateStart).Milliseconds())
 			video.End = video.Start + video.Duration
 			m.Files = append(m.Files, video)

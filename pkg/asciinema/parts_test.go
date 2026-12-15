@@ -52,7 +52,7 @@ func TestRecoverX11OnlyReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		m, err := replay.Load(dir)
-		if err != nil || m.Type != "mp4" || m.DateStart.Unix() != 101 || m.DateEnd.Unix() != 103 {
+		if err != nil || m.Type != "mp4" || m.Files[0].Track != "x11" || m.DateStart.Unix() != 101 || m.DateEnd.Unix() != 103 {
 			t.Fatalf("%s replay %+v: %v", stage, m, err)
 		}
 		if stage == "temporary" {
@@ -68,8 +68,16 @@ func TestCastWithX11Replay(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte("{\"version\":2,\"timestamp\":100}\n[1,\"o\",\"shell>\"]\n")
-	if err := os.WriteFile(filepath.Join(dir, "sid.cast"), raw, 0600); err != nil {
+	var raw bytes.Buffer
+	start := time.UnixMilli(100750)
+	w := NewWriter(&raw, WithTimestamp(start))
+	if err := w.WriteHeader(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteStdout(1, []byte("shell>")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sid.cast"), raw.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
 	video := filepath.Join(dir, "sid.1.part.mp4")
@@ -78,7 +86,8 @@ func TestCastWithX11Replay(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := replay.Load(dir)
-	if err != nil || m.Type != "" || len(m.Files) != 2 || m.Files[1].Start != 1000 || m.DateEnd.Unix() != 103 {
+	if err != nil || m.Type != "" || len(m.Files) != 2 || m.Files[0].Track != "terminal" || m.Files[1].Track != "x11" ||
+		!m.DateStart.Equal(start) || m.Files[1].Start != 250 || m.DateEnd.UnixMilli() != 103000 {
 		t.Fatalf("mixed replay %+v: %v", m, err)
 	}
 	var sent []string
@@ -93,6 +102,10 @@ func TestCastWithX11Replay(t *testing.T) {
 	sent = nil
 	if _, err := replay.Upload(dir, send); err != nil || !slices.Equal(sent, []string{"sid.0.part.cast.gz", m.Filename()}) {
 		t.Fatalf("cast recovery %v: %v", sent, err)
+	}
+	m, err = replay.Load(dir)
+	if err != nil || m.Type != "asciicast" || m.Files[0].Track != "terminal" || m.DateEnd.UnixMilli() != 101750 {
+		t.Fatalf("terminal fallback %+v: %v", m, err)
 	}
 }
 

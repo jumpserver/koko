@@ -50,6 +50,7 @@ func (w *Writer) WriteHeader() error {
 			Shell: w.EnvShell,
 			Term:  w.EnvTerm,
 		},
+		SubsecondNanos: int64(w.Timestamp.Nanosecond()),
 	}
 	raw, err := json.Marshal(header)
 	if err != nil {
@@ -98,6 +99,10 @@ type Header struct {
 	Timestamp int64  `json:"timestamp"`
 	Title     string `json:"title"`
 	Env       Env    `json:"env"`
+
+	// Keep the v2 timestamp in whole seconds and retain the event clock's
+	// fractional origin for aligning X11 after a recorder restart.
+	SubsecondNanos int64 `json:"subsecond_nanos,omitempty"`
 }
 
 type Env struct {

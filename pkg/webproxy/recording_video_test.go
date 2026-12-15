@@ -92,7 +92,7 @@ func TestNativeVideoFinalization(t *testing.T) {
 			t.Fatalf("manifest %+v: %v", manifest, err)
 		}
 		part := manifest.Files[0]
-		if part.Duration <= 0 || part.Size <= 0 {
+		if part.Duration <= 0 || part.Size <= 0 || part.Track != "" {
 			t.Fatal(part)
 		}
 		cmd := exec.CommandContext(t.Context(), ffmpeg, "-loglevel", "error", "-xerror", "-threads", "1", "-i", filepath.Join(dir, part.Name), "-frames:v", "1", "-c:v", "libx264", "-threads", "1", "-y", filepath.Join(t.TempDir(), "decoded.mp4"))

@@ -50,7 +50,7 @@ func PrepareReplay(dir string) error {
 	if err != nil {
 		return err
 	}
-	m.DateStart = time.Unix(h.Timestamp, 0).UTC()
+	m.DateStart = time.Unix(h.Timestamp, h.SubsecondNanos).UTC()
 	if err := m.Commit(dir, int64(math.Round(end*1000))); err != nil {
 		return err
 	}
@@ -87,7 +87,8 @@ func copyCast(src io.Reader, out io.Writer) (Header, float64, error) {
 	if !scan.Scan() {
 		return h, 0, errors.Join(io.ErrUnexpectedEOF, scan.Err())
 	}
-	if err := json.Unmarshal(scan.Bytes(), &h); err != nil || h.Timestamp <= 0 || h.Version != version {
+	if err := json.Unmarshal(scan.Bytes(), &h); err != nil || h.Timestamp <= 0 || h.Version != version ||
+		h.SubsecondNanos < 0 || h.SubsecondNanos >= int64(time.Second) {
 		return h, 0, errors.New("invalid cast header")
 	}
 	if _, err := out.Write(append(scan.Bytes(), '\n')); err != nil {

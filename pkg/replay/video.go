@@ -32,6 +32,11 @@ func PrepareVideoReplay(dir string) error {
 	if err != nil {
 		return err
 	}
+	// The empty cast distinguishes a promoted X11 capture from a Web MP4
+	// even if recovery resumes after the rename.
+	if cast, err := os.Stat(filepath.Join(dir, m.ID+".cast")); err == nil && cast.Size() == 0 {
+		part.Track = "x11"
+	}
 	part.End = part.Duration
 	m.DateStart, m.Files = start, []Part{part}
 	return m.publish(dir)
