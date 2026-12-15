@@ -399,22 +399,29 @@ func (r *Runtime) sessionCall(ctx context.Context, s Session, operation string, 
 	return r.core.Call(ctx, path, extra, result)
 }
 
-// Only retry the status check while the user is completing authorization.
-// Credential release and dispatch must never be replayed by this loop.
 func (r *Runtime) checkOpeningSession(ctx context.Context, info Session) (Session, error) {
-	const maxRetries = 3
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return Session{}, err
-		}
+	return checkApproval(ctx, info.Status == "awaiting_approval", func() (Session, error) {
 		var checked Session
 		err := r.sessionCall(ctx, info, "check", nil, &checked)
+		return checked, err
+	})
+}
+
+// Only retry approval checks. Credential release and dispatch claims must never be replayed.
+func checkApproval[T any](ctx context.Context, retryTransient bool, check func() (T, error)) (T, error) {
+	const maxRetries = 3
+	var zero T
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		checked, err := check()
 		if err == nil {
 			return checked, nil
 		}
 		var failure *CoreError
-		if info.Status != "awaiting_approval" || attempt == maxRetries || !errors.As(err, &failure) {
-			return Session{}, err
+		if !retryTransient || attempt == maxRetries || !errors.As(err, &failure) {
+			return zero, err
 		}
 		switch failure.Status {
 		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
@@ -422,11 +429,11 @@ func (r *Runtime) checkOpeningSession(ctx context.Context, info Session) (Sessio
 			delay := max(time.Second<<attempt, time.Duration(failure.RetryAfterMS)*time.Millisecond)
 			select {
 			case <-ctx.Done():
-				return Session{}, ctx.Err()
+				return zero, ctx.Err()
 			case <-time.After(delay):
 			}
 		default:
-			return Session{}, err
+			return zero, err
 		}
 	}
 }
@@ -760,7 +767,10 @@ func (r *Runtime) run(ctx context.Context, action Action, s *liveSession) {
 	s.mu.Unlock()
 	finish := func(state string, result map[string]any) { r.finish(action.ID, state, result) }
 	for {
-		checked, err := r.authorize(queueCtx, action, info)
+		// Core reuses the ticket for this action ID even if the first response was lost.
+		checked, err := checkApproval(queueCtx, action.Kind == "execute_command", func() (Action, error) {
+			return r.authorize(queueCtx, action, info)
+		})
 		if err != nil {
 			if queueCtx.Err() != nil {
 				finish("expired", map[string]any{"error": "approval or queue timeout"})

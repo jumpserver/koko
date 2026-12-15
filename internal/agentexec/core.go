@@ -17,6 +17,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/httplib"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/logger"
 )
 
 const corePrefix = "/api/v1/terminal/agent/"
@@ -121,8 +122,13 @@ func NewCoreClient(base string, key model.AccessKey) (*CoreClient, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || key.ID == "" || key.Secret == "" {
 		return nil, errors.New("valid Core address and registered component credentials are required")
 	}
+	transport := httplib.NewTransport(false)
+	if tr, ok := transport.(*http.Transport); ok {
+		// Retire idle connections before Core's 2s keep-alive races the next approval poll.
+		tr.IdleConnTimeout = time.Second
+	}
 	return &CoreClient{base: strings.TrimRight(base, "/"), sign: httplib.SigAuth{KeyID: key.ID, SecretID: key.Secret},
-		client: &http.Client{Timeout: 10 * time.Second, Transport: httplib.NewTransport(false), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		client: &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *CoreClient) Call(ctx context.Context, path string, body, result any) error {
@@ -141,6 +147,7 @@ func (c *CoreClient) Call(ctx context.Context, path string, body, result any) er
 	}
 	response, err := c.client.Do(req)
 	if err != nil {
+		logger.Debugf("Agent Core transport error for %s: %v", path, err)
 		return &CoreError{Status: http.StatusServiceUnavailable, Operation: path}
 	}
 	defer response.Body.Close()
