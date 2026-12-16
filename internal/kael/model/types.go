@@ -57,12 +57,13 @@ type Result struct {
 type ErrorKind string
 
 const (
-	ErrorAuthentication ErrorKind = "authentication"
-	ErrorRateLimit      ErrorKind = "rate_limit"
-	ErrorTimeout        ErrorKind = "timeout"
-	ErrorUnavailable    ErrorKind = "unavailable"
-	ErrorInvalidRequest ErrorKind = "invalid_request"
-	ErrorInvalidOutput  ErrorKind = "invalid_output"
+	ErrorAuthentication  ErrorKind = "authentication"
+	ErrorRateLimit       ErrorKind = "rate_limit"
+	ErrorTimeout         ErrorKind = "timeout"
+	ErrorUnavailable     ErrorKind = "unavailable"
+	ErrorInvalidRequest  ErrorKind = "invalid_request"
+	ErrorContextExceeded ErrorKind = "context_exceeded"
+	ErrorInvalidOutput   ErrorKind = "invalid_output"
 )
 
 type ProviderError struct {

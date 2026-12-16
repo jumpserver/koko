@@ -20,7 +20,7 @@ const (
 	MaxQueuedRuns         = 64
 	MaxToolCalls          = 128
 	MaxPageSize           = 256
-	MaxExtractedTextBytes = 40 * 1024
+	MaxExtractedTextBytes = 512 * 1024
 	MaxImagePixels        = 40 * 1000 * 1000
 )
 

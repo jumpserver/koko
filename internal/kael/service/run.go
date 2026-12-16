@@ -598,7 +598,7 @@ func (s *Service) runtimeInput(ctx context.Context, run *domain.Run) (agentrunti
 		parts := []model.ContentPart{{Type: "text", Text: description}}
 		if artifact.Kind == "image" {
 			if artifact.Size > int64(domain.MaxContextBytes)*3/4 {
-				return agentruntime.Input{}, output, fmt.Errorf("image artifact exceeds the model context limit")
+				return agentruntime.Input{}, output, &model.ProviderError{Kind: model.ErrorContextExceeded, Message: "image artifact exceeds the model context limit"}
 			}
 			content, readErr := os.ReadFile(filepath.Join(s.artifactDir, artifact.StorageKey))
 			if readErr != nil {

@@ -25,6 +25,8 @@ func publicFailure(err error) (code, detail, stage, next string) {
 			return "model_rate_limit", "The model service is currently rate limited.", stage, "retry_later"
 		case model.ErrorTimeout:
 			return "model_timeout", "The model service did not respond in time.", stage, "retry_later"
+		case model.ErrorContextExceeded:
+			return "model_context_exceeded", "The conversation and attachments exceed the model input limit.", stage, "reduce_input"
 		case model.ErrorInvalidRequest:
 			return "model_invalid_request", "The model service could not accept this request.", stage, "check_model_config"
 		case model.ErrorInvalidOutput:
