@@ -256,6 +256,16 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 		if tool.OutputSchema == nil || tool.Annotations == nil {
 			t.Fatalf("%s omitted its result schema or annotations", tool.Name)
 		}
+		output, err := json.Marshal(tool.OutputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLinks := tool.Name == "connect_asset" || tool.Name == "query_sessions" || tool.Name == "query_actions"
+		for _, field := range []string{"authorization_url", "ticket_url"} {
+			if strings.Contains(string(output), `"`+field+`":`) != wantLinks {
+				t.Fatalf("%s output schema has incorrect %s visibility (want present=%t)", tool.Name, field, wantLinks)
+			}
+		}
 		readOnly, ok := expectedTools[tool.Name]
 		if !ok || tool.Annotations.ReadOnlyHint != readOnly || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint == readOnly {
 			t.Fatalf("unexpected tool or unsafe annotation: %s", tool.Name)

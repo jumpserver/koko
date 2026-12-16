@@ -97,19 +97,22 @@ func outputSchema(name string) *jsonschema.Schema {
 		"is_terminal": {Type: "boolean"}, "output_complete": {Type: "boolean"},
 		"events": {Type: "array"}, "output": {Type: "array"}, "next_cursor": text(),
 	}}
-	for _, schema := range []*jsonschema.Schema{session, success} {
+	withConnectionLinks := func(schema *jsonschema.Schema) *jsonschema.Schema {
 		schema.Properties["authorization_url"] = &jsonschema.Schema{Type: "string", Description: "Only the requesting user can open this page to complete connection requirements."}
 		schema.Properties["ticket_url"] = &jsonschema.Schema{Type: "string", Description: "JumpServer ticket for the current reviewer. Use the same link across approval levels."}
+		return schema
 	}
 	switch name {
 	case "search_assets":
 		success = list
-	case "connect_asset", "disconnect_asset":
+	case "connect_asset":
+		success = withConnectionLinks(session)
+	case "disconnect_asset":
 		success = session
 	case "query_sessions":
-		success = &jsonschema.Schema{Type: "object", AnyOf: []*jsonschema.Schema{session, list}}
+		success = &jsonschema.Schema{Type: "object", AnyOf: []*jsonschema.Schema{withConnectionLinks(session), list}}
 	case "query_actions":
-		success = &jsonschema.Schema{Type: "object", AnyOf: []*jsonschema.Schema{success, list}}
+		success = &jsonschema.Schema{Type: "object", AnyOf: []*jsonschema.Schema{withConnectionLinks(success), list}}
 	}
 	failure := &jsonschema.Schema{Type: "object", Required: []string{"error"}, Properties: map[string]*jsonschema.Schema{
 		"error": {Type: "object", Required: []string{"code", "message", "retryable", "retry_mode", "next_step"}, Properties: map[string]*jsonschema.Schema{
