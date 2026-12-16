@@ -793,7 +793,7 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	switch serviceErr.Kind {
 	case service.Invalid:
 		status = http.StatusBadRequest
-		if serviceErr.Code == "artifact_too_large" {
+		if serviceErr.Code == "artifact_too_large" || serviceErr.Code == "artifact_text_too_large" {
 			status = http.StatusRequestEntityTooLarge
 		}
 	case service.NotFound:

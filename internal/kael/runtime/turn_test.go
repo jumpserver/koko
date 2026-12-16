@@ -153,6 +153,8 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 		{`"other"`, "unexpected status 502 Bad Gateway: private response, url: private URL", "", "other (HTTP 502)", model.ErrorUnavailable},
 		{`{"httpConnectionFailed":{"httpStatusCode":401}}`, "Bearer secret", "", "httpConnectionFailed (HTTP 401)", model.ErrorAuthentication},
 		{`{"responseStreamDisconnected":{"httpStatusCode":null}}`, "provider URL", "connection reset by peer: private URL", "responseStreamDisconnected: connection reset by peer", model.ErrorUnavailable},
+		{`"contextWindowExceeded"`, "", "", "contextWindowExceeded", model.ErrorContextExceeded},
+		{`"other"`, `{"error":{"code":"context_length_exceeded","message":"private data"}}`, "", "contextWindowExceeded", model.ErrorContextExceeded},
 		{`"usageLimitExceeded"`, "", "", "usageLimitExceeded", model.ErrorRateLimit},
 		{`null`, "timed out fetching private URL", "", "unknown: timed out", model.ErrorUnavailable},
 	} {

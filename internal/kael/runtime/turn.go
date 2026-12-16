@@ -262,6 +262,18 @@ func codexFailure(failure turnError) error {
 	if !codexErrorName.MatchString(name) {
 		name = "unknown"
 	}
+	// Some Codex versions put the provider's HTTP 400 JSON body in Message.
+	// Read only the error code; never expose the body in logs or UI.
+	if name == "other" || name == "unknown" {
+		var response struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(failure.Message), &response) == nil && response.Error.Code == "context_length_exceeded" {
+			name = "contextWindowExceeded"
+		}
+	}
 	// Older runtimes report "other" and only include the HTTP status in the message.
 	if status == 0 {
 		if match := codexHTTPStatus.FindStringSubmatch(failure.Message); match != nil {
@@ -286,7 +298,7 @@ func codexFailure(failure turnError) error {
 	case name == "usageLimitExceeded":
 		kind = model.ErrorRateLimit
 	case name == "contextWindowExceeded":
-		kind = model.ErrorInvalidRequest
+		kind = model.ErrorContextExceeded
 	case status == 401 || status == 403:
 		kind = model.ErrorAuthentication
 	}
