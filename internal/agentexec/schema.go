@@ -97,6 +97,10 @@ func outputSchema(name string) *jsonschema.Schema {
 		"is_terminal": {Type: "boolean"}, "output_complete": {Type: "boolean"},
 		"events": {Type: "array"}, "output": {Type: "array"}, "next_cursor": text(),
 	}}
+	for _, schema := range []*jsonschema.Schema{session, success} {
+		schema.Properties["authorization_url"] = &jsonschema.Schema{Type: "string", Description: "Only the requesting user can open this page to complete connection requirements."}
+		schema.Properties["ticket_url"] = &jsonschema.Schema{Type: "string", Description: "JumpServer ticket for the current reviewer. Use the same link across approval levels."}
+	}
 	switch name {
 	case "search_assets":
 		success = list

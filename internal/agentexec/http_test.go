@@ -20,13 +20,15 @@ import (
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+const reviewTicketPath = "/ui/#/tickets/tickets/ticket?type=login_asset_confirm"
+
 func httpTestEndpoint(t *testing.T, scheme string) (*Runtime, *HTTP, *atomic.Int32, chan string) {
 	t.Helper()
 	r := fileTestRuntime(t)
 	resource, issuer := scheme+"://mcp.example/mcp", scheme+"://jumpserver.example"
 	r.opts.MaxSessions = 128
 	p := Principal{ContextToken: "context", UserID: "user", ClientID: "desktop", Resource: resource, AllOrganizations: true, Scopes: []string{"agent:access"}, ExpiresAt: time.Now().Add(time.Hour)}
-	r.sessions = map[string]*liveSession{"session": {owner: owner(p), key: "connect-key", connection: &assetexec.Connection{}, info: Session{ID: "session", ActionID: "connect", Status: "active", SessionToken: "capability", ApprovalURL: "/core/approve/"}}}
+	r.sessions = map[string]*liveSession{"session": {owner: owner(p), key: "connect-key", connection: &assetexec.Connection{}, info: Session{ID: "session", ActionID: "connect", Status: "active", SessionToken: "capability"}}}
 	var introspections atomic.Int32
 	remote := make(chan string, 1)
 	r.core = coreFunc(func(_ context.Context, path string, body, out any) error {
@@ -47,16 +49,16 @@ func httpTestEndpoint(t *testing.T, scheme string) (*Runtime, *HTTP, *atomic.Int
 			}
 			return respond(out, map[string]any{"results": []any{map[string]any{"id": "asset"}}})
 		case "sessions/get/":
-			return respond(out, map[string]any{"session_id": "session", "session_token": "private", "approval_url": "/core/approve/"})
+			return respond(out, map[string]any{"session_id": "session", "session_token": "private"})
 		case "sessions/list/", "actions/list/":
-			return respond(out, map[string]any{"results": []any{map[string]any{"session_id": "session", "action_id": "approval", "approval_url": "/core/approve/"}}})
+			return respond(out, map[string]any{"results": []any{map[string]any{"session_id": "session", "action_id": "approval", "ticket_url": reviewTicketPath}}})
 		case "actions/lookup/":
 			return respond(out, Action{ID: "approval", ActionID: "approval"})
 		case "sessions/":
 			remote <- values["remote_addr"].(string)
-			return respond(out, Session{ID: "session", ActionID: "connect", SessionToken: "capability"})
+			return respond(out, Session{ID: "session", ActionID: "connect", SessionToken: "capability", AuthorizationURL: "/core/auth/agent/session/session/"})
 		case "actions/approval/get/":
-			return respond(out, Action{ID: "approval", Status: "awaiting_approval", ApprovalURL: "/core/approve/", HandoffURL: "/core/handoff/", Result: map[string]any{"handoff_url": "/core/handoff/"}})
+			return respond(out, Action{ID: "approval", Status: "awaiting_approval", Kind: "connect_asset", TicketURL: reviewTicketPath, HandoffURL: "/core/handoff/", Result: map[string]any{"handoff_url": "/core/handoff/"}})
 		case "actions/expired/get/":
 			return &CoreError{Status: http.StatusGone, Operation: path, Code: "result_expired"}
 		case "actions/upload/get/", "actions/upload/authorize/":
@@ -291,7 +293,7 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 		t.Fatal("search did not preserve authenticated result")
 	}
 	value := call("query_actions", map[string]any{"operation": "get", "action_id": "approval"})
-	for key, expected := range map[string]string{"approval_url": issuer + "/core/approve/", "handoff_url": issuer + "/core/handoff/"} {
+	for key, expected := range map[string]string{"ticket_url": issuer + reviewTicketPath, "next_step": "open_approval", "handoff_url": issuer + "/core/handoff/"} {
 		if value[key] != expected {
 			t.Fatalf("relative %s escaped public normalization: %v", key, value[key])
 		}
@@ -311,7 +313,7 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 			args["session_id"] = "session"
 		}
 		value := call(name, args)
-		if value["results"].([]any)[0].(map[string]any)["approval_url"] != issuer+"/core/approve/" {
+		if value["results"].([]any)[0].(map[string]any)["ticket_url"] != issuer+reviewTicketPath {
 			t.Fatal("recovery approval link remained relative", name)
 		}
 	}
@@ -356,8 +358,8 @@ func testHTTPMCPNativeSDKAndAbsolutePublicLinks(t *testing.T, scheme string) {
 		}
 	}
 	value = call("connect_asset", map[string]any{"asset_id": "asset", "account": "root", "protocol": "ssh", "idempotency_key": "connect-key"})
-	if value["approval_url"] != issuer+"/core/approve/" {
-		t.Fatal("public session approval remained relative")
+	if value["authorization_url"] != issuer+"/core/auth/agent/session/session/" || value["ticket_url"] != nil {
+		t.Fatal("owner authorization exposed as a reviewer link")
 	}
 	if value["session_token"] != nil {
 		t.Fatal("private capability exposed")
@@ -714,6 +716,28 @@ func TestHTTPFileTransferLengthAndReadLimits(t *testing.T) {
 	endpoint.Handler.ServeHTTP(response, req)
 	if response.Code != 200 || response.Body.String() != "12345678" || response.Header().Get("Content-Length") != "8" || response.Header().Get("X-Content-SHA256") != digest {
 		t.Fatal("download did not preserve verified bytes and metadata")
+	}
+}
+
+func TestConnectionApprovalSteps(t *testing.T) {
+	const issuer = "https://jumpserver.example"
+	const ownerPage = "/core/auth/agent/session/session/"
+	r := &Runtime{}
+	session := Session{Status: "awaiting_approval"}
+	if v := r.publicSession(session); v["next_step"] != "poll_connection" || v["poll_after_ms"] == nil {
+		t.Fatal("connection must wait for the first ticket check")
+	}
+	action := Action{Kind: "connect_asset", Status: "awaiting_approval"}
+	describeAction(&action, Principal{})
+	if action.NextStep != "poll_action" || action.PollAfterMS == 0 {
+		t.Fatal("stopped polling before Core created the ticket")
+	}
+	action.NextStep = ""
+	action.AuthorizationURL = ownerPage
+	describeAction(&action, Principal{})
+	result := normalizeToolResult(action, issuer).(Action)
+	if result.NextStep != "open_authorization" || result.AuthorizationURL != issuer+ownerPage || result.TicketURL != "" {
+		t.Fatal("requester must complete authorization before review")
 	}
 }
 

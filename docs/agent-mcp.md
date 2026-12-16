@@ -107,7 +107,7 @@ Koko 启动时即通过现有组件配置接口获取 MCP 开关和地址，此�
 1. 在浏览器登录 JumpServer 并确认授权，无需选择组织。没有可访问组织的用户不能授权。
 2. Agent 通过 `initialize`、`tools/list` 发现工具，用 `search_assets` 查询本人在全部可访问组织中获准使用的资产、账号和协议。结果携带组织名称和 ID，按统一顺序分页。
 3. 调用 `connect_asset`，保存返回的 `session_id` 和连接 `action_id`，通过 `query_actions(operation=get)` 查询连接或审批状态。
-4. 遇到审批、MFA、原因填写或个人凭据要求，用户打开返回的 JumpServer 页面完成流程，再回到 Agent 查询或继续操作。Agent 的工具确认不能代替 Core 审批。
+4. 按 `next_step` 处理连接要求。收到 `open_authorization` 时，由 MCP 授权用户本人打开 `authorization_url`，填写连接原因、完成 MFA 或提供个人凭据。收到 `open_approval` 时，当前审批人通过 `ticket_url` 进入工单。多级审批共用同一工单，后续审批人等流程到达自己的节点再处理。工单生成前按 `poll_after_ms` 继续查询，勿自行拼接链接或将申请人的授权页转发给审批人。
 5. 连接就绪后提交命令、SQL 或 SFTP 操作，保存 `action_id` 并查询到终态。结束后调用 `disconnect_asset` 释放连接。
 
 OAuth 使用 authorization code、PKCE S256、`agent:access` scope 和精确的 MCP resource。授权范围绑定到每次授权及后续刷新，不能通过 header 扩大；无需发送 `X-JMS-ORG`。授权覆盖本人当前可访问的全部组织，每次请求重新校验组织资格；组织成员关系移除后，已有上下文也不能继续访问该组织。连接根据资产 ID 自动定位实际组织，账号、协议、审批和操作权限仍在该组织内校验，会话和操作审计也归属该组织。

@@ -63,7 +63,8 @@ type Session struct {
 	SessionToken        string         `json:"session_token,omitempty"`
 	TerminalSessionID   string         `json:"terminal_session_id,omitempty"`
 	Protocol            string         `json:"protocol,omitempty"`
-	ApprovalURL         string         `json:"approval_url,omitempty"`
+	AuthorizationURL    string         `json:"authorization_url,omitempty"`
+	TicketURL           string         `json:"ticket_url,omitempty"`
 	ExpiresAt           time.Time      `json:"expires_at,omitempty"`
 	RequiresTerminal    bool           `json:"requires_terminal,omitempty"`
 	Capabilities        map[string]any `json:"capabilities,omitempty"`
@@ -78,6 +79,8 @@ type Action struct {
 	Request              map[string]any `json:"request,omitempty"`
 	RequestHash          string         `json:"request_hash,omitempty"`
 	Result               map[string]any `json:"result,omitempty"`
+	AuthorizationURL     string         `json:"authorization_url,omitempty"`
+	TicketURL            string         `json:"ticket_url,omitempty"`
 	ApprovalURL          string         `json:"approval_url,omitempty"`
 	CancelRequested      bool           `json:"cancel_requested,omitempty"`
 	AuditStatus          string         `json:"audit_status,omitempty"`
