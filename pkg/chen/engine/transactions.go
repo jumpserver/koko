@@ -40,11 +40,14 @@ func (v *Server) consoleTransactionState(w http.ResponseWriter, r *http.Request)
 // A negative receipt is valid only for this live manual transaction. A later
 // explicit retry must reuse the request ID and revision checked by the worker.
 func (v *Server) rollbackReceipt(w http.ResponseWriter, r *http.Request) {
-	s, c, ctx, done := v.catalogConsole(w, r)
+	s := v.auth(w, r, false)
 	if s == nil {
 		return
 	}
-	defer done()
+	c := v.findConsole(w, r, s)
+	if c == nil {
+		return
+	}
 	query := r.URL.Query()
 	requestID := query.Get("request_id")
 	revision, err := strconv.ParseUint(query.Get("transaction_revision"), 10, 64)
@@ -52,6 +55,10 @@ func (v *Server) rollbackReceipt(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_transaction_action", "A rollback request ID and original transaction revision are required")
 		return
 	}
+	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+	defer cancel()
+	s.grant.SetBusy(true)
+	defer s.grant.SetBusy(false)
 	if err := v.auditCatalog(ctx, s, c, "rollback-receipt"); err != nil {
 		fail(w, 503, "audit_persistence_failed", "Rollback receipt access could not be audited")
 		return
@@ -72,8 +79,16 @@ func (v *Server) rollbackReceipt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]ExecutionView{"execution": e.snapshot()})
 		return
 	}
+	// An admitted rollback can hold the connection while awaiting confirmation.
+	// Only a negative receipt needs the live transaction. Never wait under s.mu.
+	if !c.mu.TryLock() {
+		s.mu.Unlock()
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
 	tx := c.transaction.Load()
 	active := c.manual && c.manualTx != nil && tx != nil && tx.Manual && tx.State == "active" && tx.Revision == revision
+	c.mu.Unlock()
 	busy := c.executionConflictLocked(true)
 	s.mu.Unlock()
 	if busy {

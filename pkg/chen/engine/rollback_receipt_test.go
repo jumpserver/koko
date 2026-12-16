@@ -72,6 +72,15 @@ func TestRollbackReceiptContract(t *testing.T) {
 	}
 	e := <-c.queue
 	defer e.cancel()
+	// The worker holds the connection while waiting for an explicit decision.
+	c.mu.Lock()
+	e.view.Status = "waiting_review"
+	e.view.Confirmation = &ExecutionConfirmation{ID: "approval", Kind: "review", SQL: "ROLLBACK"}
+	read(receipt, "fixture", 200, `"id":"approval"`)
+	read(strings.Replace(receipt, "request_id=close", "request_id=other", 1), "fixture", 409, "console_busy")
+	read(strings.TrimSuffix(receipt, "3")+"2", "fixture", 409, "idempotency_conflict")
+	e.view.Confirmation = nil
+	c.mu.Unlock()
 	read(receipt, "fixture", 200, `"execution":{`)
 	read(receipt, "fixture", 200, e.view.ID)
 	read(strings.Replace(receipt, "request_id=close", "request_id=other", 1), "fixture", 409, "console_busy")

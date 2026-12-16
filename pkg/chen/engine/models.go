@@ -242,7 +242,8 @@ type console struct {
 	requests            map[string]*execution // protected by session.mu
 	backendID           int64
 	ownedDB             *sql.DB
-	catalogAuditAt      map[string]time.Time // protected by console.mu
+	catalogAuditMu      sync.Mutex
+	catalogAuditAt      map[string]time.Time // protected by catalogAuditMu
 }
 type session struct {
 	objectPlans    map[string]*objectPlan // guarded by mu

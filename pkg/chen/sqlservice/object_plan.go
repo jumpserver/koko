@@ -137,14 +137,7 @@ func BuildObjectCommands(ctx context.Context, conn *sql.Conn, d dialect.ID, req 
 		if err != nil {
 			return out, err
 		}
-		capability := req.Action
-		if capability == "readDefinition" {
-			capability = "definition"
-		}
-		if capability == "rename" {
-			capability = "edit"
-		}
-		if !slices.Contains(detail.Actions, capability) {
+		if !pgObjectActionAllowed(detail.Actions, req.Action) {
 			return out, ErrCatalogForbidden
 		}
 		if req.Action == "invoke" {
@@ -229,6 +222,13 @@ func BuildObjectCommands(ctx context.Context, conn *sql.Conn, d dialect.ID, req 
 	}
 	out.Fingerprint = fmt.Sprintf("%x", sha256.Sum256(evidence))
 	return out, nil
+}
+
+func pgObjectActionAllowed(actions []string, action string) bool {
+	if action == "readDefinition" {
+		action = "definition"
+	}
+	return slices.Contains(actions, action)
 }
 
 func pgIdent(name string) string        { return quoteIdentifier(name, dialect.PostgreSQL, '"') }

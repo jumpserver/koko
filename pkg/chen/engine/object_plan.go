@@ -446,6 +446,11 @@ func objectTransactionRisk(e *execution, d dialect.ID, s sqlservice.Statement) (
 	if e.objectPlan != nil && e.objectPlan.req.Action == "invoke" && d == dialect.PostgreSQL && s.Kind == "call" && !e.confirmImplicitCommit {
 		return false, false
 	}
+	// PostgreSQL parses ALTER ... RENAME as RenameStmt. Keep the trigger
+	// table lock and the rename in the same transaction.
+	if e.objectPlan != nil && d == dialect.PostgreSQL && e.objectPlan.req.Action == "rename" && s.Kind == "rename" {
+		return false, false
+	}
 	if e.objectPlan != nil && d == dialect.PostgreSQL && (s.Kind == "lock" || s.Kind == "fetch" && e.objectPlan.req.Action == "fetchCursor") {
 		return false, false
 	}
