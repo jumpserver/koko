@@ -242,7 +242,7 @@ func (r *Runtime) Connect(ctx context.Context, p Principal, asset, account, prot
 		}
 		existing.lastUsed = time.Now()
 		existing.info.Capabilities = executionCapabilities(info.Capabilities, existing.connection)
-		existing.info.AuthorizationStatus = info.AuthorizationStatus
+		existing.info.updateAuthorization(info)
 		return r.publicSession(existing.info), nil
 	}
 	// A durable operation is never opened again after its process-local
@@ -295,6 +295,13 @@ func (r *Runtime) Connect(ctx context.Context, p Principal, asset, account, prot
 	return r.publicSession(info), nil
 }
 
+func (s *Session) updateAuthorization(checked Session) {
+	s.AuthorizationStatus = checked.Status
+	s.RequiresTerminal = checked.RequiresTerminal
+	s.AuthorizationURL = checked.AuthorizationURL
+	s.TicketURL = checked.TicketURL
+}
+
 func (r *Runtime) publicSession(s Session) map[string]any {
 	result := map[string]any{"session_id": s.ID, "action_id": s.ActionID, "status": s.Status}
 	authorization := s.AuthorizationStatus
@@ -310,7 +317,7 @@ func (r *Runtime) publicSession(s Session) map[string]any {
 	if s.Status == "active" {
 		result["connection_status"], result["next_step"] = "ready", "submit_operation"
 	} else if s.Status == "awaiting_approval" {
-		result["next_step"] = "open_approval"
+		result["next_step"] = connectionApprovalStep(s.AuthorizationURL, s.TicketURL, "poll_connection")
 	} else if s.Status == "failed" || s.Status == "context_lost" || s.Status == "closed" {
 		result["connection_status"], result["next_step"] = s.Status, "create_session"
 	}
@@ -334,8 +341,11 @@ func (r *Runtime) publicSession(s Session) map[string]any {
 	if result["next_step"] != "poll_connection" {
 		delete(result, "poll_after_ms")
 	}
-	if s.ApprovalURL != "" {
-		result["approval_url"] = s.ApprovalURL
+	if s.AuthorizationURL != "" {
+		result["authorization_url"] = s.AuthorizationURL
+	}
+	if s.TicketURL != "" {
+		result["ticket_url"] = s.TicketURL
 	}
 	return result
 }
@@ -458,9 +468,7 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 			return
 		}
 		s.mu.Lock()
-		s.info.AuthorizationStatus = checked.Status
-		s.info.RequiresTerminal = checked.RequiresTerminal
-		s.info.ApprovalURL = checked.ApprovalURL
+		s.info.updateAuthorization(checked)
 		s.mu.Unlock()
 		if checked.RequiresTerminal {
 			fail(errors.New("this connection requires a controlled web terminal; call open_terminal with this session_id"))
