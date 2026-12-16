@@ -243,7 +243,11 @@ func (s *Server) MatchCommandACL(command string) CommandACLDecision {
 		token := s.connOpts.authInfo
 		shell = session.UsesShellACL(token.Protocol, &token.Platform)
 	}
-	match := session.MatchCommandACL(s.commandACLs, command, shell)
+	return matchCommandACL(s.commandACLs, command, shell)
+}
+
+func matchCommandACL(rules model.CommandACLs, command string, shell bool) CommandACLDecision {
+	match := session.MatchCommandACL(rules, command, shell)
 	if match.ACL == nil {
 		return CommandACLDecision{Action: model.ActionUnknown}
 	}
