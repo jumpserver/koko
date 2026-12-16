@@ -39,7 +39,7 @@ func TestNativeSQLACLRepresentations(t *testing.T) {
 		{"SELECT\nreviewed", "", "review", false},
 		{"reviewed\nwarning", "", "review", true},
 	} {
-		d, err := s.matchDatabaseACL(tc.command, tc.raw)
+		d, err := matchDatabaseACL(s.commandACLs, tc.command, tc.raw)
 		if d.ACLID != tc.acl || (err != nil) != tc.conflict {
 			t.Errorf("%q (%q): ACL %q, error %v", tc.command, tc.raw, d.ACLID, err)
 		}
@@ -60,7 +60,7 @@ func TestDatabaseACLMatchesTerminalParser(t *testing.T) {
 	parser := Parser{cmdFilterACLs: session.OrderedCommandACLs(rules)}
 	for _, line := range []string{"ACCEPT", "warning", "notify_and_warn", "review", "reject", "overlap", "no match"} {
 		old, match, ok := parser.IsMatchCommandRule(line)
-		got, err := s.matchDatabaseACL("expanded SQL", "  "+line+"\r\n")
+		got, err := matchDatabaseACL(s.commandACLs, "expanded SQL", "  "+line+"\r\n")
 		if err != nil || (got.Action != model.ActionUnknown) != ok ||
 			(ok && (got.Action != old.Acl.Action || got.ACLID != old.Acl.ID || got.ItemID != old.Item.ID || got.Matched != match)) {
 			t.Errorf("%q: native decision %+v, parser match %v %q, err %v", line, got, old, match, err)
@@ -390,7 +390,10 @@ func TestDatabaseWriterStopsOnInterruptedReservation(t *testing.T) {
 func TestDatabaseNestedAuditAttribution(t *testing.T) {
 	token := &model.ConnectToken{Protocol: srvconn.ProtocolMongoDB, ExpireAt: model.ExpireInfo(time.Now().Add(time.Hour).Unix())}
 	s := &Server{connOpts: &ConnectionOptions{authInfo: token}, account: &token.Account, backgroundRecorder: &CommandRecorder{queue: make(chan *model.Command, 2)},
-		commandACLs: model.CommandACLs{{ID: "protected", Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{ID: "find-group", RePattern: "^find$"}}}}}
+		commandACLs: model.CommandACLs{
+			{ID: "review", Action: model.ActionReview, CommandGroups: []model.CommandFilterItem{{RePattern: "^find$"}}},
+			{ID: "protected", Priority: 1, Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{ID: "find-group", RePattern: "^find$"}}},
+		}}
 	c := newDatabaseController(s)
 	c.owner = databaseActor{terminal: "member", user: CurrentActiveUser{User: "member"}}
 	d, err := c.Authorize(t.Context(), commandcontrol.Request{ID: 1, Kind: commandcontrol.KindMongoDB, Command: "db.items.find()"})
@@ -418,21 +421,63 @@ func TestMongoOperationACLInputs(t *testing.T) {
 	}
 	for _, pattern := range []string{"^serverStatus$", "^MongoDB command$"} {
 		s := Server{commandACLs: model.CommandACLs{{Action: model.ActionReject, CommandGroups: []model.CommandFilterItem{{RePattern: pattern}}}}}
-		if rule, err := s.matchDatabaseACL(inputs...); err != nil || rule.Action != model.ActionReject {
+		if rule, err := matchDatabaseACL(s.commandACLs, inputs...); err != nil || rule.Action != model.ActionReject {
 			t.Fatalf("rule %q: got %v, %v", pattern, rule.Action, err)
 		}
 	}
 	req.Command = `{"database":"admin","command":{}}`
 	_, inputs = nestedOperationInputs(req)
-	if _, err := (&Server{}).matchDatabaseACL(inputs...); err == nil {
+	if _, err := matchDatabaseACL(nil, inputs...); err == nil {
 		t.Fatal("accepted MongoDB operation without a name")
 	}
 }
 
-func TestGeneratedOperationReviewRequiresFullDisplay(t *testing.T) {
+func TestMongoReviewMatchesSourceOnly(t *testing.T) {
+	const source = `db.users.deleteOne({name: "Alice"})`
 	token := &model.ConnectToken{Protocol: srvconn.ProtocolMongoDB, ExpireAt: model.ExpireInfo(time.Now().Add(time.Minute).Unix())}
 	s := &Server{connOpts: &ConnectionOptions{authInfo: token}, commandACLs: model.CommandACLs{
-		{ID: "review-find", Action: model.ActionReview, CommandGroups: []model.CommandFilterItem{{RePattern: "^find$"}}},
+		{ID: "review", Action: model.ActionReview, CommandGroups: []model.CommandFilterItem{{RePattern: `\bdelete\b`}}},
+	}}
+	c := testDatabaseController(s)
+	req := commandcontrol.Request{ID: 1, Kind: commandcontrol.KindMongoDB, Command: source}
+	if d, err := c.Authorize(t.Context(), req); err != nil || d.Action != commandcontrol.Allow {
+		t.Fatal(d, err)
+	}
+	op := commandcontrol.Request{ID: 2, ParentID: 1, Kind: commandcontrol.KindMongoOperation,
+		Command: `{"database":"test","command":{"delete":"users","deletes":[{"q":{"name":"Alice"},"limit":1}]}}`}
+	if d, err := c.Authorize(t.Context(), op); err != nil || d.Action != commandcontrol.Allow {
+		t.Fatal(d, err)
+	}
+	if item := c.pending[2]; item.CmdFilterACLId != "" || item.Command != "[MongoDB delete]" {
+		t.Fatal("operation inherited a review or exposed its arguments")
+	}
+
+	s.commandACLs[0].CommandGroups[0].RePattern = `\bdeleteOne\b`
+	c = testDatabaseController(s)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case notice := <-c.notices:
+			if !strings.Contains(string(c.render(notice)), terminalReviewText(source)) {
+				t.Error("review prompt did not contain the original command")
+			}
+			c.filterConfirmation(c.owner, []byte("n"))
+		case <-ctx.Done():
+		}
+	}()
+	if d, err := c.Authorize(ctx, req); err != nil || d.Action != commandcontrol.Cancel {
+		t.Fatal(d, err)
+	}
+	if item := c.pending[1]; item.CmdFilterACLId != "review" || item.Command != source {
+		t.Fatal("review did not retain the submitted command")
+	}
+}
+
+func TestGeneratedOperationConfirmationRequiresFullDisplay(t *testing.T) {
+	token := &model.ConnectToken{Protocol: srvconn.ProtocolMongoDB, ExpireAt: model.ExpireInfo(time.Now().Add(time.Minute).Unix())}
+	s := &Server{connOpts: &ConnectionOptions{authInfo: token}, commandACLs: model.CommandACLs{
+		{ID: "warn-find", Action: model.ActionNotifyAndWarn, CommandGroups: []model.CommandFilterItem{{RePattern: "^find$"}}},
 	}}
 	c := testDatabaseController(s)
 	d, err := c.Authorize(t.Context(), commandcontrol.Request{ID: 1, Kind: commandcontrol.KindMongoDB, Command: "db.items.find(filter)"})

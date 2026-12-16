@@ -46,8 +46,9 @@ type databaseCommand struct {
 }
 
 type databaseController struct {
-	server  *Server
-	notices chan databaseNotice
+	server             *Server
+	notices            chan databaseNotice
+	mongoOperationACLs model.CommandACLs
 	// Serve serializes callbacks. A MongoDB script or Redis cluster command
 	// can have one operation pending beneath its own execution record.
 	pending     map[uint64]*databaseCommand
@@ -65,18 +66,28 @@ type databaseController struct {
 const databaseApprovalTimeout = 15 * time.Minute
 
 func newDatabaseController(s *Server) *databaseController {
-	return &databaseController{server: s, notices: make(chan databaseNotice), pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand)}
+	c := &databaseController{server: s, notices: make(chan databaseNotice), pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand)}
+	if s.isDatabaseSession() && s.connOpts.authInfo.Protocol == srvconn.ProtocolMongoDB {
+		// Review the submitted JavaScript only. Filter before matching so a
+		// review rule cannot shadow a later denial on the evaluated operation.
+		for _, rule := range s.commandACLs {
+			if rule.Action != model.ActionReview {
+				c.mongoOperationACLs = append(c.mongoOperationACLs, rule)
+			}
+		}
+	}
+	return c
 }
 
 // Existing ACLs can match text as originally typed, including one line of a
 // multiline paste. Preserve first-match ordering for each representation.
 // A single Core command record and review can carry only one restrictive ACL.
-func (s *Server) matchDatabaseACL(representations ...string) (CommandACLDecision, error) {
+func matchDatabaseACL(rules model.CommandACLs, representations ...string) (CommandACLDecision, error) {
 	best := CommandACLDecision{Action: model.ActionUnknown}
 	if len(representations) == 0 {
 		return best, errors.New("missing database operation name")
 	}
-	if len(s.commandACLs) == 0 {
+	if len(rules) == 0 {
 		return best, nil
 	}
 	var conflict error
@@ -100,7 +111,7 @@ func (s *Server) matchDatabaseACL(representations ...string) (CommandACLDecision
 			}
 		}
 		for _, input := range inputs {
-			match := s.MatchCommandACL(input)
+			match := matchCommandACL(rules, input, false)
 			switch match.Action {
 			case model.ActionUnknown:
 			case model.ActionAccept:
@@ -201,7 +212,11 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 		message := utils.WrapperString(commandForbiddenMessage(lang, command), utils.Red)
 		return commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Deny, Message: message, Notice: true}, nil
 	}
-	rule, err := s.matchDatabaseACL(aclInputs...)
+	rules := s.commandACLs
+	if req.Kind == commandcontrol.KindMongoOperation {
+		rules = c.mongoOperationACLs
+	}
+	rule, err := matchDatabaseACL(rules, aclInputs...)
 	item.CmdFilterACLId, item.CmdGroupId = rule.ACLID, rule.ItemID
 	if err != nil {
 		item.RiskLevel = model.RejectLevel
