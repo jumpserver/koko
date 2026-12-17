@@ -298,7 +298,7 @@ func (p *CoreProvider) recoverReplays() error {
 			continue
 		}
 		e, err := readEnvelope(filepath.Join(p.spool.dir, entry.Name()))
-		if held && (err != nil || !e.isRecoveredArchiveConfirmation()) {
+		if held && (err != nil || !e.isSessionFinalization()) {
 			// Keep the unreadable record for inspection. Only a valid hold owns
 			// a path; ordinary orphan recovery and unrelated audit must continue.
 			p.report("audit_held_legacy_replay_invalid")
