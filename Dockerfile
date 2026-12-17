@@ -29,11 +29,12 @@ USER root
 ARG DEPENDENCIES="                    \
         bash-completion               \
         libx264-164                   \
+        libxcb1                       \
+        libxcb-xfixes0                \
         xserver-xephyr                \
         tigervnc-standalone-server    \
         xfonts-base                   \
         twm                           \
-        ffmpeg                        \
         ghostscript                   \
         less                          \
         openssl                       \
@@ -70,17 +71,15 @@ COPY --from=stage-build /opt/koko/release .
 
 COPY s6-overlay/cont-init.d/ /etc/cont-init.d/
 COPY s6-overlay/services.d/ /etc/services.d/
-# The bundled Web encoder disables avdevice. Use Debian's X11-enabled build for SSH.
-ENV X11_FFMPEG_PATH=/usr/bin/ffmpeg
 RUN chmod +x /etc/cont-init.d/10-koko-init \
     /etc/services.d/koko/run \
     /etc/services.d/kael/run \
     /etc/services.d/guacd/run \
     /etc/services.d/guacd/log/run \
-    && ffmpeg -hide_banner -version \
-    && "$X11_FFMPEG_PATH" -hide_banner -devices | grep -q ' x11grab ' \
-    && "$X11_FFMPEG_PATH" -hide_banner -protocols | grep -q ' pipe$' \
-    && "$X11_FFMPEG_PATH" -hide_banner -encoders | grep -q ' libx264 '
+    && test "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg \
+    && ffmpeg -hide_banner -devices | grep -q ' x11grab ' \
+    && ffmpeg -hide_banner -protocols | grep -q ' pipe$' \
+    && ffmpeg -hide_banner -encoders | grep -q ' libx264 '
 
 COPY --from=stage-build /opt/koko/build/koko ./koko
 COPY --from=stage-build /opt/koko/build/kael /opt/kael/kael
