@@ -372,7 +372,7 @@ func (s *Service) CreateArtifact(ctx context.Context, principal domain.Principal
 		}
 		extractedText = string(text)
 	}
-	if sensitiveArtifactName(name) || containsAuditSecret(extractedText) {
+	if sensitiveArtifactName(name) || containsArtifactSecret(extractedText) {
 		_ = os.Remove(target)
 		return nil, serviceError(Invalid, "artifact_sensitive", "artifact name or extracted text contains sensitive data", nil)
 	}

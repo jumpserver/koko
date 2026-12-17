@@ -14,9 +14,24 @@ var auditSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(密码|口令|密钥|令牌|私钥)\s*(?:是|为|[:：=])\s*[^\s,，；;]+`),
 }
 
-func containsAuditSecret(value string) bool {
+// Only exempt complete expressions in attachments. Audit logs still redact every match.
+var artifactReference = regexp.MustCompile(`^\w+[ \t]*=[ \t]*(?:` +
+	`(?:self|this)(?:\.[a-zA-Z_]\w*)+(?:[ \t]+or[ \t]+(?:''|""))?|` +
+	`[a-zA-Z_]\w*\.(?:strip|trim)\(\))[ \t]*;?[ \t]*\r?$`)
+
+// "Bearer token is required" matches both the Bearer and the token assignment rules.
+var artifactTokenRequirement = regexp.MustCompile(`(?i)^(?:bearer[ \t]+)?token[ \t]+is[ \t]+required[.!]?['")]*[ \t]*\r?$`)
+
+func containsArtifactSecret(value string) bool {
 	for _, pattern := range auditSecretPatterns {
-		if pattern.MatchString(value) {
+		for _, match := range pattern.FindAllStringIndex(value, -1) {
+			candidate, _, _ := strings.Cut(value[match[0]:], "\n")
+			if artifactTokenRequirement.MatchString(candidate) {
+				continue
+			}
+			if strings.Contains(value[match[0]:match[1]], "=") && artifactReference.MatchString(candidate) {
+				continue
+			}
 			return true
 		}
 	}
