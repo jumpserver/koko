@@ -30,8 +30,14 @@ func testServer(t *testing.T) (func() *gossh.Client, <-chan ssh.Context) {
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	check(t, err)
-	go server.Serve(listener)
-	t.Cleanup(func() { _ = server.Close() })
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		if err := <-done; err != ssh.ErrServerClosed {
+			t.Errorf("SSH server stopped: %v", err)
+		}
+	})
 	dial := func() *gossh.Client {
 		t.Helper()
 		client, err := gossh.Dial("tcp", listener.Addr().String(), &gossh.ClientConfig{

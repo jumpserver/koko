@@ -47,8 +47,14 @@ func TestDirectX11Forwarding(t *testing.T) {
 		check(err)
 		srv := &ssh.Server{Handler: handler, MaxTimeout: 10 * time.Second,
 			ChannelHandlers: map[string]ssh.ChannelHandler{"session": x11.SessionHandler}}
-		go srv.Serve(ln)
-		t.Cleanup(func() { _ = srv.Close() })
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			if err := <-done; err != ssh.ErrServerClosed {
+				t.Errorf("SSH server stopped: %v", err)
+			}
+		})
 		return ln.Addr().(*net.TCPAddr)
 	}
 	asset := serve(func(s ssh.Session) {
