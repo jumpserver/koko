@@ -149,7 +149,8 @@ type WsRequestParams struct {
 	TargetId   string `form:"target_id"`
 	Token      string `form:"token"`
 
-	AssetId string `form:"asset"`
+	AssetId    string `form:"asset"`
+	SFTPParent string `form:"sftp_parent"`
 
 	// k8s container
 	Pod       string `form:"pod"`

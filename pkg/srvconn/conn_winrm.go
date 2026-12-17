@@ -15,9 +15,15 @@ import (
 	"golang.org/x/term"
 )
 
+// WinRMActor identifies the authenticated writer of a manual terminal frame.
+type WinRMActor struct {
+	ID   string
+	Name string
+}
+
 type winRMInput struct {
-	data []byte
-	user string
+	data  []byte
+	actor WinRMActor
 }
 
 type WinRMConnection struct {
@@ -27,7 +33,10 @@ type WinRMConnection struct {
 	output        *io.PipeReader
 	writer        *io.PipeWriter
 	pending       []byte
-	user          string
+	pendingActor  WinRMActor
+	lineActor     WinRMActor
+	lineStarted   bool
+	mixedWriters  bool
 	ctx           context.Context
 	cancel        context.CancelFunc
 	activeMu      sync.Mutex
@@ -64,7 +73,7 @@ func NewWinRMConnection(config WinRMConfig) (*WinRMConnection, error) {
 	return c, nil
 }
 
-func (c *WinRMConnection) Start(handle func(context.Context, string, string, io.Writer) error) {
+func (c *WinRMConnection) Start(handle func(context.Context, string, WinRMActor, io.Writer) error) {
 	c.started.Do(func() {
 		c.isStarted.Store(true)
 		go func() {
@@ -72,12 +81,17 @@ func (c *WinRMConnection) Start(handle func(context.Context, string, string, io.
 			defer func() { _ = c.writer.Close() }()
 			c.terminal.SetBracketedPasteMode(true)
 			for c.ctx.Err() == nil {
-				command, err := c.terminal.ReadLine()
+				command, actor, err := c.readLine()
 				if err != nil && !errors.Is(err, term.ErrPasteIndicator) {
 					if c.ctx.Err() != nil {
 						return
 					}
 					// Ctrl-C clears the local input; Ctrl-D ends the session.
+					if errors.Is(err, errWinRMMixedWriters) {
+						c.resetTerminal()
+						_, _ = io.WriteString(c.writer, err.Error()+"\r\n")
+						continue
+					}
 					if errors.Is(err, errWinRMInterrupt) {
 						c.resetTerminal()
 						_, _ = io.WriteString(c.writer, "^C\r\n")
@@ -89,12 +103,11 @@ func (c *WinRMConnection) Start(handle func(context.Context, string, string, io.
 				if command == "" {
 					continue
 				}
-				user := c.user
 				ctx, cancel := context.WithTimeout(c.ctx, 10*time.Minute)
 				c.activeMu.Lock()
 				c.activeCancel = cancel
 				c.activeMu.Unlock()
-				err = handle(ctx, command, user, c.terminal)
+				err = handle(ctx, command, actor, c.terminal)
 				cancel()
 				c.activeMu.Lock()
 				c.activeCancel = nil
@@ -107,7 +120,17 @@ func (c *WinRMConnection) Start(handle func(context.Context, string, string, io.
 	})
 }
 
-func (c *WinRMConnection) Confirm(ctx context.Context, prompt string) bool {
+func (c *WinRMConnection) readLine() (string, WinRMActor, error) {
+	c.lineStarted, c.mixedWriters = false, false
+	c.lineActor = WinRMActor{}
+	line, err := c.terminal.ReadLine()
+	if c.mixedWriters {
+		return "", WinRMActor{}, errWinRMMixedWriters
+	}
+	return line, c.lineActor, err
+}
+
+func (c *WinRMConnection) Confirm(ctx context.Context, prompt string, expected WinRMActor) bool {
 	stop := context.AfterFunc(ctx, func() {
 		select {
 		case c.interrupt <- struct{}{}:
@@ -117,15 +140,15 @@ func (c *WinRMConnection) Confirm(ctx context.Context, prompt string) bool {
 	defer stop()
 	c.terminal.SetPrompt(prompt + " [y/N] ")
 	defer func() { c.terminal.SetPrompt(c.Prompt()) }()
-	answer, err := c.terminal.ReadLine()
-	if errors.Is(err, errWinRMInterrupt) {
+	answer, actor, err := c.readLine()
+	if errors.Is(err, errWinRMInterrupt) || errors.Is(err, errWinRMMixedWriters) {
 		c.resetTerminal()
 	}
-	return err == nil && strings.EqualFold(strings.TrimSpace(answer), "y")
+	return ctx.Err() == nil && expected.ID != "" && actor == expected && err == nil && strings.EqualFold(strings.TrimSpace(answer), "y")
 }
 
 func (c *WinRMConnection) Read(data []byte) (int, error)  { return c.output.Read(data) }
-func (c *WinRMConnection) Write(data []byte) (int, error) { return c.WriteInput(data, "") }
+func (c *WinRMConnection) Write(data []byte) (int, error) { return c.WriteInput(data, WinRMActor{}) }
 
 // WriteOutput feeds the normal replay and room stream while preserving a partially typed line.
 func (c *WinRMConnection) WriteOutput(ctx context.Context, data []byte) (int, error) {
@@ -144,7 +167,7 @@ func (c *WinRMConnection) WriteOutput(ctx context.Context, data []byte) (int, er
 	return terminal.Write(data)
 }
 
-func (c *WinRMConnection) WriteInput(data []byte, user string) (int, error) {
+func (c *WinRMConnection) WriteInput(data []byte, actor WinRMActor) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
@@ -168,7 +191,7 @@ func (c *WinRMConnection) WriteInput(data []byte, user string) (int, error) {
 	for written < len(data) {
 		n := min(1024, len(data)-written)
 		select {
-		case c.input <- winRMInput{data: append([]byte(nil), data[written:written+n]...), user: user}:
+		case c.input <- winRMInput{data: append([]byte(nil), data[written:written+n]...), actor: actor}:
 			written += n
 		case <-c.ctx.Done():
 			return written, io.ErrClosedPipe
@@ -241,6 +264,8 @@ func (c *WinRMConnection) Close() error {
 	return nil
 }
 
+var errWinRMMixedWriters = errors.New("WinRM command discarded because more than one operator entered it")
+
 var errWinRMInterrupt = errors.New("WinRM input interrupted")
 
 type winRMTerminalIO struct {
@@ -306,7 +331,7 @@ func (t *winRMTerminalIO) Read(data []byte) (int, error) {
 		select {
 		case input := <-c.input:
 			c.pending = input.data
-			c.user = input.user
+			c.pendingActor = input.actor
 		case <-c.ctx.Done():
 			return 0, io.EOF
 		case <-c.interrupt:
@@ -317,7 +342,21 @@ func (t *winRMTerminalIO) Read(data []byte) (int, error) {
 		c.pending = c.pending[1:]
 		return 0, errWinRMInterrupt
 	}
+	if !c.lineStarted {
+		c.lineActor, c.lineStarted = c.pendingActor, true
+	} else if c.lineActor != c.pendingActor {
+		c.mixedWriters = true
+	}
+	// Do not let x/term prefetch a subsequent line without its actor. Escape
+	// sequences and bracketed pastes can still span multiple reads.
 	pending := c.pending
+	if i := bytes.IndexAny(pending, "\r\n"); i >= 0 {
+		end := i + 1
+		if pending[i] == '\r' && end < len(pending) && pending[end] == '\n' {
+			end++
+		}
+		pending = pending[:end]
+	}
 	if index := bytes.IndexByte(pending, 3); index >= 0 {
 		pending = pending[:index]
 	}

@@ -3,8 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +18,7 @@ import (
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/utils"
 	"github.com/jumpserver/koko/pkg/zmodem"
 )
@@ -319,24 +320,7 @@ func (p *Parser) isEnterKeyPress(b []byte) bool {
 		return true
 	}
 	// 多行命令，会有 \r 字符，此处也需要拦截
-	if bytes.ContainsRune(b, '\r') {
-		return true
-	}
-	switch p.protocolType {
-	case srvconn.ProtocolMySQL,
-		srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql,
-		srvconn.ProtocolClickHouse,
-		srvconn.ProtocolOracle,
-		srvconn.ProtocolDameng,
-		srvconn.ProtocolDB2,
-		srvconn.ProtocolSQLServer:
-		// terminal 右键粘贴时，没有 \r 只有 \n
-		if bytes.ContainsRune(b, '\n') && bytes.ContainsRune(b, ';') {
-			return true
-		}
-	}
-	return false
+	return bytes.ContainsRune(b, '\r')
 }
 
 // parseInputState 切换用户输入状态, 并结算命令和结果
@@ -504,7 +488,6 @@ func (p *Parser) parseInputState(b []byte) []byte {
 		return nil
 	}
 
-	WarnWaitMsg := lang.T("The command you executed is risky and an alert notification will be sent to the administrator. Do you want to continue?[Y/N]")
 	if p.confirmStatus.InQuery() && p.getCurrentCmdStatusLevel() == model.WarningLevel {
 		switch strings.ToLower(string(b)) {
 		case "y":
@@ -517,12 +500,11 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			p.command = ""
 			return p.breakInputPacket()
 		default:
-			p.srvOutputChan <- []byte("\r\n" + WarnWaitMsg)
+			p.srvOutputChan <- []byte("\r\n" + commandWarningPrompt(lang))
 		}
 		return nil
 	}
 
-	confirmWaitMsg := lang.T("The command '%s' requires review. Continue or not [Y/n]?")
 	if p.confirmStatus.InQuery() {
 		switch strings.ToLower(string(b)) {
 		case "y":
@@ -542,15 +524,13 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				switch p.confirmStatus.GetAction() {
 				case model.ActionAccept:
 					p.setCurrentCmdStatusLevel(model.ReviewAccept)
-					formatMsg := lang.T("%s approved")
-					statusMsg := utils.WrapperString(fmt.Sprintf(formatMsg, processor), utils.Green)
+					statusMsg := commandReviewResult(lang, processor, true)
 					p.srvOutputChan <- []byte("\r\n")
 					p.srvOutputChan <- []byte(statusMsg)
 					p.userOutputChan <- []byte(p.confirmStatus.data)
 				case model.ActionReject:
 					p.setCurrentCmdStatusLevel(model.ReviewReject)
-					formatMsg := lang.T("%s rejected")
-					statusMsg := utils.WrapperString(fmt.Sprintf(formatMsg, processor), utils.Red)
+					statusMsg := commandReviewResult(lang, processor, false)
 					p.srvOutputChan <- []byte("\r\n")
 					p.srvOutputChan <- []byte(statusMsg)
 					p.forbiddenCommand(p.confirmStatus.Cmd)
@@ -569,7 +549,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 			p.srvOutputChan <- []byte("\r\n")
 			return p.breakInputPacket()
 		default:
-			confirmMsg := fmt.Sprintf(confirmWaitMsg, stripNewLine(p.confirmStatus.Cmd))
+			confirmMsg := commandReviewPrompt(lang, stripNewLine(p.confirmStatus.Cmd))
 			p.srvOutputChan <- []byte("\r\n" + confirmMsg)
 		}
 		return nil
@@ -604,7 +584,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				p.confirmStatus.SetCmd(p.command)
 				p.confirmStatus.SetData(string(b))
 				p.confirmStatus.ResetCtx()
-				confirmMsg := fmt.Sprintf(confirmWaitMsg, stripNewLine(p.confirmStatus.Cmd))
+				confirmMsg := commandReviewPrompt(lang, stripNewLine(p.confirmStatus.Cmd))
 				p.srvOutputChan <- []byte("\r\n" + confirmMsg)
 				return nil
 			case model.ActionWarning:
@@ -615,7 +595,7 @@ func (p *Parser) parseInputState(b []byte) []byte {
 				p.confirmStatus.SetData(string(b))
 				p.setCurrentCmdFilterRule(rule)
 				p.setCurrentCmdStatusLevel(model.WarningLevel)
-				p.srvOutputChan <- []byte("\r\n" + WarnWaitMsg)
+				p.srvOutputChan <- []byte("\r\n" + commandWarningPrompt(lang))
 				return nil
 			default:
 			}
@@ -827,7 +807,7 @@ func (p *Parser) IsNeedParse() bool {
 
 func (p *Parser) forbiddenCommand(cmd string) {
 	lang := i18n.NewLang(p.i18nLang)
-	fbdMsg := fmt.Sprintf(lang.T("Command `%s` is forbidden"), cmd)
+	fbdMsg := commandForbiddenMessage(lang, cmd)
 	p.srvOutputChan <- []byte("\r\n" + utils.WrapperWarn(fbdMsg))
 	p.output = fbdMsg
 	p.sendCommandToChan()
@@ -1113,18 +1093,11 @@ func (p *Parser) ParseServerOutput(b []byte) []byte {
 // IsMatchCommandRule 判断命令是不是在过滤规则中
 func (p *Parser) IsMatchCommandRule(command string) (CommandRule,
 	string, bool) {
-	for i := range p.cmdFilterACLs {
-		rule := p.cmdFilterACLs[i]
-		item, allowed, cmd := rule.Match(command)
-		switch allowed {
-		case model.ActionAccept, model.ActionWarning, model.ActionNotifyAndWarn:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		case model.ActionReview, model.ActionReject:
-			return CommandRule{Acl: &rule, Item: &item}, cmd, true
-		default:
-		}
+	match := session.MatchTerminalCommandACL(p.cmdFilterACLs, command, session.UsesShellACL(p.protocolType, p.platform))
+	if match.ACL == nil {
+		return CommandRule{}, "", false
 	}
-	return CommandRule{}, "", false
+	return CommandRule{Acl: match.ACL, Item: match.Item}, match.Text, true
 }
 
 type CommandRule struct {
@@ -1135,10 +1108,11 @@ type CommandRule struct {
 func (p *Parser) waitCommandConfirm() {
 	cmd := p.confirmStatus.Cmd
 	rule := p.confirmStatus.Rule
-	resp, err := p.jmsService.SubmitCommandReview(p.id, rule.Acl.ID, p.confirmStatus.Cmd)
+	resp, err := session.SubmitCommandReview(p.jmsService, p.id, rule.Acl.ID, p.confirmStatus.Cmd, i18n.NewLang(p.i18nLang))
 	if err != nil {
-		logger.Errorf("Session %s: submit command confirm api err: %s", p.id, err)
-		p.confirmStatus.SetAction(model.ActionReject)
+		p.srvOutputChan <- []byte("\r\n" + utils.WrapperString(err.Error(), utils.Red))
+		// Submission failures cancel review; only an actual denial is ReviewReject.
+		p.confirmStatus.SetAction(model.ActionUnknown)
 		return
 	}
 	lang := i18n.NewLang(p.i18nLang)
@@ -1146,31 +1120,14 @@ func (p *Parser) waitCommandConfirm() {
 	cancelReq := resp.CloseReq
 	detailURL := resp.TicketDetailUrl
 	reviewers := resp.Reviewers
-	msg := lang.T("Please waiting for the reviewers to confirm command `%s`, cancel by CTRL+C or CTRL+D.")
-	cmd = strings.ReplaceAll(cmd, "\r", "")
-	cmd = strings.ReplaceAll(cmd, "\n", "")
-	waitMsg := fmt.Sprintf(msg, cmd)
 	checkTimer := time.NewTicker(10 * time.Second)
 	defer checkTimer.Stop()
 	ctx, cancelFunc := context.WithCancel(p.confirmStatus.ctx)
 	defer cancelFunc()
 	go func() {
 		delay := 0
-		titleMsg := lang.T("Need ticket confirm to execute command, already send email to the reviewers")
-		reviewersMsg := fmt.Sprintf(lang.T("Ticket Reviewers: %s"), strings.Join(reviewers, ", "))
-		detailURLMsg := fmt.Sprintf(lang.T("Could copy website URL to notify reviewers: %s"), detailURL)
 		spinner := []string{".   ", "..  ", "... "}
-		var tipString strings.Builder
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(titleMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(reviewersMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(detailURLMsg)
-		tipString.WriteString(utils.CharNewLine)
-		tipString.WriteString(waitMsg)
-		tipString.WriteString(utils.CharNewLine)
-		p.srvOutputChan <- []byte(utils.WrapperString(tipString.String(), utils.Green))
+		p.srvOutputChan <- []byte(commandReviewWaiting(lang, stripNewLine(cmd), strings.Join(reviewers, ", "), detailURL))
 		for {
 			select {
 			case <-p.closed:
@@ -1187,42 +1144,42 @@ func (p *Parser) waitCommandConfirm() {
 			}
 		}
 	}()
-	for {
+	status, err := session.PollCommandReview(func() (model.TicketState, error) {
 		select {
 		case <-p.closed:
-			if err = p.jmsService.CancelConfirmByRequestInfo(cancelReq); err != nil {
-				logger.Errorf("Session %s: Cancel command confirm err: %s", p.id, err)
-			}
-			logger.Infof("Session %s: Closed", p.id)
-			return
+			return model.TicketState{}, context.Canceled
 		case <-ctx.Done():
-			// 取消
-			if err = p.jmsService.CancelConfirmByRequestInfo(cancelReq); err != nil {
-				logger.Errorf("Session %s: Cancel command confirm err: %s", p.id, err)
-			}
-			logger.Infof("Session %s: Cancel confirm command", p.id)
-			return
+			return model.TicketState{}, ctx.Err()
 		case <-checkTimer.C:
 		}
-		statusResp, err := p.jmsService.CheckConfirmStatusByRequestInfo(checkReq)
-		if err != nil {
-			logger.Errorf("Session %s: check command confirm status err: %s", p.id, err)
-			continue
-		}
-		switch statusResp.State {
-		case model.TicketOpen:
-			continue
-		case model.TicketApproved:
-			p.confirmStatus.SetAction(model.ActionAccept)
-			p.confirmStatus.SetProcessor(statusResp.Processor)
-			return
-		case model.TicketRejected, model.TicketClosed:
-			p.confirmStatus.SetProcessor(statusResp.Processor)
-			p.confirmStatus.SetAction(model.ActionReject)
-			return
+		return p.jmsService.CheckConfirmStatusByRequestInfo(checkReq)
+	}, func(status model.TicketState, err error) bool {
+		select {
+		case <-p.closed:
+			return false
+		case <-ctx.Done():
+			return false
 		default:
-			logger.Errorf("Receive unknown command confirm status %s", statusResp.Status)
 		}
+		if errors.Is(err, session.ErrUnknownCommandReviewState) {
+			logger.Errorf("Receive unknown command confirm status %s", status.Status)
+		} else {
+			logger.Errorf("Session %s: check command confirm status err: %s", p.id, err)
+		}
+		return true
+	})
+	if err != nil {
+		if err := p.jmsService.CancelConfirmByRequestInfo(cancelReq); err != nil {
+			logger.Errorf("Session %s: Cancel command confirm err: %s", p.id, err)
+		}
+		logger.Infof("Session %s: Cancel confirm command", p.id)
+		return
+	}
+	p.confirmStatus.SetProcessor(status.Processor)
+	if status.State == model.TicketApproved {
+		p.confirmStatus.SetAction(model.ActionAccept)
+	} else {
+		p.confirmStatus.SetAction(model.ActionReject)
 	}
 }
 
@@ -1373,6 +1330,12 @@ func isCisco(p *model.Platform) bool {
 
 func isLinux(p *model.Platform) bool {
 	return isPlatform(p, linux)
+}
+
+// IsMFAPlatform reports whether SSH logins to assets on p skip the password
+// method and authenticate with keyboard-interactive only.
+func IsMFAPlatform(p *model.Platform) bool {
+	return isPlatform(p, mfaAuth)
 }
 
 func isPlatform(p *model.Platform, platform string) bool {

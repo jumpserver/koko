@@ -7,12 +7,12 @@ import (
 	"net"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/term"
@@ -82,12 +82,14 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 		assetName = connOpts.k8sContainer.K8sName(asset.Name)
 	}
 
-	apiSession := connOpts.authInfo.CreateSession(
+	apiSession, err := session.NewConnectionInfo(connOpts.authInfo,
 		conn.RemoteAddr(),
 		model.LabelField(conn.LoginFrom()),
 		model.NORMALType,
 	)
-	apiSession.ID = common.UUID()
+	if err != nil {
+		return nil, err
+	}
 	apiSession.Asset = assetName
 	apiSession.LangCode = connOpts.i18nLang
 	apiSessionRef := &apiSession
@@ -99,8 +101,12 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 		return nil, ErrPermission
 	}
 
-	commandACLs := cloneCommandACLs(connOpts.authInfo.CommandFilterACLs)
-	sort.Sort(commandACLs)
+	commandACLs := session.OrderedCommandACLs(connOpts.authInfo.CommandFilterACLs)
+	if isDatabaseProtocol(protocol) {
+		if err := validateDatabaseACLs(commandACLs); err != nil {
+			return nil, err
+		}
+	}
 	return &Server{
 		ID:            apiSessionRef.ID,
 		UserConn:      conn,
@@ -151,7 +157,7 @@ type Server struct {
 	agentToolGrantMu         sync.Mutex
 	agentToolGrant           *agentToolCommandGrant
 	operationPaused          atomic.Bool
-	permissionInvalid        atomic.Bool
+	permission               session.PermissionGrace
 	backgroundActiveAt       atomic.Int64
 
 	cacheSSHConnection *srvconn.SSHConnection
@@ -162,10 +168,9 @@ type Server struct {
 
 	keyboardMode int32
 
-	OnSessionInfo        func(info *SessionInfo)
-	OnSSHClient          func(client *srvconn.SSHClient)
-	OnDatabaseConnection func(info DatabaseConnectionInfo)
-	OnWinRMConnection    func(conn *srvconn.WinRMConnection)
+	OnSessionInfo     func(info *SessionInfo)
+	OnSSHClient       func(client *srvconn.SSHClient)
+	OnWinRMConnection func(conn *srvconn.WinRMConnection)
 	// SessionEndReason is available after Proxy returns.
 	SessionEndReason model.SessionLifecycleReasonErr
 	// ConnectionError retains the cause when setup fails before a session starts.
@@ -177,6 +182,7 @@ type Server struct {
 }
 
 type SessionInfo struct {
+	SFTPParent      string                 `json:"sftpParent,omitempty"`
 	Session         *model.Session         `json:"session"`
 	Perms           *model.Permission      `json:"permission"`
 	ClipboardPolicy *model.ClipboardPolicy `json:"clipboard_policy,omitempty"`
@@ -188,15 +194,19 @@ type SessionInfo struct {
 }
 
 type CommandACLDecision struct {
-	Action    model.CommandAction
-	ACLID     string
-	ItemID    string
-	Name      string
-	Matched   string
-	DetailURL string
-	Reviewers []string
-	Processor string
-	Reviewed  bool
+	FromReview bool
+	Action     model.CommandAction
+	ACLID      string
+	ItemID     string
+	Name       string
+	Matched    string
+	DetailURL  string
+	Reviewers  []string
+	Processor  string
+	Reviewed   bool
+
+	// ReviewClosed distinguishes a canceled Core ticket from a reviewer rejection.
+	ReviewClosed bool
 }
 
 type agentToolCommandGrant struct {
@@ -205,30 +215,46 @@ type agentToolCommandGrant struct {
 	expires  time.Time
 }
 
-func cloneCommandACLs(source []model.CommandACL) model.CommandACLs {
-	result := make(model.CommandACLs, len(source))
-	for index := range source {
-		result[index] = source[index]
-		result[index].CommandGroups = append(
-			[]model.CommandFilterItem(nil), source[index].CommandGroups...,
-		)
+// Validate and compile the database session's private copy before accepting input.
+func validateDatabaseACLs(rules model.CommandACLs) error {
+	for i := range rules {
+		rule := &rules[i]
+		if rule.ID == "" {
+			return errors.New("database command ACL is missing its ID")
+		}
+		switch rule.Action {
+		case model.ActionAccept, model.ActionReject, model.ActionReview, model.ActionWarning, model.ActionNotifyAndWarn:
+		default:
+			return errors.New("unsupported database command ACL action")
+		}
+		for j := range rule.CommandGroups {
+			item := &rule.CommandGroups[j]
+			if item.RePattern == "" || item.Pattern() == nil {
+				return errors.New("invalid database command ACL pattern")
+			}
+		}
 	}
-	return result
+	return nil
 }
 
 func (s *Server) MatchCommandACL(command string) CommandACLDecision {
-	for index := range s.commandACLs {
-		rule := &s.commandACLs[index]
-		item, action, matched := rule.Match(command)
-		if action == model.ActionUnknown {
-			continue
-		}
-		return CommandACLDecision{
-			Action: action, ACLID: rule.ID, ItemID: item.ID,
-			Name: rule.Name, Matched: matched,
-		}
+	var shell bool
+	if s.connOpts != nil && s.connOpts.authInfo != nil {
+		token := s.connOpts.authInfo
+		shell = session.UsesShellACL(token.Protocol, &token.Platform)
 	}
-	return CommandACLDecision{Action: model.ActionUnknown}
+	return matchCommandACL(s.commandACLs, command, shell)
+}
+
+func matchCommandACL(rules model.CommandACLs, command string, shell bool) CommandACLDecision {
+	match := session.MatchCommandACL(rules, command, shell)
+	if match.ACL == nil {
+		return CommandACLDecision{Action: model.ActionUnknown}
+	}
+	return CommandACLDecision{
+		Action: match.ACL.Action, ACLID: match.ACL.ID, ItemID: match.Item.ID,
+		Name: match.ACL.Name, Matched: match.Text,
+	}
 }
 
 func (s *Server) AuthorizeAgentToolCommand(
@@ -276,12 +302,33 @@ func (s *Server) RevokeAgentToolCommand(command string) {
 
 func (s *Server) ReviewCommand(
 	ctx context.Context, decision CommandACLDecision, command string,
-	onProgress func(CommandACLDecision),
+	onProgress func(CommandACLDecision), actorID string,
 ) (CommandACLDecision, error) {
 	if err := ctx.Err(); err != nil {
 		return decision, err
 	}
-	ticket, err := s.jmsService.SubmitCommandReview(s.ID, decision.ACLID, command)
+	if s.isDatabaseSession() {
+		var reviewable bool
+		command, reviewable = s.databaseDisplayInput(command)
+		if !reviewable {
+			return decision, errors.New("database command cannot be safely displayed for review")
+		}
+	}
+	return s.reviewDisplayCommand(ctx, decision, command, onProgress, actorID)
+}
+
+func (s *Server) reviewDisplayCommand(
+	ctx context.Context, decision CommandACLDecision, command string,
+	onProgress func(CommandACLDecision), actorID string,
+) (CommandACLDecision, error) {
+	// Core attributes the ticket to the session owner and retains 4090 Unicode characters.
+	if actorID == "" || s.connOpts == nil || s.connOpts.authInfo == nil || actorID != s.connOpts.authInfo.User.ID {
+		return decision, errors.New("only the session owner can submit a command for review")
+	}
+	if !utf8.ValidString(command) || utf8.RuneCountInString(command) > 4090 {
+		return decision, errors.New("command review requires valid UTF-8 text of at most 4090 characters")
+	}
+	ticket, err := session.SubmitCommandReview(s.jmsService, s.ID, decision.ACLID, command, s.connOpts.getLang())
 	if err != nil {
 		return decision, err
 	}
@@ -289,40 +336,51 @@ func (s *Server) ReviewCommand(
 	decision.Reviewers = ticket.Reviewers
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	for {
+	status, err := session.PollCommandReview(func() (model.TicketState, error) {
 		if onProgress != nil {
 			onProgress(decision)
 		}
 		select {
 		case <-ctx.Done():
-			_ = s.jmsService.CancelConfirmByRequestInfo(ticket.CloseReq)
-			return decision, ctx.Err()
+			return model.TicketState{}, ctx.Err()
 		case <-ticker.C:
 		}
 		status, checkErr := s.jmsService.CheckConfirmStatusByRequestInfo(ticket.CheckReq)
-		if err = ctx.Err(); err != nil {
-			_ = s.jmsService.CancelConfirmByRequestInfo(ticket.CloseReq)
-			return decision, err
+		if err := ctx.Err(); err != nil {
+			return status, err
 		}
-		if checkErr != nil {
-			logger.Errorf("Session %s: check agent tool command review failed: %s", s.ID, checkErr)
-			continue
+		if checkErr == nil {
+			decision.Processor = status.Processor
 		}
-		decision.Processor = status.Processor
-		switch status.State {
-		case model.TicketOpen:
-			continue
-		case model.TicketApproved:
-			decision.Action = model.ActionAccept
-			decision.Reviewed = true
-			return decision, nil
-		case model.TicketRejected, model.TicketClosed:
-			decision.Action = model.ActionReject
-			return decision, nil
-		default:
+		return status, checkErr
+	}, func(status model.TicketState, err error) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if errors.Is(err, session.ErrUnknownCommandReviewState) {
 			logger.Errorf("Session %s: unknown agent tool review status %s", s.ID, status.Status)
+		} else {
+			logger.Errorf("Session %s: check agent tool command review failed: %s", s.ID, err)
 		}
+		return true
+	})
+	if err != nil {
+		if closeErr := s.jmsService.CancelConfirmByRequestInfo(ticket.CloseReq); closeErr != nil {
+			logger.Errorf("Session %s: failed to withdraw command review ticket: %s", s.ID, closeErr)
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			err = contextErr
+		}
+		return decision, err
 	}
+	decision.Action = model.ActionReject
+	decision.FromReview = true
+	decision.ReviewClosed = status.State == model.TicketClosed
+	if status.State == model.TicketApproved {
+		decision.Action = model.ActionAccept
+		decision.Reviewed = true
+	}
+	return decision, nil
 }
 
 func (s *Server) RecordBackgroundCommand(
@@ -333,18 +391,16 @@ func (s *Server) RecordBackgroundCommand(
 	if decision != nil {
 		aclID, itemID = decision.ACLID, decision.ItemID
 		switch {
+		case decision.ReviewClosed:
+			riskLevel = model.ReviewCancel
 		case decision.Reviewed:
 			riskLevel = model.ReviewAccept
 		default:
 			switch decision.Action {
 			case model.ActionReject:
 				riskLevel = model.RejectLevel
-				// The ACL snapshot retains the review origin after its decision becomes reject.
-				for _, rule := range s.commandACLs {
-					if rule.ID == decision.ACLID && rule.Action == model.ActionReview {
-						riskLevel = model.ReviewReject
-						break
-					}
+				if decision.FromReview {
+					riskLevel = model.ReviewReject
 				}
 			case model.ActionReview:
 				riskLevel = model.ReviewCancel
@@ -352,6 +408,12 @@ func (s *Server) RecordBackgroundCommand(
 				riskLevel = model.WarningLevel
 			}
 		}
+	}
+	if s.isDatabaseSession() {
+		command, _ = s.databaseDisplayInput(command)
+		// The driver never received this tool request. Its error can contain
+		// unmasked values; keep only the attribution and ACL decision.
+		output = "[database tool request] source=ai actor_id=" + s.connOpts.authInfo.User.ID + databaseACLMetadata(aclID, itemID)
 	}
 	if exitCode != nil {
 		output = fmt.Sprintf("[exit %d]\n%s", *exitCode, output)
@@ -406,10 +468,7 @@ func (s *Server) SupportsBackgroundExecution() bool {
 		return false
 	}
 	switch s.connOpts.authInfo.Protocol {
-	case srvconn.ProtocolSSH, srvconn.ProtocolWinRM, srvconn.ProtocolMySQL, srvconn.ProtocolMariadb,
-		srvconn.ProtocolPostgresql, srvconn.ProtocolSQLServer,
-		srvconn.ProtocolOracle, srvconn.ProtocolDameng, srvconn.ProtocolClickHouse,
-		srvconn.ProtocolRedis, srvconn.ProtocolMongoDB:
+	case srvconn.ProtocolSSH, srvconn.ProtocolWinRM:
 		return true
 	default:
 		return false
@@ -431,7 +490,7 @@ func (s *Server) CheckAgentToolExecution() error {
 	switch {
 	case s.operationPaused.Load():
 		return errors.New("the terminal session is paused")
-	case s.permissionInvalid.Load(), s.CheckPermissionExpired(time.Now()):
+	case s.permission.Revoked(), s.CheckPermissionExpired(time.Now()):
 		return errors.New("the terminal session permission is invalid")
 	default:
 		return nil
@@ -497,16 +556,13 @@ func (s *Server) GetFilterParser() (*Parser, error) {
 	zParser := zmodem.New()
 	zParser.FileEventCallback = s.ZmodemFileTransferEvent
 	protocol := s.connOpts.authInfo.Protocol
-	filterRules := s.connOpts.authInfo.CommandFilterACLs
 	platform := s.connOpts.authInfo.Platform
-	// 过滤规则排序
-	sort.Sort(model.CommandACLs(filterRules))
 	pty := s.UserConn.Pty()
 	parser := Parser{
 		id:             s.ID,
 		protocolType:   protocol,
 		jmsService:     s.jmsService,
-		cmdFilterACLs:  filterRules,
+		cmdFilterACLs:  s.commandACLs,
 		enableDownload: enableDownload,
 		enableUpload:   enableUpload,
 		zmodemParser:   zParser,
@@ -523,6 +579,7 @@ func (s *Server) GetFilterParser() (*Parser, error) {
 func (s *Server) GetReplayRecorder() *ReplyRecorder {
 	pty := s.UserConn.Pty()
 	info := &ReplyInfo{
+		Session:   s.sessionInfo,
 		Width:     pty.Window.Width,
 		Height:    pty.Window.Height,
 		TimeStamp: time.Now(),
@@ -544,6 +601,7 @@ func (s *Server) GetCommandRecorder() *CommandRecorder {
 		closed:     make(chan struct{}),
 		jmsService: s.jmsService,
 	}
+	cmdR.nativeDatabase = s.isDatabaseSession()
 	go cmdR.record()
 	return &cmdR
 }
@@ -810,86 +868,21 @@ func (s *Server) getContainerConn(clusterServer string) (
 }
 
 func (s *Server) getRedisConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.RedisConn, err error) {
-	asset := s.connOpts.authInfo.Asset
-	protocol := s.connOpts.authInfo.Protocol
-	platform := s.connOpts.authInfo.Platform
-	host := asset.Address
-	port := asset.ProtocolPort(protocol)
-	if localTunnelAddr != nil {
-		host = localIP
-		port = localTunnelAddr.Port
-	}
-	username := s.account.Username
-	isAuthUsername := false
-	isClusterMode := false
-	if platformProtocol, ok := platform.GetProtocolSetting("redis"); ok {
-		protocolSetting := platformProtocol.GetSetting()
-		isAuthUsername = protocolSetting.AuthUsername
-
-		// 解析集群模式配置 TODO: 将优化 sdk-go 的 ProtocolSetting 加上 enable_cluster_mode
-		if useCluster, exists := platformProtocol.Setting["enable_cluster_mode"]; exists {
-			isClusterMode = parseBoolValue(useCluster)
-		}
-	}
-	if s.account.IsNull() || !isAuthUsername {
-		username = ""
-	}
-	srvConn, err = srvconn.NewRedisConnection(
-		srvconn.SqlHost(host),
-		srvconn.SqlPort(port),
-		srvconn.SqlUsername(username),
-		srvconn.SqlPassword(s.account.Secret),
-		srvconn.SqlClusterMode(isClusterMode),
-		srvconn.SqlDBName(asset.SpecInfo.DBName),
-		srvconn.SqlUseSSL(asset.SpecInfo.UseSSL),
-		srvconn.SqlCaCert(asset.SecretInfo.CaCert),
-		srvconn.SqlClientCert(asset.SecretInfo.ClientCert),
-		srvconn.SqlCertKey(asset.SecretInfo.ClientKey),
-		srvconn.SqlPtyWin(srvconn.Windows{
-			Width:  s.UserConn.Pty().Window.Width,
-			Height: s.UserConn.Pty().Window.Height,
-		}),
-	)
+	info := s.databaseConnectionInfo(localTunnelAddr)
+	opts := append(s.databaseCLIOptions(info), srvconn.SqlClusterMode(info.ClusterMode), srvconn.SqlAllowInvalidCert(info.AllowInvalidCert))
+	srvConn, err = srvconn.NewRedisConnection(opts...)
 	return
 }
 
 func (s *Server) getMongoDBConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.MongoDBConn, err error) {
-	asset := s.connOpts.authInfo.Asset
-	protocol := s.connOpts.authInfo.Protocol
-	host := asset.Address
-	port := asset.ProtocolPort(protocol)
-	platform := s.connOpts.authInfo.Platform
-
-	authSource := ""
-	connectionOpts := ""
-	proxyURL := ""
-	if platformProtocol, ok := platform.GetProtocolSetting("mongodb"); ok {
-		protocolSetting := platformProtocol.GetSetting()
-		authSource = protocolSetting.AuthSource
-		connectionOpts = protocolSetting.ConnectionOpts
-	}
-	if localTunnelAddr != nil {
-		proxyURL = fmt.Sprintf("http://%s", localTunnelAddr.String())
-	}
-
-	srvConn, err = srvconn.NewMongoDBConnection(
-		srvconn.SqlHost(host),
-		srvconn.SqlPort(port),
-		srvconn.SqlUsername(s.account.Username),
-		srvconn.SqlPassword(s.account.Secret),
-		srvconn.SqlDBName(asset.SpecInfo.DBName),
-		srvconn.SqlUseSSL(asset.SpecInfo.UseSSL),
-		srvconn.SqlCaCert(asset.SecretInfo.CaCert),
-		srvconn.SqlCertKey(asset.SecretInfo.ClientKey),
-		srvconn.SqlAllowInvalidCert(asset.SpecInfo.AllowInvalidCert),
-		srvconn.SqlAuthSource(authSource),
-		srvconn.SqlConnectionOptions(connectionOpts),
-		srvconn.SqlProxyURL(proxyURL),
-		srvconn.SqlPtyWin(srvconn.Windows{
-			Width:  s.UserConn.Pty().Window.Width,
-			Height: s.UserConn.Pty().Window.Height,
-		}),
+	info := s.databaseConnectionInfo(localTunnelAddr)
+	opts := append(s.databaseCLIOptions(info),
+		srvconn.SqlAllowInvalidCert(info.AllowInvalidCert),
+		srvconn.SqlAuthSource(info.AuthSource),
+		srvconn.SqlConnectionOptions(info.ConnectionOpts),
+		srvconn.SqlProxyURL(info.ProxyURL),
 	)
+	srvConn, err = srvconn.NewMongoDBConnection(opts...)
 	return
 }
 
@@ -957,7 +950,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		sshAuthOpts = append(sshAuthOpts, srvconn.SSHClientPrivateAuth(signer))
 	} else {
 		password = loginAccount.Secret
-		if !isPlatform(&platform, mfaAuth) {
+		if !IsMFAPlatform(&platform) {
 			sshAuthOpts = append(sshAuthOpts, srvconn.SSHClientPassword(password))
 		}
 	}
@@ -970,9 +963,18 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		ans := make([]string, len(questions))
 		for i := range questions {
 			q := questions[i]
-			vt.SetPrompt(questions[i])
-			logger.Debugf("Conn[%s] keyboard auth question %d [ %s ]", s.UserConn.ID(), i, q)
-			if strings.Contains(strings.ToLower(q), "password") {
+
+			// Write multiline prompts directly so the line editor doesn't wrap content such as QR codes.
+			prompt := q
+			if lastNewline := strings.LastIndexByte(q, '\n'); lastNewline >= 0 {
+				utils.IgnoreErrWriteString(s.UserConn, q[:lastNewline+1])
+				prompt = q[lastNewline+1:]
+			}
+
+			vt.SetPrompt(prompt)
+			logger.Debugf("Conn[%s] keyboard auth question %d", s.UserConn.ID(), i)
+
+			if strings.Contains(strings.ToLower(prompt), "password") {
 				if password != "" {
 					ans[i] = password
 					continue
@@ -985,7 +987,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 			if echos[i] {
 				line, err2 = vt.ReadLine()
 			} else {
-				line, err2 = vt.ReadPassword(q)
+				line, err2 = vt.ReadPassword(prompt)
 			}
 			if err2 != nil {
 				logger.Errorf("Conn[%s] keyboard auth read err: %s", s.UserConn.ID(), err2)
@@ -1200,11 +1202,13 @@ func (s *Server) getServerConn(proxyAddr *net.TCPAddr) (srvconn.ServerConnection
 		return s.cacheSSHConnection, nil
 	}
 	done := make(chan struct{})
+	var progress sync.WaitGroup
+	progress.Go(func() { s.sendConnectingMsg(done) })
 	defer func() {
-		utils.IgnoreErrWriteString(s.UserConn, "\r\n")
 		close(done)
+		progress.Wait()
+		utils.IgnoreErrWriteString(s.UserConn, "\r\n")
 	}()
-	go s.sendConnectingMsg(done)
 	protocol := s.connOpts.authInfo.Protocol
 	switch protocol {
 	case srvconn.ProtocolSSH:
@@ -1240,11 +1244,14 @@ func (s *Server) sendConnectingMsg(done chan struct{}) {
 	utils.IgnoreErrWriteString(s.UserConn, msg)
 	previousDelay := fmt.Sprintf("%.1fs", delay)
 	var activeFlag bool
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for delay < maxDelay {
 		select {
 		case <-done:
 			return
-		default:
+		case <-ticker.C:
+			delay += 0.1
 			if s.IsKeyboardMode() {
 				activeFlag = true
 				break
@@ -1262,8 +1269,6 @@ func (s *Server) sendConnectingMsg(done chan struct{}) {
 			utils.IgnoreErrWriteString(s.UserConn, data)
 			previousDelay = delayS
 		}
-		time.Sleep(100 * time.Millisecond)
-		delay += 0.1
 	}
 }
 
@@ -1333,31 +1338,16 @@ func (s *Server) Proxy() {
 			logger.Errorf("Conn[%s] update session %s err: %+v", s.UserConn.ID(), s.ID, err)
 		}
 	}()
-	if s.connOpts.authInfo.Ticket != nil {
-		reviewTicketId := s.connOpts.authInfo.Ticket.ID
-		msg := fmt.Sprintf("Conn[%s] create session %s ticket %s relation",
-			s.UserConn.ID(), s.ID, reviewTicketId)
-		logger.Info(msg)
-		if err := s.jmsService.CreateSessionTicketRelation(s.sessionInfo.ID, reviewTicketId); err != nil {
-			logger.Errorf("%s err: %s", msg, err)
+	if err := session.BindConnection(s.jmsService, s.sessionInfo.ID, s.connOpts.authInfo, func(err error) {
+		logger.Errorf("Conn[%s] create session %s ticket relation failed: %s", s.UserConn.ID(), s.ID, err)
+	}); err != nil {
+		logger.Errorf("Conn[%s] join face monitor err: %s", s.UserConn.ID(), err)
+		s.ConnectionError = err
+		s.sendConnectErrorMsg(err)
+		if callbackErr := s.ConnectedFailedCallback(err); callbackErr != nil {
+			logger.Errorf("Conn[%s] update failed face monitor session err: %s", s.UserConn.ID(), callbackErr)
 		}
-	}
-	if s.connOpts.authInfo.FaceMonitorToken != "" {
-		faceMonitorToken := s.connOpts.authInfo.FaceMonitorToken
-		faceReq := service.JoinFaceMonitorRequest{
-			FaceMonitorToken: faceMonitorToken,
-			SessionId:        s.sessionInfo.ID,
-		}
-		logger.Infof("Conn[%s] join face monitor %s", s.UserConn.ID(), faceMonitorToken)
-		if err := s.jmsService.JoinFaceMonitor(faceReq); err != nil {
-			logger.Errorf("Conn[%s] join face monitor err: %s", s.UserConn.ID(), err)
-			s.ConnectionError = err
-			s.sendConnectErrorMsg(err)
-			if callbackErr := s.ConnectedFailedCallback(err); callbackErr != nil {
-				logger.Errorf("Conn[%s] update failed face monitor session err: %s", s.UserConn.ID(), callbackErr)
-			}
-			return
-		}
+		return
 	}
 
 	traceSession := session.NewSession(sw.p.sessionInfo, func(task *model.TerminalTask) error {
@@ -1446,7 +1436,6 @@ func (s *Server) Proxy() {
 	}
 
 	logger.Infof("Conn[%s] create session %s success", s.UserConn.ID(), s.ID)
-	s.notifyDatabaseConnection(proxyAddr)
 	if s.OnSessionInfo != nil {
 		actions := s.connOpts.authInfo.Actions
 		tokenConnOpts := s.connOpts.authInfo.ConnectOptions

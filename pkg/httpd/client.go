@@ -21,8 +21,9 @@ import (
 const sessionReadyIdle = 500 * time.Millisecond
 
 type inputSource struct {
-	remaining int
-	source    int
+	fragmented bool
+	remaining  int
+	source     int
 }
 
 type Client struct {
@@ -66,6 +67,8 @@ type Client struct {
 	metrics      clientMetrics
 	observerMu   sync.RWMutex
 	observer     *sessiontools.TerminalObserver
+
+	databaseConfirmation func([]byte) bool // protected by inputMu
 }
 
 func (c *Client) SetSessionInfo(info *proxy.SessionInfo) {
@@ -156,19 +159,28 @@ func (c *Client) Read(p []byte) (n int, err error) {
 }
 
 func (c *Client) ReadWithSource(p []byte) (int, int, error) {
+	n, source, _, err := c.ReadTerminalInput(p)
+	return n, source, err
+}
+
+// ReadTerminalInput preserves the WebSocket input boundary across short pipe reads.
+func (c *Client) ReadTerminalInput(p []byte) (int, int, bool, error) {
 	c.Lock()
 	defer c.Unlock()
 	n, err := c.UserRead.Read(p)
 	source := model.CommandSourceManual
+	var fragment bool
 	c.inputMu.Lock()
 	if n > 0 && len(c.inputSources) > 0 {
 		input := c.inputSources[0]
 		source = input.source
+		fragment = input.fragmented || n < input.remaining
+		input.fragmented = fragment
 		input.remaining -= n
 		c.trimInputSources()
 	}
 	c.inputMu.Unlock()
-	return n, source, err
+	return n, source, fragment, err
 }
 
 // 向客户端发送数据进行1毫秒的防抖处理
@@ -325,8 +337,11 @@ func (c *Client) WriteData(p []byte) {
 		return
 	}
 	if c.inputCancel != nil {
-		cancel := c.inputCancel
+		cancel, confirm := c.inputCancel, c.databaseConfirmation
 		c.inputMu.Unlock()
+		if confirm != nil && confirm(p) {
+			return
+		}
 		if len(p) == 1 && p[0] == 3 {
 			cancel()
 		}
@@ -341,6 +356,22 @@ func (c *Client) WriteData(p []byte) {
 		c.inputMu.Unlock()
 	}()
 	_, _ = c.writeInput(writer, p, model.CommandSourceManual)
+}
+
+// An active AI PTY call normally owns the keyboard. A native approval can
+// accept the owner's human answer directly, without forwarding it to the child.
+func (c *Client) SetDatabaseConfirmation(consume func([]byte) bool) {
+	c.inputMu.Lock()
+	defer c.inputMu.Unlock()
+	c.databaseConfirmation = consume
+}
+
+func (c *Client) CancelDatabaseAgentInput() {
+	c.inputMu.Lock()
+	defer c.inputMu.Unlock()
+	if c.inputCancel != nil {
+		c.inputCancel()
+	}
 }
 
 func (c *Client) WriteAgentToolData(ctx context.Context, p []byte) error {

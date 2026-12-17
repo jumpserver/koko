@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	ginCookie "github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/sessions"
 
 	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver-dev/sdk-go/model"
@@ -58,7 +58,7 @@ func (r *Runtime) RegisterRoutes(engine *gin.Engine) {
 	lionGroup.OPTIONS("/*path", func(ctx *gin.Context) {
 		ctx.Status(http.StatusNoContent)
 	})
-	cookieStore := ginCookie.NewStore([]byte(common.RandomStr(32)))
+	cookieStore := sessions.NewCookieStore([]byte(common.RandomStr(32)))
 	lionGroup.Use(middleware.GinSessionAuth(cookieStore))
 	lionGroup.GET("/health/", r.healthStatus)
 

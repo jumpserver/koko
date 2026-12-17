@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -14,11 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"github.com/jumpserver/koko/internal/dbconn"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 var mongoDBRunCommandPattern = regexp.MustCompile(
@@ -36,6 +37,7 @@ type MongoDBExecutor struct {
 	database  *mongo.Database
 	sanitizer *MySQLSanitizer
 	closeOnce sync.Once
+	truncated atomic.Bool
 }
 
 func NewMongoDBExecutor(
@@ -46,7 +48,7 @@ func NewMongoDBExecutor(
 	if err != nil {
 		return nil, err
 	}
-	client, err := mongo.Connect(ctx, clientOptions)
+	client, err := mongo.Connect(clientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("initialize MongoDB background connection: %w", err)
 	}
@@ -70,6 +72,7 @@ func (e *MongoDBExecutor) Execute(
 	command string,
 	onOutput func(string),
 ) (string, *int, error) {
+	e.truncated.Store(false)
 	document, err := parseMongoDBCommand(command)
 	if err != nil {
 		return "", nil, err
@@ -97,12 +100,15 @@ func (e *MongoDBExecutor) Execute(
 	outputWriter := &boundedDatabaseOutput{}
 	_, _ = outputWriter.Write(encoded)
 	output := outputWriter.String()
+	e.truncated.Store(outputWriter.Truncated())
 	if output != "" && onOutput != nil {
 		onOutput(output)
 	}
 	exitCode := 0
 	return output, &exitCode, nil
 }
+
+func (e *MongoDBExecutor) OutputTruncated() bool { return e.truncated.Load() }
 
 func (e *MongoDBExecutor) Close() error {
 	var err error
@@ -184,34 +190,19 @@ func mongoDBClientOptions(config DatabaseConfig) (*options.ClientOptions, error)
 		}
 		clientOptions.SetDialer(dialer)
 	}
+	if config.DialContext != nil {
+		clientOptions.SetDialer(databaseDialer(config.DialContext))
+	}
+	if config.agent {
+		clientOptions.SetRetryReads(false).SetRetryWrites(false)
+	}
 	return clientOptions, nil
 }
 
 func databaseTLSConfig(config DatabaseConfig) (*tls.Config, error) {
-	result := &tls.Config{
-		MinVersion: tls.VersionTLS12, ServerName: config.ServerName,
-		InsecureSkipVerify: config.AllowInvalidCert,
-	}
-	if config.CACert != "" {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM([]byte(config.CACert)) {
-			return nil, fmt.Errorf("parse CA certificate")
-		}
-		result.RootCAs = pool
-	}
-	if config.ClientCert != "" || config.ClientKey != "" {
-		certificate, err := tls.X509KeyPair(
-			[]byte(config.ClientCert), []byte(config.ClientKey),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("parse client certificate: %w", err)
-		}
-		result.Certificates = []tls.Certificate{certificate}
-	}
-	return result, nil
+	c := config.connectionConfig()
+	c.TLS.Enabled = true
+	return dbconn.MakeTLS(c, true)
 }
 
 func sanitizeMongoDBDocument(document bson.D, sanitizer ValueSanitizer) bson.D {

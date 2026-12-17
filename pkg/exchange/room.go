@@ -41,8 +41,9 @@ func CreateRoom(id string, inChan chan *RoomMessage) *Room {
 type Room struct {
 	Id string
 
-	userInputChan chan *RoomMessage
-	forwardEvents chan *RoomMessage
+	userInputChan         chan *RoomMessage
+	forwardEvents         chan *RoomMessage
+	notifyWriterDeparture bool
 
 	broadcastChan chan *RoomMessage
 
@@ -184,7 +185,13 @@ func (r *Room) UnSubscribe(conn *Conn) {
 	}
 }
 
+// NotifyWriterDeparture is configured by the session owner before registration.
+func (r *Room) NotifyWriterDeparture() { r.notifyWriterDeparture = true }
+
 func (r *Room) Broadcast(msg *RoomMessage) {
+	if r.notifyWriterDeparture && msg.Event == ShareLeave && !msg.Meta.Primary && msg.Meta.Writable {
+		r.Receive(msg)
+	}
 	if r.forwardEvents != nil && (msg.Event == ShareJoin || msg.Event == ShareLeave) {
 		select {
 		case <-r.done:

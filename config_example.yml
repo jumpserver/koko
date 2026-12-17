@@ -25,6 +25,14 @@ WEB_PROXY_PORT: 5001
 WEB_PROXY_RECORDING_ENABLED: true
 WEB_PROXY_FFMPEG_PATH: ffmpeg
 
+# Agent MCP 的启用和地址在 Core 页面配置，Koko 每 60 秒同步。
+# 本地容量和排队时限使用 MCP_MAX_*、MCP_QUEUE_TIMEOUT、MCP_CONTROL_REQUESTS；
+# 默认值、部署和统一远程 MCP 接入说明见 docs/agent-mcp.md。
+# 本地审计 journal 逻辑额度，单位 MiB；默认 1 GiB，至少 16，可按需调大。
+# MCP_JOURNAL_MAX_SIZE: 1024
+# 本节点暂存文件数量上限，默认 128，至少 1；与 1 GiB 暂存容量共同生效。
+# MCP_MAX_STAGED_FILES: 128
+
 # 设置日志级别 [DEBUG, INFO, WARN, ERROR, FATAL, CRITICAL]
 # LOG_LEVEL: INFO
 
@@ -65,6 +73,14 @@ WEB_PROXY_FFMPEG_PATH: ffmpeg
 # REDIS_SENTINEL_PASSWORD:
 # REDIS_USE_SSL: false
 
+# 数据库工作台。查询超时、结果字节上限和事务空闲超时设为 0 表示禁用相应限制。
+# CHEN_STATE_DIR: data/chen
+# CHEN_ALLOWED_ORIGINS:
+# CHEN_QUERY_TIMEOUT: 0s
+# CHEN_TRANSACTION_IDLE_TIMEOUT: 5m
+# CHEN_MAX_ROWS: 10000
+# CHEN_MAX_RESULT_BYTES: 0
+
 # Lion / Guacamole 配置。Lion 路由默认启用；guacd 不可用不会影响 Koko 启动。
 # 多个 guacd 地址以逗号分隔；设置后优先于 GUA_HOST/GUA_PORT。
 # GUACD_ADDRS:
@@ -74,6 +90,9 @@ WEB_PROXY_FFMPEG_PATH: ffmpeg
 # Lion drive 清理周期（小时）；小于 1 时禁用。
 # JUMPSERVER_CLEAN_DRIVE_SCHEDULE_TIME: 1
 # LION_DRIVE_SCOPE: user
+
+# 终端和 Web 的录像在 data/session_recordings/<UTC日期>/<会话ID>/，每个会话上传一份完整录像和 V5 索引。
+# Chen SQL 使用 CHEN_STATE_DIR/outbox/session_recordings/ 下的相同布局。
 
 # Lion 分片录像大小上限（字节）及录像输入记录配置。
 # REPLAY_MAX_SIZE: 314572800

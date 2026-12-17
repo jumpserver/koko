@@ -2,5 +2,6 @@
 
 set -eu
 
+export OPENSSL_CONF="${OPENSSL_CONF:-/etc/services.d/guacd/openssl.cnf}"
 exec 2>&1
 exec /opt/guacamole/sbin/guacd -b 127.0.0.1 -L "${GUACD_LOG_LEVEL:-error}" -f

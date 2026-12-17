@@ -7,8 +7,6 @@ ARG TARGETARCH
 
 WORKDIR /opt
 
-ARG USQL_VERSION=v0.2.13
-
 ARG K8S_BUNDLE_VERSION=v0.0.1
 
 RUN set -ex \
@@ -21,10 +19,6 @@ RUN set -ex \
     && dpkg -i check_linux_${TARGETARCH}.deb \
     && cp /usr/local/bin/check /opt/koko/bin/ \
     && rm -f check_linux_${TARGETARCH}.deb \
-    && wget https://github.com/jumpserver-dev/usql/releases/download/${USQL_VERSION}/usql-${USQL_VERSION}-linux-${TARGETARCH}.tar.gz \
-    && tar -xf usql-${USQL_VERSION}-linux-${TARGETARCH}.tar.gz -C /opt/koko/bin/ \
-    && /opt/koko/bin/usql --drivers | grep -qx mongodb \
-    && /opt/koko/bin/usql --drivers | grep -qx redis \
     && wget -O /opt/koko/.kubectl_aliases https://github.com/ahmetb/kubectl-aliases/raw/master/.kubectl_aliases \
     && chmod 755 /opt/koko/bin/* \
     && chown root:root /opt/koko/bin/* \
@@ -40,6 +34,20 @@ RUN set -ex \
     && mkdir -p /opt/s6-overlay \
     && wget -O /opt/s6-overlay/s6-overlay-noarch.tar.xz "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" \
     && wget -O /opt/s6-overlay/s6-overlay-arch.tar.xz "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${s6_arch}.tar.xz"
+
+ARG CODEX_VERSION=0.172.0
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) target=x86_64; checksum=63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991 ;; \
+        arm64) target=aarch64; checksum=faf17b8071927f33346a805dc8cb45de4e08c0d75cf0e5e68cecddca28b8861e ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    wget --max-redirect=0 --timeout=30 --tries=3 -qO /tmp/codex.tar.gz "https://releases.openai.com/codex/releases/${CODEX_VERSION}/codex-package-${target}-unknown-linux-musl.tar.gz"; \
+    echo "${checksum}  /tmp/codex.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/codex; \
+    tar --no-same-owner -xzf /tmp/codex.tar.gz -C /opt/codex; \
+    rm /tmp/codex.tar.gz; \
+    test "$(/opt/codex/bin/codex --version)" = "codex-cli ${CODEX_VERSION}"
 
 WORKDIR /opt/koko
 
@@ -58,6 +66,10 @@ ENV CGO_ENABLED=1
 ENV PKG_CONFIG_PATH=/opt/libghostty-vt/share/pkgconfig
 ENV GO111MODULE=on
 
+COPY pkg/dbkit/go.mod ./pkg/dbkit/
 COPY go.mod go.sum ./
+COPY pkg/chen/third_party/dm/go.mod ./pkg/chen/third_party/dm/
+COPY pkg/chen/third_party/go-db2/go.mod ./pkg/chen/third_party/go-db2/
+COPY pkg/chen/third_party/go-ora/go.mod ./pkg/chen/third_party/go-ora/
 
 RUN go mod download -x

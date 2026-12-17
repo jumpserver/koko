@@ -12,18 +12,15 @@ import (
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/commandcontrol"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
 
-func TestDB2USQLRoutingAndAudit(t *testing.T) {
+func TestDB2USQLRouting(t *testing.T) {
 	if !slices.Contains(srvconn.SupportedDBProtocols(), srvconn.ProtocolDB2) ||
 		!slices.Contains(srvconn.SupportedProtocols(), srvconn.ProtocolDB2) ||
 		usqlProtocolAlias[srvconn.ProtocolDB2] != "db2" || !isDatabaseProtocol(srvconn.ProtocolDB2) {
 		t.Fatal("Db2 is missing from the supported database protocols or USQL route")
-	}
-	parser := &Parser{protocolType: srvconn.ProtocolDB2, platform: &model.Platform{}}
-	if !parser.isEnterKeyPress([]byte("VALUES\n42;\n")) || parser.isEnterKeyPress([]byte("VALUES\n42")) {
-		t.Fatal("pasted Db2 SQL must use the existing SQL command-audit boundary")
 	}
 	server := &Server{
 		UserConn: &bridgeUSQLUser{ctx: context.Background()},
@@ -39,6 +36,18 @@ func TestDB2USQLRoutingAndAudit(t *testing.T) {
 		t.Fatalf("Db2 was not dispatched to USQL: %v", err)
 	}
 }
+
+type db2ReadPolicy struct{}
+
+func (db2ReadPolicy) Ready(context.Context, bool, uint64) error { return nil }
+func (db2ReadPolicy) Authorize(_ context.Context, r commandcontrol.Request) (commandcontrol.Decision, error) {
+	action := commandcontrol.Deny
+	if r.Kind == commandcontrol.KindSQL && strings.TrimSuffix(strings.TrimSpace(r.Command), ";") == "VALUES (6 * 7)" {
+		action = commandcontrol.Allow
+	}
+	return commandcontrol.Decision{ID: r.ID, Action: action}, nil
+}
+func (db2ReadPolicy) Report(context.Context, commandcontrol.Result) error { return nil }
 
 func TestLiveDB2USQL(t *testing.T) {
 	path := os.Getenv("KOKO_DB2_TEST_DSN_FILE")
@@ -75,6 +84,11 @@ func TestLiveDB2USQL(t *testing.T) {
 		t.Fatal("could not launch Db2 through KoKo's USQL route")
 	}
 	defer conn.Close()
+	managed, ok := conn.(*srvconn.USQLConn)
+	if !ok || managed.NativeCommandSession() == nil {
+		t.Fatal("Db2 requires native command control")
+	}
+	go func() { _ = managed.NativeCommandSession().Serve(t.Context(), db2ReadPolicy{}) }()
 	readPrompt := func(expected string) string {
 		t.Helper()
 		type result struct {

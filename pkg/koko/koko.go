@@ -3,17 +3,22 @@ package koko
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jumpserver/koko/pkg/chen"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/httpd"
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/sshd"
 	"github.com/jumpserver/koko/pkg/webproxy"
 
@@ -25,12 +30,14 @@ type Koko struct {
 	webSrv     *httpd.Server
 	sshSrv     *sshd.Server
 	lion       *lion.Runtime
+	chen       *chen.Runtime
 	webProxy   *webproxy.Server
 	appContext context.Context
 	cancel     context.CancelFunc
 }
 
 func (k *Koko) Start() {
+	k.chen.Start()
 	go k.webSrv.Start()
 	go k.sshSrv.Start()
 	if k.webProxy != nil {
@@ -40,6 +47,7 @@ func (k *Koko) Start() {
 }
 
 func (k *Koko) Stop() {
+	k.chen.Stop()
 	k.webSrv.Stop()
 	k.sshSrv.Stop()
 	if k.webProxy != nil {
@@ -61,14 +69,18 @@ func RunForever(confPath string) {
 	signal.Notify(gracefulStop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
 	bootstrapWithJMService(jmsService)
 	lionRuntime := lion.NewRuntime(jmsService)
-	webSrv := httpd.NewServer(jmsService, lionRuntime)
+	chenRuntime, err := chen.NewRuntime(jmsService, config.GetConf())
+	if err != nil {
+		logger.Fatalf("Initialize Chen: %v", err)
+	}
+	webSrv := httpd.NewServer(jmsService, lionRuntime, chenRuntime)
 	sshSrv := sshd.NewSSHServer(jmsService)
 	var webProxySrv *webproxy.Server
 	if conf := config.GetConf(); conf.WebProxyEnabled {
 		var err error
 		recordingRoot := ""
 		if conf.WebProxyRecordingEnabled {
-			recordingRoot = conf.ReplayFolderPath
+			recordingRoot = filepath.Join(conf.DataFolderPath, replay.SessionRecordingsDir)
 		}
 		webProxySrv, err = webproxy.NewServer(
 			conf.WebProxyBindHost,
@@ -80,20 +92,38 @@ func RunForever(confPath string) {
 		if err != nil {
 			logger.Fatalf("Invalid Web proxy configuration: %s", err)
 		}
+		webProxySrv.SetInternalTargets(internalWebProxyTargets(conf)...)
 	}
 	appContext, cancel := context.WithCancel(context.Background())
 	app := &Koko{
 		webSrv:     webSrv,
 		sshSrv:     sshSrv,
 		lion:       lionRuntime,
+		chen:       chenRuntime,
 		webProxy:   webProxySrv,
 		appContext: appContext,
 		cancel:     cancel,
 	}
+	recoveryCutoff := time.Now()
 	app.Start()
-	runTasks(jmsService, lionRuntime)
+	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
 	app.Stop()
+}
+
+func internalWebProxyTargets(conf config.Config) []string {
+	targets := []string{
+		conf.CoreHost,
+		conf.VideoWorkerHost,
+		net.JoinHostPort(conf.RedisHost, conf.RedisPort),
+		net.JoinHostPort(conf.GuaHost, conf.GuaPort),
+		conf.GuacdAddrs,
+	}
+	// REDIS_SENTINEL_HOSTS is "<master name>/host:port,host:port".
+	if _, sentinels, ok := strings.Cut(conf.RedisSentinelHosts, "/"); ok {
+		targets = append(targets, sentinels)
+	}
+	return append(targets, conf.RedisClusters...)
 }
 
 func bootstrap() {
@@ -124,14 +154,14 @@ func updateEncryptConfigValue(jmsService *service.JMService) {
 	}
 }
 
-func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime) {
+func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime, recoveryCutoff time.Time) {
 	if config.GetConf().UploadFailedReplay {
-		go uploadRemainReplay(jmsService)
+		go uploadRemainReplay(jmsService, recoveryCutoff, 10*time.Minute)
 	}
 	if config.GetConf().UploadFailedFTPFile {
 		go uploadRemainFTPFile(jmsService)
 	}
-	go keepHeartbeat(jmsService, lionRuntime)
+	go keepHeartbeat(jmsService, lionRuntime, chenRuntime.SetControlAvailable)
 
 	go RunConnectTokensCheck(jmsService)
 }

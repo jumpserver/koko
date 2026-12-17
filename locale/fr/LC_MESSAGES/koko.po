@@ -1401,3 +1401,39 @@ msgstr "[numéro] Sélectionner un actif"
 
 msgid "[number] View assets in this node"
 msgstr "[numéro] Voir les actifs de ce nœud"
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "Seule la personne qui a soumis la commande peut répondre à cette question."
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "Une autre personne saisit une commande de base de données. Attendez la prochaine invite."
+
+msgid "The command review was closed. The command was not executed."
+msgstr "La demande de validation a été clôturée. La commande n’a pas été exécutée."
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "Le délai d’approbation de la commande a expiré. La commande n’a pas été exécutée."
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"[sudo] Mot de passe de %s:\n"
+"Ancien mot de passe:\n"
+"Deuxième facteur (facultatif):\n"
+"Donnez le mot de passe du superutilisateur pour la connexion:\n"
+"Mot de passe %s actuel:\n"
+"Mot de passe actuel:\n"
+"Mot de passe de %s:\n"
+"Mot de passe:\n"
+"Nouveau %s mot de passe:\n"
+"Nouveau mot de passe:\n"
+"Premier facteur (mot de passe actuel):\n"
+"Premier facteur:\n"
+"Retaper le nouveau mot de passe:\n"
+"Retapez le nouveau %s mot de passe:\n"
+"Retapez le nouveau mot de passe:\n"
+"Réentrez le nouveau mot de passe:\n"
+"Saisissez le code PIN:\n"
+"Second facteur:"

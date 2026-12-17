@@ -37,28 +37,44 @@ func (c *bridgeUSQLUser) Pty() ssh.Pty {
 }
 
 type bridgeUSQLConnection struct {
-	*srvconn.USQLConn
+	*localcommand.LocalCommand
 	started chan struct{}
 	once    sync.Once
 }
 
 func (c *bridgeUSQLConnection) Write(p []byte) (int, error) {
 	c.once.Do(func() { close(c.started) })
-	return c.USQLConn.Write(p)
+	return c.LocalCommand.Write(p)
 }
 
-func TestBridgeCancelsBlockedUSQLInput(t *testing.T) {
+func (c *bridgeUSQLConnection) KeepAlive() error { return nil }
+
+func setupUSQLBridge(t *testing.T) *service.JMService {
+	t.Helper()
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == service.AclCommandReviewURL {
+			_, _ = io.WriteString(w, `{"ticket_detail_page_url":"/tickets/1","assignees":["DBA"],"check_ticket_api":{"method":"get","url":"/status"},"close_ticket_api":{"method":"delete","url":"/cancel"}}`)
+			return
+		}
+		if r.URL.Path == "/status" {
+			_, _ = io.WriteString(w, `{"state":"rejected","processor":"DBA"}`)
+			return
+		}
 		_, _ = w.Write([]byte("{}"))
 	}))
-	defer core.Close()
+	t.Cleanup(core.Close)
 	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	exchange.Initial()
-	defer exchange.Close()
+	t.Cleanup(func() { _ = exchange.Close() })
+	return api
+}
+
+func TestBridgeCancelsBlockedUSQLInput(t *testing.T) {
+	api := setupUSQLBridge(t)
 	command, err := localcommand.New("/bin/sh", []string{
 		"-c", "stty raw -echo && printf READY && exec /bin/sleep 30",
 	})
@@ -84,13 +100,13 @@ func TestBridgeCancelsBlockedUSQLInput(t *testing.T) {
 	user := &bridgeUSQLUser{Conn: reader, ctx: ctx}
 	server := &Server{
 		ID: user.ID(), UserConn: user, jmsService: api,
-		connOpts: &ConnectionOptions{authInfo: &model.ConnectToken{Protocol: srvconn.ProtocolMySQL}},
+		connOpts: &ConnectionOptions{authInfo: &model.ConnectToken{Protocol: srvconn.ProtocolSSH}},
 		terminalConf: &model.TerminalConfig{
 			ReplayStorage: model.ReplayConfig{TypeName: "null"}, CommandStorage: model.CommandConfig{TypeName: "null"},
 		},
 	}
 	session := &SwitchSession{ID: user.ID(), p: server, ctx: context.Background(), keepAliveTime: 60}
-	conn := &bridgeUSQLConnection{USQLConn: &srvconn.USQLConn{LocalCommand: command}, started: make(chan struct{})}
+	conn := &bridgeUSQLConnection{LocalCommand: command, started: make(chan struct{})}
 	finished := make(chan error, 1)
 	go func() { finished <- session.Bridge(user, conn) }()
 	written := make(chan error, 1)

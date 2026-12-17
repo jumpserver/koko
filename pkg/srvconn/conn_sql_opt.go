@@ -1,6 +1,10 @@
 package srvconn
 
-import "github.com/jumpserver-dev/sdk-go/model"
+import (
+	"context"
+
+	"github.com/jumpserver-dev/sdk-go/model"
+)
 
 type sqlOption struct {
 	AssetName        string
@@ -14,13 +18,9 @@ type sqlOption struct {
 	UseSSL           bool
 	SqlPgSSLMode     string
 	CaCert           string
-	CaCertPath       string
 	ClientCert       string
-	ClientCertPath   string
 	CertKey          string
-	CertKeyPath      string
 	AllowInvalidCert bool
-	tlsDir           string // Private certificate files owned by this CLI process.
 
 	SQLServerDisableEncrypt bool // for sqlserver 2008
 	OracleUseSYSDBA         bool
@@ -34,9 +34,15 @@ type sqlOption struct {
 	ProxyURL          string
 
 	DataMaskingRules []model.DataMaskingRule
+
+	ctx context.Context
 }
 
 type SqlOption func(*sqlOption)
+
+func SqlContext(ctx context.Context) SqlOption {
+	return func(args *sqlOption) { args.ctx = ctx }
+}
 
 func SqlSchema(schema string) SqlOption {
 	return func(args *sqlOption) {

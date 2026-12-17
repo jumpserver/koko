@@ -1,6 +1,7 @@
 package srvconn
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,9 @@ import (
 )
 
 type AssetDir struct {
-	opts folderOptions
+	terminalSSHClient *SSHClient
+	connectContext    context.Context
+	opts              folderOptions
 
 	modeTime time.Time
 
@@ -168,7 +171,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 	}
 
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -244,7 +247,7 @@ func (ad *AssetDir) mkdir(path string, exact bool) (err error) {
 	}
 
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	if !exact {
@@ -303,7 +306,7 @@ func (ad *AssetDir) openFile(path string, audit bool) (*SftpFile, error) {
 		return nil, sftp.ErrSshFxPermissionDenied
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -364,8 +367,16 @@ func (ad *AssetDir) ReadDirWithCurrentPath(path string) (
 	}
 
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, "", sftp.ErrSshFxConnectionLost
+	}
+	// The web file manager opens with an empty path: start at the account's
+	// home instead of the SFTP root, so sftp_home can stay at "/" and the
+	// whole filesystem remains reachable.
+	if ad.isFromWebTerminal && path == "" && con.HomeDirPath != "" {
+		if _, inRoot := virtualSFTPPath(con.rootDirPath, con.HomeDirPath); inRoot {
+			realPath = filepath.Clean(con.HomeDirPath)
+		}
 	}
 	currentPath = realPath
 	if ad.isFromWebTerminal {
@@ -416,7 +427,7 @@ func (ad *AssetDir) ReadLink(path string) (res string, err error) {
 	}
 
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return "", sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -443,7 +454,7 @@ func (ad *AssetDir) RemoveDirectory(path string) (err error) {
 		return sftp.ErrSshFxPermissionDenied
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	if con.IsRootPath(realPath) {
@@ -488,7 +499,7 @@ func (ad *AssetDir) Rename(oldNamePath, newNamePath string) (err error) {
 	if conn1 != conn2 {
 		return sftp.ErrSshFxOpUnsupported
 	}
-	if conn1 == nil || conn1.isClosed {
+	if conn1 == nil || conn1.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	conn1.IncreaseRef()
@@ -533,7 +544,7 @@ func (ad *AssetDir) resolveUploadPath(path string) (*model.PermAccount, *SftpCon
 		return nil, nil, "", sftp.ErrSshFxPermissionDenied
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, nil, "", sftp.ErrSshFxConnectionLost
 	}
 	return su, con, realPath, nil
@@ -636,7 +647,7 @@ func (ad *AssetDir) Remove(path string) (err error) {
 		return sftp.ErrSshFxPermissionDenied
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -667,7 +678,7 @@ func (ad *AssetDir) Stat(path string) (res os.FileInfo, err error) {
 		return nil, errNoAccountUser
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -692,7 +703,7 @@ func (ad *AssetDir) Lstat(path string) (res os.FileInfo, err error) {
 		return nil, errNoAccountUser
 	}
 	con, realPath := ad.GetSFTPAndRealPath(su, strings.Join(pathData, "/"))
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return nil, sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -771,7 +782,7 @@ func (ad *AssetDir) checkExpired() {
 			return true
 		}
 		conn := value.(*SftpSession)
-		if conn.isClosed {
+		if conn.isClosed.Load() {
 			return true
 		}
 		if conn.client == nil {
@@ -902,7 +913,7 @@ func (ad *AssetDir) ValidateAgentToolConfinement() error {
 		return errNoAccountUser
 	}
 	con, mappedRoot := ad.GetSFTPAndRealPath(su, "/")
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -940,7 +951,7 @@ func (ad *AssetDir) ResolveAgentToolPath(path string) (string, error) {
 		return "", errNoAccountUser
 	}
 	con, _ := ad.GetSFTPAndRealPath(su, "")
-	if con == nil || con.isClosed {
+	if con == nil || con.isClosed.Load() {
 		return "", sftp.ErrSshFxConnectionLost
 	}
 	con.IncreaseRef()
@@ -977,7 +988,7 @@ func (ad *AssetDir) GetSFTPAndRealPath(su *model.PermAccount, path string) (conn
 	key := su.String()
 	if val, ok := ad.sftpSessions.Load(key); ok {
 		sftpSess := val.(*SftpSession)
-		if sftpSess.isClosed {
+		if sftpSess.isClosed.Load() {
 			ad.terminated = true
 			return nil, ""
 		}
@@ -1006,6 +1017,7 @@ func (ad *AssetDir) createSftpSession(su *model.PermAccount) (sftpSess *SftpSess
 	reqSession.Protocol = model.ProtocolSFTP
 	respSession, err1 := ad.jmsService.CreateSession(reqSession)
 	if err1 != nil {
+		conn.Close()
 		logger.Errorf("Create sftp Session err: %s", err1.Error())
 		return nil, err1
 	}
@@ -1097,35 +1109,45 @@ func (ad *AssetDir) getNewSftpConn(connectToken *model.ConnectToken,
 	if ad.detailAsset == nil {
 		return nil, errNoSelectAsset
 	}
-	timeout := config.GlobalConfig.SSHTimeout
-	sshClient, err := NewSSHClientWithToken(connectToken, timeout)
-	if err != nil {
-		logger.Errorf("Get new SSH client err: %s", err)
+	sshClient := ad.terminalSSHClient
+	if sshClient == nil {
+		sshClient, err = NewSSHClientWithTokenContext(ad.connectContext, connectToken, config.GlobalConfig.SSHTimeout)
+		if err != nil {
+			return nil, err
+		}
+		if ad.connectContext != nil {
+			stop := context.AfterFunc(ad.connectContext, func() { _ = sshClient.Close() })
+			defer stop()
+		}
+	} else if err := ad.connectContext.Err(); err != nil {
 		return nil, err
 	}
 	sess, err := sshClient.AcquireSession()
 	if err != nil {
-		logger.Errorf("SSH client(%s) start sftp client session err %s", sshClient, err)
-		_ = sshClient.Close()
+		if ad.terminalSSHClient == nil {
+			_ = sshClient.Close()
+		}
 		return nil, err
 	}
+	fileConn := &SftpConn{sshClient: sshClient, sshSession: sess}
+	if ad.terminalSSHClient != nil {
+		fileConn.stopTerminalClose = context.AfterFunc(ad.connectContext, func() { _ = sess.Close() })
+	}
+	defer func() {
+		if err != nil {
+			fileConn.Close()
+		}
+	}()
 	sftpClient, err := NewSftpConn(sess)
 	if err != nil {
-		logger.Errorf("SSH client(%s) start sftp conn err %s", sshClient, err)
-		_ = sess.Close()
-		sshClient.ReleaseSession(sess)
-		_ = sshClient.Close()
 		return nil, err
 	}
+	fileConn.client = sftpClient
 	homeDirPath, err := sftpClient.Getwd()
 	if err != nil {
-		logger.Errorf("SSH client sftp (%s) get home dir err %s", sshClient, err)
-		_ = sftpClient.Close()
-		sshClient.ReleaseSession(sess)
-		_ = sshClient.Close()
 		return nil, err
 	}
-	logger.Infof("SSH client %s start sftp client session success", sshClient)
+	logger.Infof("SSH client %s start sftp client session success terminal_ssh_reused=%t", sshClient, sshClient == ad.terminalSSHClient)
 
 	platform := connectToken.Platform
 	sftpRoot := platform.Protocols.GetSftpPath(model.ProtocolSFTP)
@@ -1150,27 +1172,29 @@ func (ad *AssetDir) getNewSftpConn(connectToken *model.ConnectToken,
 			err = fmt.Errorf("SFTP canonical root is not absolute")
 		}
 		logger.Errorf("SSH client sftp (%s) resolve root %s failed: %s", sshClient, sftpRoot, err)
-		_ = sftpClient.Close()
-		sshClient.ReleaseSession(sess)
-		_ = sshClient.Close()
 		return nil, err
 	}
-	sftpRoot = filepath.Clean(canonicalRoot)
-	maxIdleInt := ad.opts.terminalCfg.MaxIdleTime
-	conn = &SftpConn{
-		sshClient:   sshClient,
-		sshSession:  sess,
-		permAccount: su,
-		rootDirPath: sftpRoot,
-		client:      sftpClient,
-		HomeDirPath: homeDirPath,
-		token:       connectToken,
-		maxIdleTime: time.Duration(maxIdleInt) * time.Minute,
-	}
-	return conn, nil
+	fileConn.permAccount = su
+	fileConn.rootDirPath = filepath.Clean(canonicalRoot)
+	fileConn.HomeDirPath = homeDirPath
+	fileConn.token = connectToken
+	fileConn.maxIdleTime = time.Duration(ad.opts.terminalCfg.MaxIdleTime) * time.Minute
+	return fileConn, nil
 }
 
 func NewSSHClientWithToken(connectToken *model.ConnectToken, timeout int) (*SSHClient, error) {
+	return newSSHClientWithToken(connectToken, timeout, nil)
+}
+
+func NewSSHClientWithTokenContext(ctx context.Context, connectToken *model.ConnectToken, timeout int, opts ...SSHClientOption) (*SSHClient, error) {
+	var contextOption SSHClientOption
+	if ctx != nil {
+		contextOption = SSHClientContext(ctx)
+	}
+	return newSSHClientWithToken(connectToken, timeout, contextOption, opts...)
+}
+
+func newSSHClientWithToken(connectToken *model.ConnectToken, timeout int, contextOption SSHClientOption, opts ...SSHClientOption) (*SSHClient, error) {
 	defer connectToken.ClearSSHCertificateCredential()
 	asset := connectToken.Asset
 	account := connectToken.Account
@@ -1178,6 +1202,9 @@ func NewSSHClientWithToken(connectToken *model.ConnectToken, timeout int) (*SSHC
 	protocol := connectToken.Protocol
 
 	sshAuthOpts := make([]SSHClientOption, 0, 6)
+	if contextOption != nil {
+		sshAuthOpts = append(sshAuthOpts, contextOption)
+	}
 	sshAuthOpts = append(sshAuthOpts, SSHClientUsername(username))
 	sshAuthOpts = append(sshAuthOpts, SSHClientHost(asset.Address))
 	sshAuthOpts = append(sshAuthOpts, SSHClientPort(asset.ProtocolPort(protocol)))
@@ -1186,6 +1213,9 @@ func NewSSHClientWithToken(connectToken *model.ConnectToken, timeout int) (*SSHC
 		if signer, err1 := gossh.ParsePrivateKey([]byte(account.Secret)); err1 == nil {
 			sshAuthOpts = append(sshAuthOpts, SSHClientPrivateAuth(signer))
 		} else {
+			if contextOption != nil {
+				return nil, fmt.Errorf("invalid SSH private key: %w", err1)
+			}
 			logger.Errorf("ssh private key parse failed: %s", err1)
 		}
 	} else if account.IsSSHCertificate() {
@@ -1217,7 +1247,7 @@ func NewSSHClientWithToken(connectToken *model.ConnectToken, timeout int) (*SSHC
 		proxyArgs = append(proxyArgs, proxyArg)
 		sshAuthOpts = append(sshAuthOpts, SSHClientProxyClient(proxyArgs...))
 	}
-	return NewSSHClient(sshAuthOpts...)
+	return NewSSHClient(append(sshAuthOpts, opts...)...)
 }
 
 func (ad *AssetDir) parsePath(path string) []string {

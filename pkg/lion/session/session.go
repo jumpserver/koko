@@ -9,7 +9,14 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 )
 
+type SVNCSettings struct {
+	SSHUsername string `json:"ssh_username"`
+	VNCPassword string `json:"vnc_password"`
+	VNCPort     int    `json:"vnc_port"`
+}
+
 type TunnelSession struct {
+	SVNC           *SVNCSettings         `json:"-"`
 	ID             string                `json:"id"`
 	Protocol       string                `json:"protocol"`
 	Created        common.UTCTime        `json:"-"`
@@ -54,7 +61,7 @@ func (s TunnelSession) GuaConfiguration() guacd.Configuration {
 		return s.configurationVirtualApp()
 	}
 	switch s.Protocol {
-	case vnc:
+	case vnc, TypeSVNC:
 		return s.configurationVNC()
 	default:
 		return s.configurationRDP()
@@ -93,7 +100,15 @@ func (s TunnelSession) configurationRDP() guacd.Configuration {
 	if s.AuthInfo != nil {
 		rdpConf.Security = s.AuthInfo.ConnectOptions.RDPSecurity
 	}
-	return rdpConf.GetGuacdConfiguration()
+	conf := rdpConf.GetGuacdConfiguration()
+	if s.Platform == nil {
+		return conf
+	}
+	rdpProtocol := s.Platform.GetProtocol(rdp)
+	if loadBalanceInfo, ok := rdpProtocol.Setting["load_balance_info"].(string); ok && loadBalanceInfo != "" {
+		conf.SetParameter(guacd.RDPLoadBalanceInfo, loadBalanceInfo)
+	}
+	return conf
 }
 
 // Core issues virtual usernames in this format for Tinker login tickets.

@@ -77,7 +77,8 @@ func TestWinRMFragmentedOutput(t *testing.T) {
 			wire.Write(encoded)
 		}
 	}
-	if err := receiveWinRMPipeline(&wire, pl); err != nil {
+	var result WinRMResult
+	if err := receiveWinRMPipeline(&wire, pl, &result); err != nil {
 		t.Fatal(err)
 	}
 	streams := []<-chan *messages.Message{pl.Output(), pl.Error(), pl.Warning(), pl.Verbose(), pl.Debug(), pl.Progress(), pl.Information()}
@@ -85,8 +86,51 @@ func TestWinRMFragmentedOutput(t *testing.T) {
 	if err := consumeWinRMStreams(ctx, streams, &output, locationPrefix, func(_ context.Context, path string) { location = path }); err != nil {
 		t.Fatal(err)
 	}
-	if output.String() != "\n"+text+"\n\nnext line\n\n" || pl.Wait() != nil || location != `C:\Windows` {
+	if output.String() != "\n"+text+"\n\nnext line\n\n" || pl.Wait() != nil || location != `C:\Windows` || !result.Completed || result.PipelineState != "Completed" {
 		t.Fatalf("unexpected PowerShell output: %q", output.String())
+	}
+}
+
+func TestWinRMAgentOutputPreservesErrorsAndExitCode(t *testing.T) {
+	out, errs := make(chan *messages.Message, 2), make(chan *messages.Message, 1)
+	serializer := serialization.NewSerializer()
+	defer serializer.Close()
+	for _, item := range []struct {
+		stream chan *messages.Message
+		text   string
+	}{{out, "result"}, {out, "__JMS_EXIT_test__7"}, {errs, "PowerShell error"}} {
+		data, err := serializer.Serialize(item.text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.stream <- &messages.Message{Data: data}
+	}
+	close(out)
+	close(errs)
+	streams := make([]<-chan *messages.Message, 7)
+	streams[0], streams[1] = out, errs
+	var stdout, stderr bytes.Buffer
+	var result WinRMResult
+	output := &winRMCommandOutput{Writer: &stdout, stderr: &stderr, result: &result, statusPrefix: "__JMS_EXIT_test__"}
+	if err := consumeWinRMStreams(context.Background(), streams, output, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !result.HadErrors || result.ExitCode == nil || *result.ExitCode != 7 || !output.statusSeen ||
+		strings.Contains(stdout.String(), "PowerShell error") || strings.Contains(stdout.String(), "__JMS_EXIT_") || !strings.Contains(stderr.String(), "PowerShell error") {
+		t.Fatalf("PowerShell evidence lost: %+v stdout=%q stderr=%q", result, stdout.String(), stderr.String())
+	}
+}
+
+func TestWinRMAgentRejectsAmbiguousPipelineState(t *testing.T) {
+	for _, data := range []string{`<S>Completed</S>`, `<I32>99</I32>`, `<Obj RefId="0"><MS /></Obj>`} {
+		if _, err := winRMPipelineState([]byte(data)); err == nil {
+			t.Fatal("invalid remote state was accepted as execution success")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NewWinRMClientContext(ctx, WinRMConfig{}); !errors.Is(err, context.Canceled) {
+		t.Fatal("WinRM handshake ignored its connection context")
 	}
 }
 
@@ -130,7 +174,7 @@ func TestWinRMRejectsOversizedFragment(t *testing.T) {
 	defer pl.Cancel()
 	header := make([]byte, 21)
 	binary.BigEndian.PutUint32(header[17:], 1024*1024+1)
-	if err := receiveWinRMPipeline(bytes.NewReader(header), pl); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if err := receiveWinRMPipeline(bytes.NewReader(header), pl, nil); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected bounded decode failure, got %v", err)
 	}
 }
@@ -293,12 +337,12 @@ func TestWinRMChecksPermissionAfterWaitingForRunspace(t *testing.T) {
 func TestWinRMTerminalEditsAndInterruptsInput(t *testing.T) {
 	c := newWinRMTestTerminal(t)
 	commands := make(chan string, 1)
-	c.Start(func(ctx context.Context, command, user string, output io.Writer) error {
-		commands <- user + ":" + command
+	c.Start(func(ctx context.Context, command string, actor WinRMActor, output io.Writer) error {
+		commands <- actor.Name + ":" + command
 		return nil
 	})
 	// Ctrl-C inside a buffered frame clears the old line and preserves the session.
-	_, _ = c.WriteInput([]byte("ignored\x03Get-LocX\x7fation\r"), "shared user")
+	_, _ = c.WriteInput([]byte("ignored\x03Get-LocX\x7fation\r"), WinRMActor{ID: "shared-id", Name: "shared user"})
 	select {
 	case command := <-commands:
 		if command != "shared user:Get-Location" {
@@ -308,7 +352,7 @@ func TestWinRMTerminalEditsAndInterruptsInput(t *testing.T) {
 		t.Fatal("terminal input stalled")
 	}
 	// AI output goes through the terminal stream without becoming input or changing a typed command.
-	_, _ = c.WriteInput([]byte("Get-"), "shared user")
+	_, _ = c.WriteInput([]byte("Get-"), WinRMActor{ID: "shared-id", Name: "shared user"})
 	c.setLocation(context.Background(), `C:\Windows`)
 	if c.Prompt() != `PS C:\Windows> ` {
 		t.Fatalf("prompt did not follow the runspace location: %q", c.Prompt())
@@ -320,7 +364,7 @@ func TestWinRMTerminalEditsAndInterruptsInput(t *testing.T) {
 	if _, err := c.WriteOutput(context.Background(), []byte("PS> Write-Output 'AI'\nAI-PTY-OK\n")); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = c.WriteInput([]byte("Location\r"), "shared user")
+	_, _ = c.WriteInput([]byte("Location\r"), WinRMActor{ID: "shared-id", Name: "shared user"})
 	select {
 	case command := <-commands:
 		if command != "shared user:Get-Location" {
@@ -330,7 +374,7 @@ func TestWinRMTerminalEditsAndInterruptsInput(t *testing.T) {
 		t.Fatal("terminal input stalled after AI output")
 	}
 	// Editing a long line must preserve all text instead of executing a truncation.
-	_, _ = c.WriteInput([]byte(strings.Repeat("x", 4097)+"\x7f\r"), "shared user")
+	_, _ = c.WriteInput([]byte(strings.Repeat("x", 4097)+"\x7f\r"), WinRMActor{ID: "shared-id", Name: "shared user"})
 	select {
 	case command := <-commands:
 		if command != "shared user:"+strings.Repeat("x", 4096) {
@@ -338,6 +382,52 @@ func TestWinRMTerminalEditsAndInterruptsInput(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("terminal stalled editing a long line")
+	}
+}
+
+func TestWinRMSharedCommandAndConfirmationOwners(t *testing.T) {
+	c := newWinRMTestTerminal(t)
+	a := WinRMActor{ID: "first", Name: "operator"}
+	b := WinRMActor{ID: "second", Name: "operator"}
+	type invocation struct {
+		command string
+		actor   WinRMActor
+	}
+	commands := make(chan invocation, 2)
+	confirmed := make(chan bool, 1)
+	c.Start(func(ctx context.Context, command string, actor WinRMActor, output io.Writer) error {
+		commands <- invocation{command, actor}
+		if command == "review" {
+			confirmed <- c.Confirm(ctx, "Continue?", actor)
+		}
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	expect := func(command string, actor WinRMActor) {
+		t.Helper()
+		select {
+		case got := <-commands:
+			if got != (invocation{command, actor}) {
+				t.Fatalf("unexpected command %+v", got)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	_, _ = c.WriteInput([]byte("Get-"), a)
+	_, _ = c.WriteInput([]byte("History\rGet-Date\r"), b)
+	expect("Get-Date", b)
+	_, _ = c.WriteInput([]byte("review\r"), a)
+	expect("review", a)
+	_, _ = c.WriteInput([]byte("y\r"), b)
+	select {
+	case ok := <-confirmed:
+		if ok {
+			t.Fatal("a different operator confirmed the command")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
 
@@ -354,14 +444,14 @@ func TestWinRMTerminalStreamsLargeInput(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			c := newWinRMTestTerminal(t)
 			commands := make(chan string, 1)
-			c.Start(func(ctx context.Context, command, user string, output io.Writer) error {
-				commands <- user + ":" + command
+			c.Start(func(ctx context.Context, command string, actor WinRMActor, output io.Writer) error {
+				commands <- actor.Name + ":" + command
 				return nil
 			})
 			send := func(text string, chunk int) {
 				for len(text) > 0 {
 					n := min(chunk, len(text))
-					if written, err := c.WriteInput([]byte(text[:n]), "user"); err != nil || written != n {
+					if written, err := c.WriteInput([]byte(text[:n]), WinRMActor{ID: "user-id", Name: "user"}); err != nil || written != n {
 						t.Fatalf("input write: %d, %v", written, err)
 					}
 					text = text[n:]
@@ -431,14 +521,14 @@ func newWinRMTestTerminal(t *testing.T) *WinRMConnection {
 func TestWinRMCancelsConfirmation(t *testing.T) {
 	c := newWinRMTestTerminal(t)
 	started, finished := make(chan struct{}), make(chan bool, 1)
-	c.Start(func(ctx context.Context, command, user string, output io.Writer) error {
+	c.Start(func(ctx context.Context, command string, actor WinRMActor, output io.Writer) error {
 		close(started)
-		finished <- c.Confirm(ctx, "Continue?")
+		finished <- c.Confirm(ctx, "Continue?", actor)
 		return nil
 	})
-	_, _ = c.WriteInput([]byte("Restart-Service Spooler\r"), "user")
+	_, _ = c.WriteInput([]byte("Restart-Service Spooler\r"), WinRMActor{ID: "user-id", Name: "user"})
 	<-started
-	_, _ = c.WriteInput([]byte{3}, "user")
+	_, _ = c.WriteInput([]byte{3}, WinRMActor{ID: "user-id", Name: "user"})
 	select {
 	case approved := <-finished:
 		if approved {

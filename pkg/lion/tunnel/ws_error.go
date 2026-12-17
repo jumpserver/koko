@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 )
 
@@ -29,6 +30,13 @@ func NewJMSGuacamoleError(code int, msg string) JMSGuacamoleError {
 		code: code,
 		msg:  msg,
 	}
+}
+
+func connectionError(err error, fallback JMSGuacamoleError) JMSGuacamoleError {
+	if errors.Is(err, gateway.ErrSVNCAuth) {
+		return NewJMSGuacamoleError(769, "Authentication failure (invalid credentials?)")
+	}
+	return fallback
 }
 
 func guacdErrorInstruction(err error) guacd.Instruction {

@@ -26,17 +26,18 @@ import (
 )
 
 const (
-	assetTUIMaxMultiSessions    = 9
-	assetTUIMultiChromeRows     = 3
-	assetTUIMultiContentTop     = 1
-	assetTUIMultiPrefix         = byte(0x02) // ctrl+b
-	assetTUIMouseEnable         = "\x1b[?1000h\x1b[?1006h"
-	assetTUIMouseDisable        = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
-	assetTUIMultiClearHistory   = "\x1b[3J"
-	assetTUIMultiHintDuration   = 5 * time.Second
-	assetTUIMultiNoticeDuration = 3 * time.Second
-	assetTUIMultiMaxScrollback  = 200
-	assetTUIMultiClearScanLimit = 8192
+	assetTUIMaxMultiSessions      = 9
+	assetTUIMultiChromeRows       = 3
+	assetTUIMultiContentTop       = 1
+	assetTUIMultiPrefix           = byte(0x02) // ctrl+b
+	assetTUIMouseEnable           = "\x1b[?1000h\x1b[?1006h"
+	assetTUIMouseDisable          = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+	assetTUIMultiClearHistory     = "\x1b[3J"
+	assetTUIMultiHintDuration     = 5 * time.Second
+	assetTUIMultiNoticeDuration   = 3 * time.Second
+	assetTUIMultiFeedbackDuration = 2 * time.Second
+	assetTUIMultiMaxScrollback    = 200
+	assetTUIMultiClearScanLimit   = 8192
 )
 
 type assetTUIMultiTabHit struct {
@@ -89,10 +90,12 @@ type assetTUIMultiSessionManager struct {
 	confirmAction      assetTUIMultiConfirmAction
 	notice             string
 	noticeID           uint64
+	prefixSentUntil    time.Time
 	closed             bool
 	width              int
 	height             int
 	zmodemSession      *assetTUIMultiSession
+	plainTextSession   *assetTUIMultiSession
 	renderedSession    *assetTUIMultiSession
 	renderedRows       []string
 	renderedWidth      int
@@ -302,13 +305,14 @@ func (m *assetTUIMultiSessionManager) hasSession(session *assetTUIMultiSession) 
 func (m *assetTUIMultiSessionManager) finish(session *assetTUIMultiSession, failed bool) {
 	m.outputMu.Lock()
 	m.finishZmodemLocked(session)
+	wasPlainText := m.finishPlainTextLocked(session)
 	m.outputMu.Unlock()
 	showConfirmation := m.markFinished(session, failed)
 	if showConfirmation && m.isImmersive() {
 		m.exitImmersiveMode()
 		return
 	}
-	if showConfirmation {
+	if showConfirmation || wasPlainText {
 		m.resizeAndRenderCurrent()
 		return
 	}
@@ -363,6 +367,15 @@ func (m *assetTUIMultiSessionManager) Run(startInCommandMode bool) error {
 		case input := <-reads:
 			escapeTimer.Stop()
 			err = input.err
+			if len(input.data) > 0 && m.forwardPlainTextInput(input.data) {
+				tail = nil
+				inheritedTail = false
+				lateMouse = nil
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if len(input.data) > 0 && m.forwardZmodemInput(input.data) {
 				// Do not replay a prior UI prefix into binary transfer data.
 				tail = nil
@@ -440,6 +453,9 @@ func (m *assetTUIMultiSessionManager) Run(startInCommandMode bool) error {
 				pending = pending[:0]
 			}
 			for index := 0; index < n; index++ {
+				if m.forwardPlainTextInput(buffer[index:n]) {
+					break
+				}
 				value := buffer[index]
 				if event, consumed := assetTUIMultiMouse(buffer[index:n]); consumed > 0 {
 					if m.isCommandMode() {
@@ -547,6 +563,9 @@ func (m *assetTUIMultiSessionManager) Run(startInCommandMode bool) error {
 				pending = append(pending, value)
 			}
 			flush()
+			if len(tail) > 0 && m.forwardPlainTextInput(tail) {
+				tail = nil
+			}
 		}
 		if err != nil {
 			return err
@@ -753,6 +772,9 @@ func (m *assetTUIMultiSessionManager) setCommandMode(active bool) {
 	m.outputMu.Lock()
 	m.mu.Lock()
 	m.commandMode = active
+	if active {
+		m.prefixSentUntil = time.Time{}
+	}
 	if !active && len(m.sessions) > 0 {
 		m.sessions[max(0, min(m.active, len(m.sessions)-1))].scrollOffset = 0
 	}
@@ -881,11 +903,15 @@ func (m *assetTUIMultiSessionManager) handleCommand(value byte) (bool, error) {
 		}
 	case value == 'z':
 		m.enterImmersiveMode()
+	case value == 't':
+		return false, m.enterPlainTextMode()
 	case value == '?':
 		m.openHelp()
 	case value == assetTUIMultiPrefix:
-		m.forward([]byte{assetTUIMultiPrefix})
-		m.redrawChrome()
+		m.setCommandMode(false)
+		if m.forward([]byte{assetTUIMultiPrefix}) {
+			m.showPrefixSent()
+		}
 	default:
 		m.redrawChrome()
 	}
@@ -1321,6 +1347,35 @@ func (m *assetTUIMultiSessionManager) showNotice(message string) {
 	})
 }
 
+func (m *assetTUIMultiSessionManager) showPrefixSent() {
+	m.outputMu.Lock()
+	m.mu.Lock()
+	until := time.Now().Add(assetTUIMultiFeedbackDuration)
+	m.prefixSentUntil = until
+	active := m.viewActive && !m.immersive
+	m.mu.Unlock()
+	if active {
+		m.renderChromeLocked(true)
+	}
+	m.outputMu.Unlock()
+
+	time.AfterFunc(assetTUIMultiFeedbackDuration, func() {
+		m.outputMu.Lock()
+		defer m.outputMu.Unlock()
+		m.mu.Lock()
+		if m.prefixSentUntil != until {
+			m.mu.Unlock()
+			return
+		}
+		m.prefixSentUntil = time.Time{}
+		active := m.viewActive && !m.immersive
+		m.mu.Unlock()
+		if active {
+			m.renderChromeLocked(true)
+		}
+	})
+}
+
 func (m *assetTUIMultiSessionManager) hideNotice(noticeID uint64) {
 	m.outputMu.Lock()
 	m.mu.Lock()
@@ -1345,10 +1400,17 @@ func (m *assetTUIMultiSessionManager) Resize(window ssh.Window) {
 	m.mu.Lock()
 	m.width, m.height = width, height
 	contentHeight := assetTUIMultiSessionHeight(height, m.immersive, false)
+	plainText := m.plainTextSession
 	sessions := append([]*assetTUIMultiSession(nil), m.sessions...)
 	active := m.viewActive
 	m.mu.Unlock()
-	resizeAssetTUIMultiSessions(sessions, width, contentHeight)
+	for _, session := range sessions {
+		if session == plainText {
+			session.conn.setWindow(ssh.Window{Width: width, Height: height})
+		} else {
+			resizeAssetTUIMultiSessions([]*assetTUIMultiSession{session}, width, contentHeight)
+		}
+	}
 	if active {
 		m.renderCurrentLocked()
 	}
@@ -1364,6 +1426,7 @@ func (m *assetTUIMultiSessionManager) Close() {
 		return
 	}
 	m.closed = true
+	m.plainTextSession = nil
 	m.viewActive = false
 	m.commandMode = false
 	m.immersive = false
@@ -1445,6 +1508,8 @@ func (m *assetTUIMultiSessionManager) deactivate() {
 	m.mu.Lock()
 	m.viewActive = false
 	m.returnToAssets = false
+	m.plainTextSession = nil
+	m.prefixSentUntil = time.Time{}
 	m.commandMode = false
 	m.immersive = false
 	m.immersiveHint = false
@@ -1531,18 +1596,18 @@ func (m *assetTUIMultiSessionManager) closeAll() {
 	m.outputMu.Unlock()
 }
 
-func (m *assetTUIMultiSessionManager) forward(data []byte) {
+func (m *assetTUIMultiSessionManager) forward(data []byte) bool {
 	m.mu.RLock()
 	if len(m.sessions) == 0 {
 		m.mu.RUnlock()
-		return
+		return false
 	}
 	session := m.sessions[max(0, min(m.active, len(m.sessions)-1))]
 	m.mu.RUnlock()
 	if bytes.IndexByte(data, 0x0c) >= 0 {
 		session.screen.PreserveNextClear()
 	}
-	_ = session.conn.sendInput(data)
+	return session.conn.sendInput(data) == nil
 }
 
 // Koko enables mouse reporting for its own views. Late releases from those
@@ -1790,6 +1855,13 @@ func assetTUIMultiClearTail(data []byte) []byte {
 func (m *assetTUIMultiSessionManager) appendOutput(session *assetTUIMultiSession, data []byte) {
 	m.outputMu.Lock()
 	defer m.outputMu.Unlock()
+	m.mu.RLock()
+	plainText := m.plainTextSession == session
+	m.mu.RUnlock()
+	if plainText {
+		_, _ = m.physical.Write(data)
+		return
+	}
 	m.appendZmodemOutputLocked(session, data)
 }
 
@@ -1848,7 +1920,7 @@ func (m *assetTUIMultiSessionManager) appendTerminalOutputLocked(session *assetT
 func (m *assetTUIMultiSessionManager) redrawChrome() {
 	m.outputMu.Lock()
 	m.mu.RLock()
-	active := m.viewActive
+	active := m.viewActive && m.plainTextSession == nil
 	immersive := m.immersive
 	hint := m.immersiveHint
 	confirmation := m.confirmAction != assetTUIMultiConfirmNone
@@ -1871,7 +1943,7 @@ func (m *assetTUIMultiSessionManager) redrawChrome() {
 func (m *assetTUIMultiSessionManager) renderCurrentLocked() {
 	m.renderedRows = nil
 	m.mu.RLock()
-	if m.zmodemSession != nil || len(m.sessions) == 0 {
+	if m.zmodemSession != nil || m.plainTextSession != nil || len(m.sessions) == 0 {
 		m.mu.RUnlock()
 		return
 	}
@@ -2042,7 +2114,7 @@ func (m *assetTUIMultiSessionManager) mouseTracking(commandMode bool) string {
 
 func (m *assetTUIMultiSessionManager) renderChromeLocked(preserveCursor bool) {
 	m.mu.RLock()
-	if m.zmodemSession != nil {
+	if m.zmodemSession != nil || m.plainTextSession != nil {
 		m.mu.RUnlock()
 		return
 	}
@@ -2052,6 +2124,7 @@ func (m *assetTUIMultiSessionManager) renderChromeLocked(preserveCursor bool) {
 	helpVisible, sessionListVisible := m.helpVisible, m.sessionListVisible
 	confirmationVisible := m.confirmAction != assetTUIMultiConfirmNone
 	noticeVisible := m.notice != ""
+	prefixSent := !commandMode && time.Now().Before(m.prefixSentUntil)
 	tabsLine := assetTUIMultiTabsLine(width, sessions, active)
 	scrollOffset := 0
 	if active >= 0 && active < len(sessions) {
@@ -2091,6 +2164,10 @@ func (m *assetTUIMultiSessionManager) renderChromeLocked(preserveCursor bool) {
 		activeSession = sessions[active]
 	}
 	footer := assetTUIMultiFooterLine(width, commandMode, len(sessions), activeSession, lang)
+	if prefixSent {
+		footer = assetTUIMultiLeftRightLine(width, lang("已发送 Ctrl+B", "Ctrl+B sent"),
+			assetTUIMultiConnectionLabel(activeSession))
+	}
 	_, _ = fmt.Fprintf(m.physical, "\x1b[%d;1H\x1b[2K%s", height, tuiFit(footer, width))
 	if preserveCursor {
 		_, _ = io.WriteString(m.physical,
@@ -2119,6 +2196,7 @@ func assetTUIMultiFooterLine(width int, commandMode bool, sessionCount int,
 	}
 	return tuiShortcutLine(width, []string{
 		"enter:" + tr("进入会话", "Enter session"),
+		"t:" + tr("切换为纯文本", "Switch to plain text"),
 		"tab:" + tr("下一个会话", "Next session"),
 		"d:" + tr("复制会话", "Duplicate session"),
 		"r:" + tr("重连会话", "Reconnect session"),
@@ -2397,6 +2475,7 @@ func assetTUIMultiHelpRows(tr func(string, string) string) []assetTUIHelpRow {
 		row("d", "复制当前会话", "Duplicate the current session"),
 		row("r", "重新连接当前会话", "Reconnect the current session"),
 		row("z", "进入沉浸模式", "Enter immersive mode"),
+		row("t", "切换为纯文本，会话结束后返回", "Switch to plain text until the session ends"),
 		row("a", "返回资产列表", "Return to the asset list"),
 		row("x", "关闭当前会话", "Close the current session"),
 		row("q", "关闭所有会话并返回资产列表", "Close all sessions and return to the asset list"),

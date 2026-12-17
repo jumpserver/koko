@@ -14,6 +14,23 @@ Koko 使用 Golang 来实现，名字来自 Dota 英雄 [Kunkka](https://www.dot
 - SFTP
 - web terminal
 - web文件管理
+- [Agent MCP 接入、常用客户端配置与排障](./docs/agent-mcp.md#用户接入与操作流程)
+
+## Chen 数据库工作台
+
+Koko 在自己的 HTTP 端口通过 `/koko/chen/api/v1/` 提供 Luna 数据库工作台。代理需要关闭 SSE 响应缓冲，覆盖客户端传入的 `X-Forwarded-For`，并将同一会话的后续请求转发到创建它的实例。数据库会话、审批与审计使用 Koko 的 Core 身份。每个 Koko 实例单独持久化 `CHEN_STATE_DIR`，默认目录为 `data/chen`。替换原 Chen 部署时，先让原服务完成已有会话和待传审计，再停止服务。
+
+### 本地数据库工作台
+
+在 Luna 运行 `pnpm generate:chen`。将[数据库配置模板](pkg/chen/standalone/standalone_backends_example.yaml)复制为 `backends.yml`，设置权限 `chmod 600 backends.yml`，填入测试库连接信息，然后运行以下命令。
+
+```sh
+koko --selector local-pg --selector local-mysql --backends ./backends.yml --web-dir /path/to/luna/.output/public
+```
+
+每个 `--selector` 开放配置中的一个数据库。分别在两个标签页打开 `http://127.0.0.1:8082/luna/chen/?selector=local-pg` 和 `http://127.0.0.1:8082/luna/chen/?selector=local-mysql`，即可建立独立会话。省略 `--backends` 时默认读取当前目录的 `standalone_backends.yml`。省略 `--web-dir` 可直接测试 `/koko/chen/api/v1/`。
+
+本地模式默认只监听本机，使用 Koko 的数据库驱动和 SQL 会话引擎，审计写入 `data/chen-single/audit`。能访问监听端口的客户端可以使用本次开放的数据库账号，无需 Core 登录或审批。正常启动 `koko` 则使用 Core 托管模式。
 
 ## 直连个人凭据
 
@@ -41,8 +58,8 @@ cd koko
 
 2. 运行 server 后端
 
-`make run` 需要 Docker Compose，用于启动 guacd，并在退出时停止它。
-使用 `make dev` 运行 Koko 时不会启动或停止 guacd，无需 Docker Compose。
+`make run` 和 `make dev` 都默认在本地启动 KoKo 和 Kael。两个命令都可以通过 `KAEL_ENABLED=false` 或 `0` 关闭 Kael。
+`make run` 还会通过 Docker Compose 启动 guacd，并在退出时停止它。使用 `make dev` 时，如需 guacd 可自行启动。
 
 ```shell
 
@@ -51,9 +68,17 @@ $ vim config.yml  # 2. 修改配置文件, 编辑其中的地址 和 bootstrap k
 CORE_HOST: http://127.0.0.1:8080
 BOOTSTRAP_TOKEN: PleaseChangeMe<改成和core一样的>
 
-$ make run # 3. 运行，首次运行会自动下载预编译的 libghostty-vt 和 usql
+$ make run # 3. 运行；从源码编译 usql，首次运行时准备 libghostty-vt
 ```
 
+
+`make build` 生成 `build/koko`、`build/kael` 和 `build/usql`。WebCLI 仍以子进程运行 usql。手工运行解压后的离线包时，请把解压目录放在 `PATH` 最前面；`make dev` 和容器已使用随包构建的二进制。
+
+[usql](tools/usql/README.md) 与 KoKo 共用根目录的 go.mod 和 go.sum，仍作为独立的无 CGO 子进程构建。迁入基线为 [jumpserver-dev/usql v0.2.14](https://github.com/jumpserver-dev/usql/tree/3bb1da2711c04d84a3699aed75a209621e4eef86)。单独编译使用 `make usql`，测试使用 `CGO_ENABLED=0 go test ./tools/usql/...`。修改 usql 源码后随 KoKo 发布，无需单独发布 usql；模块依赖变化时才需要为此重建 base 镜像。
+
+WebCLI 和 WebGUI 的公共数据库契约在 [dbkit](pkg/dbkit/README.md)。该模块只依赖标准库，独立测试使用 `go -C pkg/dbkit test ./...`。
+
+本地运行 Kael 前，先根据 `cmd/kael/config_example.yml` 配置 `cmd/kael/config.yml`，并将 Codex CLI 加入 `PATH` 或设置 `CODEX_BINARY`。Kael 数据保存在 `cmd/kael/data/`。[Kael 文档](docs/kael/README.md)
 
 ## 构建docker镜像
 使用 Docker Buildx 构建镜像并加载到本地 Docker：
@@ -69,4 +94,10 @@ make docker
 docker compose up --build
 ```
 
-默认连接宿主机的 `http://host.docker.internal:8080`，SSH 端口为 `2222`，HTTP 端口为 `5050`，Web Proxy 端口为 `5001`。可通过 `CORE_HOST`、`KOKO_SSH_PORT`、`KOKO_HTTP_PORT` 和 `KOKO_WEB_PROXY_PORT` 覆盖。Web Proxy 通过现有 Koko connect ticket 和 Core 连接令牌建立会话后允许所有目标地址；未认证的 HTTP 和 CONNECT 请求返回 407，不再使用部署级主机白名单。建立后的 Web 会话由 Koko 公共 session 管理执行权限检查和管理任务。
+默认连接宿主机的 `http://host.docker.internal:8080`，SSH 端口为 `2222`，HTTP 端口为 `5050`，Web Proxy 端口为 `5001`。可通过 `CORE_HOST`、`KOKO_SSH_PORT`、`KOKO_HTTP_PORT` 和 `KOKO_WEB_PROXY_PORT` 覆盖。Web Proxy 通过现有 Koko connect ticket 和 Core 连接令牌建立会话；资产配置了“访问白名单”时只转发到资产地址、白名单和登录脚本中的站点，严格按配置的端口匹配（带协议时校验协议，不带协议时允许 HTTP 和 HTTPS，不再自动追加 80/443）；未配置时允许跨站但仅限 Web 端口（80、443 及资产/脚本端口）；回环、链路本地、云元数据及 JumpServer Core/内部组件地址始终拒绝。未认证的 HTTP 和 CONNECT 请求返回 407，不允许的目标返回 403，不再使用部署级主机白名单。建立后的 Web 会话由 Koko 公共 session 管理执行权限检查和管理任务。
+
+## 许可证
+
+Copyright (c) 2014-2026 FIT2CLOUD, All rights reserved.
+
+本项目基于 GNU General Public License version 3（GPLv3）许可，与 [JumpServer 主仓库](https://github.com/jumpserver/jumpserver)一致。完整许可文本请参阅 [LICENSE](LICENSE)。

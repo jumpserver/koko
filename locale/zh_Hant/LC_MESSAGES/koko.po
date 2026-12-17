@@ -176,10 +176,10 @@ msgid "%s rejected"
 msgstr "%s 審核拒絕"
 
 msgid "ACL reject"
-msgstr "本次登錄已拒絕，原因是訪問控制策略的限制"
+msgstr "本次登入已拒絕，原因是訪問控制策略的限制"
 
 msgid "Account <%s> and asset <%s> protocol are inconsistent."
-msgstr "系統用戶<%s>和資產<%s>協議不一致"
+msgstr "系統使用者<%s>和資產<%s>協議不一致"
 
 msgid "ActionPerm"
 msgstr "操作權限"
@@ -194,7 +194,7 @@ msgid "Announcement: "
 msgstr "公告："
 
 msgid "Authentication failed"
-msgstr "認證失敗（用戶名或密碼錯誤）"
+msgstr "認證失敗（使用者名稱或密碼錯誤）"
 
 msgid "AvailableShortcutKey"
 msgstr "可用快捷鍵"
@@ -203,13 +203,13 @@ msgid "Back: B/b"
 msgstr "返回：B/b"
 
 msgid "Cancel confirm"
-msgstr "取消登錄復核"
+msgstr "取消登入復核"
 
 msgid "Cancel to login asset or max 3 retry"
-msgstr "取消登錄資產或達到3次重試"
+msgstr "取消登入資產或達到3次重試"
 
 msgid "CancelFileUpload"
-msgstr "取消文件上傳"
+msgstr "取消檔案上傳"
 
 msgid "CaseSensitive"
 msgstr "區分大小寫"
@@ -221,7 +221,7 @@ msgid "Close All Tabs"
 msgstr "關閉全部"
 
 msgid "Close Current Tab"
-msgstr "關閉當前"
+msgstr "關閉目前分頁"
 
 msgid "Command `%s` is forbidden"
 msgstr "命令 `%s` 是被禁止的 ..."
@@ -233,28 +233,28 @@ msgid "ConfirmBtn"
 msgstr "確定"
 
 msgid "ConfirmDelete"
-msgstr "您確定要刪除該文件嗎？"
+msgstr "您確定要刪除該檔案嗎？"
 
 msgid "Connect idle more than %d minutes, disconnect"
-msgstr "空閒時間超過%d分鐘，斷開連接"
+msgstr "空閒時間超過%d分鐘，斷開連線"
 
 msgid "Connect with api server failed"
-msgstr "連接API服務失敗"
+msgstr "連線API服務失敗"
 
 msgid "Connecting to %s@%s"
-msgstr "正在連線至 %s@%s…"
+msgstr "正在連線至 %s@%s"
 
 msgid "Connecting to Database %s"
-msgstr "開始連接數據庫 %s"
+msgstr "開始連線資料庫 %s"
 
 msgid "Connecting to Kubernetes %s"
-msgstr "開始連接Kubernetes %s"
+msgstr "開始連線Kubernetes %s"
 
 msgid "Connecting to Kubernetes %s container %s"
-msgstr "開始連接Kubernetes %s 容器 %s"
+msgstr "開始連線Kubernetes %s 容器 %s"
 
 msgid "Connection refused"
-msgstr "網絡不通（連接拒絕）"
+msgstr "網路不通（連線拒絕）"
 
 msgid "CopyLink"
 msgstr "複製連結及驗證碼"
@@ -269,19 +269,19 @@ msgid "Could copy website URL to notify reviewers: %s"
 msgstr "可複製審核地址，通知審核人：%s"
 
 msgid "Create k8s client err: %s"
-msgstr "創建 k8s 客戶端錯誤：%s"
+msgstr "建立 k8s 客戶端錯誤：%s"
 
 msgid "CreateFolder"
-msgstr "創建資料夾"
+msgstr "建立資料夾"
 
 msgid "CreateLink"
-msgstr "創建連結"
+msgstr "建立連結"
 
 msgid "CreateSuccess"
-msgstr "創建成功"
+msgstr "建立成功"
 
 msgid "CurrentUser"
-msgstr "當前用戶"
+msgstr "目前使用者"
 
 msgid "Custom Setting"
 msgstr "自訂設定"
@@ -311,10 +311,10 @@ msgid "Dynamic"
 msgstr "動態帳號"
 
 msgid "EndFileTransfer"
-msgstr "文件傳輸結束"
+msgstr "檔案傳輸結束"
 
 msgid "Enter ID number directly login, multiple search use // + field, such as: //16"
-msgstr "提示：輸入資產序號直接登錄，二級搜尋使用 // + 欄位，如：//192"
+msgstr "提示：輸入資產序號直接登入，二級搜尋使用 // + 欄位，如：//192"
 
 msgid "ExceedTransferSize"
 msgstr "超過最大傳輸大小"
@@ -326,13 +326,13 @@ msgid "ExpiredTime"
 msgstr "有效期限"
 
 msgid "Face ACL is not supported yet. Please use the WebTerminal to connect the asset."
-msgstr "該終端不支持人臉訪問規則，請使用web終端登錄"
+msgstr "該終端不支援人臉訪問規則，請使用web終端登入"
 
 msgid "Face verification is not supported yet. Please use the WebTerminal to connect the asset."
-msgstr "該終端不支持人臉識別認證，請使用web終端登錄。"
+msgstr "該終端不支援人臉識別認證，請使用web終端登入。"
 
 msgid "FailedCreateConnection"
-msgstr "創建連接失敗"
+msgstr "建立連線失敗"
 
 msgid "File transfer error, file transfer interrupted"
 msgstr "檔案傳輸錯誤，檔案傳輸已中斷"
@@ -341,22 +341,22 @@ msgid "FileAlreadyExists"
 msgstr "檔案已存在"
 
 msgid "FileListError"
-msgstr "獲取文件列表資訊失敗"
+msgstr "取得檔案清單資訊失敗"
 
 msgid "FileManagement"
-msgstr "文件管理"
+msgstr "檔案管理"
 
 msgid "FileManagementExpired"
-msgstr "當前文件管理會話已過期。"
+msgstr "目前檔案管理會話已過期。"
 
 msgid "FileManagerTokenTimeout"
-msgstr "獲取文件管理器 Token 超時"
+msgstr "取得檔案管理器 Token 超時"
 
 msgid "FileTransferInterrupted"
-msgstr "文件傳輸中斷"
+msgstr "檔案傳輸中斷"
 
 msgid "FileUploadInterrupted"
-msgstr "文件上傳中斷"
+msgstr "檔案上傳中斷"
 
 msgid "Format"
 msgstr "格式"
@@ -365,16 +365,16 @@ msgid "General"
 msgstr "通用傳輸"
 
 msgid "Get auth password failed"
-msgstr "你獲取認證令牌失敗"
+msgstr "你取得認證令牌失敗"
 
 msgid "GetFileManagerTokenTimeOut"
-msgstr "獲取文件管理 Token 超時"
+msgstr "取得檔案管理 Token 超時"
 
 msgid "GetShareUser"
 msgstr "輸入使用者名稱"
 
 msgid "HandleTask does not support protocol %s, please use web terminal to access"
-msgstr "該終端不支持 %s 協議，請使用web終端登錄"
+msgstr "該終端不支援 %s 協議，請使用web終端登入"
 
 msgid "Hostname"
 msgstr "主機名"
@@ -509,7 +509,7 @@ msgid "Minutes"
 msgstr "分"
 
 msgid "Must be auto login account for %s"
-msgstr "必須是自動登錄帳號 %s"
+msgstr "必須是自動登入帳號 %s"
 
 msgid "Must be unique account for %s"
 msgstr "必須是唯一的帳號 %s"
@@ -518,10 +518,10 @@ msgid "Must be unique asset for %s"
 msgstr "必須是唯一的資產 %s"
 
 msgid "MustOneFile"
-msgstr "只能選擇一個文件"
+msgstr "只能選擇一個檔案"
 
 msgid "MustSelectOneFile"
-msgstr "必須選擇一個文件"
+msgstr "必須選擇一個檔案"
 
 msgid "Name"
 msgstr "名稱"
@@ -533,19 +533,19 @@ msgid "Need ticket confirm to execute command, already send email to the reviewe
 msgstr "需要工單命令執行復核，已發郵件通知審核人"
 
 msgid "Need ticket confirm to login, already send email to the reviewers"
-msgstr "需要工單登錄復核，已發郵件通知審核人"
+msgstr "需要工單登入復核，已發郵件通知審核人"
 
 msgid "NewFolder"
-msgstr "新建文件夾"
+msgstr "新建資料夾"
 
 msgid "No Account found."
-msgstr "未發現賬號"
+msgstr "未發現帳號"
 
 msgid "No Assets"
 msgstr "沒有資產"
 
 msgid "No Databases"
-msgstr "無數據庫"
+msgstr "無資料庫"
 
 msgid "No found asset"
 msgstr "未發現匹配的資產 %s"
@@ -557,7 +557,7 @@ msgid "No protocol found."
 msgstr "無協議"
 
 msgid "No route to host"
-msgstr "網絡不通（路由不通）"
+msgstr "網路不通（路由不通）"
 
 msgid "NoActiveTerminalTabFound"
 msgstr "未找到活動終端標籤頁"
@@ -575,7 +575,7 @@ msgid "Node: [ Number.Name(Asset amount) ]"
 msgstr "節點：[ 序號.名稱(資產數量) ]"
 
 msgid "OnlineUser"
-msgstr "在線用戶"
+msgstr "線上使用者"
 
 msgid "OperationSuccessful"
 msgstr "操作成功"
@@ -614,7 +614,7 @@ msgid "Please waiting for the reviewers to confirm command `%s`, cancel by CTRL+
 msgstr "請等待審核人復核命令 `%s`，取消請按 CTRL+C 或 CTRL+D。"
 
 msgid "Please waiting for the reviewers to confirm, enter q to exit. "
-msgstr "等待審核人複核確認，按 q 回車取消登錄。"
+msgstr "等待審核人複核確認，按 q 回車取消登入。"
 
 msgid "PleaseInput"
 msgstr "請輸入"
@@ -623,7 +623,7 @@ msgid "PleaseInputVerifyCode"
 msgstr "請輸入驗證碼"
 
 msgid "PrimaryUser"
-msgstr "主用戶"
+msgstr "主使用者"
 
 msgid "Protocol"
 msgstr "協議"
@@ -635,7 +635,7 @@ msgid "Reconnect"
 msgstr "重新連線"
 
 msgid "Refresh done"
-msgstr "刷新完成"
+msgstr "重新整理完成"
 
 msgid "Remove"
 msgstr "移除"
@@ -644,7 +644,7 @@ msgid "RemoveShareUser"
 msgstr "你已經被移除共享會話"
 
 msgid "RemoveUser"
-msgstr "移除用戶"
+msgstr "移除使用者"
 
 msgid "Rename"
 msgstr "重命名"
@@ -653,7 +653,7 @@ msgid "ResumeSession"
 msgstr "恢復此會話"
 
 msgid "Reuse SSH connections (%s@%s) [Number of connections: %d]"
-msgstr "複用SSH連接（%s@%s）[連接數量: %d]"
+msgstr "複用SSH連線（%s@%s）[連線數量: %d]"
 
 msgid "RightArrow"
 msgstr "前進箭頭"
@@ -665,7 +665,7 @@ msgid "Search tip: %s"
 msgstr "搜尋指南：%s"
 
 msgid "Select account exceed max retry times."
-msgstr "選擇賬號超過最大重試次數"
+msgstr "選擇帳號超過最大重試次數"
 
 msgid "Select protocol exceed max retry times."
 msgstr "選擇協議超過最大重試次數"
@@ -680,7 +680,7 @@ msgid "Self"
 msgstr "我"
 
 msgid "Session max time reached, disconnect"
-msgstr "會話超過最大連接時間，斷開連接"
+msgstr "會話超過最大連線時間，斷開連線"
 
 msgid "SessionDetail"
 msgstr "會話詳情"
@@ -689,7 +689,7 @@ msgid "SessionShare"
 msgstr "會話分享"
 
 msgid "Settings"
-msgstr "設置"
+msgstr "設定"
 
 msgid "Share"
 msgstr "分享"
@@ -698,10 +698,10 @@ msgid "ShareLink"
 msgstr "分享連結"
 
 msgid "ShareUser"
-msgstr "分享用戶"
+msgstr "分享使用者"
 
 msgid "ShareUserHelpText"
-msgstr "未選擇用戶，即允許所有人加入"
+msgstr "未選擇使用者，即允許所有人加入"
 
 msgid "Size"
 msgstr "大小"
@@ -725,13 +725,13 @@ msgid "SyncUserPreferenceSuccess"
 msgstr "同步設定成功"
 
 msgid "Terminal does not support protocol %s, please use web terminal to access"
-msgstr "該終端不支持 %s 協議，請使用web終端登錄"
+msgstr "該終端不支援 %s 協議，請使用web終端登入"
 
 msgid "TerminalInstanceNotFound"
-msgstr "未找到當前選項卡的終端實例"
+msgstr "未找到目前分頁的終端實例"
 
 msgid "TerminalInstanceNotFoundForCurrentTab"
-msgstr "當前標籤頁未找到終端實例"
+msgstr "目前分頁未找到終端實例"
 
 msgid "The command '%s' requires review. Continue or not [Y/n]?"
 msgstr "命令 %s 需要復核，是否繼續？[Y/N]"
@@ -740,7 +740,7 @@ msgid "The command you executed is risky and an alert notification will be sent 
 msgstr "您執行的命令存在風險，告警通知將發送給管理員。是否繼續？[Y/N]"
 
 msgid "TheCurrentTerminalInstanceWasNotFound"
-msgstr "當前終端實例未找到"
+msgstr "目前終端實例未找到"
 
 msgid "ThemeColors"
 msgstr "主題顏色"
@@ -758,7 +758,7 @@ msgid "Tips: Enter protocol ID"
 msgstr "提示：輸入協議ID"
 
 msgid "Tips: To set a default language, go to Personal Settings → Preferences on Web"
-msgstr "提示：如需設置默認語言，請前往 Web 端「個人設置 → 偏好設置」"
+msgstr "提示：如需設定預設語言，請前往 Web 端「個人設定 → 偏好設定」"
 
 msgid "Tips: switch language by ID (Current session only)"
 msgstr "提示：輸入ID切換語言"
@@ -797,16 +797,16 @@ msgid "UploadSuccess"
 msgstr "上傳成功"
 
 msgid "UploadTips"
-msgstr "將文件拖到此處，或點擊上傳"
+msgstr "將檔案拖到此處，或點選上傳"
 
 msgid "UploadTitle"
-msgstr "上傳文件"
+msgstr "上傳檔案"
 
 msgid "User"
-msgstr "用戶"
+msgstr "使用者"
 
 msgid "Username"
-msgstr "用戶名"
+msgstr "使用者名稱"
 
 msgid "UsingRegularExpressions"
 msgstr "使用正則表達式"
@@ -815,7 +815,7 @@ msgid "VerifyCode"
 msgstr "驗證碼"
 
 msgid "WaitFileTransfer"
-msgstr "等待文件傳輸結束"
+msgstr "等待檔案傳輸結束"
 
 msgid "Warning"
 msgstr "警告"
@@ -824,7 +824,7 @@ msgid "WebSocketClosed"
 msgstr "WebSocket 已關閉"
 
 msgid "WebSocketConnectionIsClosedHelpText"
-msgstr "WebSocket 連接已關閉，請刷新頁面或重新連接。"
+msgstr "WebSocket 連線已關閉，請重新整理頁面或重新連線。"
 
 msgid "Welcome to use JumpServer open source fortress system"
 msgstr "歡迎使用JumpServer開源堡壘機系統"
@@ -833,16 +833,16 @@ msgid "Writable"
 msgstr "可寫"
 
 msgid "You don't have permission login %s"
-msgstr "你無權登錄%s"
+msgstr "你無權登入%s"
 
 msgid "You get auth token failed"
-msgstr "您獲取認證令牌失敗"
+msgstr "您取得認證令牌失敗"
 
 msgid "display the assets you have permission"
 msgstr "查看授權的資產"
 
 msgid "display the databases that you have permission"
-msgstr "顯示您有權限的數據庫"
+msgstr "顯示您有權限的資料庫"
 
 msgid "display the hosts that you have permission"
 msgstr "顯示您有權限的主機"
@@ -860,22 +860,22 @@ msgid "get connect token err"
 msgstr "取得連線權杖失敗"
 
 msgid "have no permission to download file"
-msgstr "無權限下載文件"
+msgstr "無權限下載檔案"
 
 msgid "have no permission to upload file"
-msgstr "無權限上傳文件"
+msgstr "無權限上傳檔案"
 
 msgid "i/o timeout"
-msgstr "網絡不通（連接超時）"
+msgstr "網路不通（連線超時）"
 
 msgid "language switch"
 msgstr "切換語言"
 
 msgid "network is unreachable"
-msgstr "網絡不通（網絡不可達）"
+msgstr "網路不通（網路不可達）"
 
 msgid "not found matched username %s"
-msgstr "未發現匹配的用戶名 %s"
+msgstr "未發現匹配的使用者名稱 %s"
 
 msgid "part IP, Hostname, Comment"
 msgstr "部分IP，主機名，備註"
@@ -887,13 +887,13 @@ msgid "print help"
 msgstr "顯示幫助"
 
 msgid "refresh your assets and nodes"
-msgstr "刷新最新的機器和節點信息"
+msgstr "重新整理最新的機器和節點資訊"
 
 msgid "select one asset to login"
-msgstr "選擇其中一個資產登錄"
+msgstr "選擇其中一個資產登入"
 
 msgid "to search login if unique"
-msgstr "搜索登錄（如果唯一）"
+msgstr "搜尋登入（如果唯一）"
 
 msgid "Enter {key} to search, such as: /192.168"
 msgstr "輸入 {key} 搜尋，如：/192.168"
@@ -912,12 +912,12 @@ msgstr "未發現帳號"
 #. lang.T
 #: pkg/proxy/switch.go:324 pkg/proxy/switch.go:331
 msgid "Permission has expired, disconnect"
-msgstr "授權已過期，斷開連接"
+msgstr "授權已過期，斷開連線"
 
 #. lang.T
 #: pkg/proxy/switch.go:341
 msgid "Terminated by admin %s"
-msgstr "%s 管理員中斷連接"
+msgstr "%s 管理員中斷連線"
 
 #. lang.T
 #: pkg/proxy/tools.go:28
@@ -978,7 +978,7 @@ msgid "Text selection (mouse)"
 msgstr "文字選取(滑鼠)"
 
 msgid "Switch to interface control; Koko handles mouse clicks, scrolling, and UI actions"
-msgstr "切換到介面操作，由 Koko 接管滑鼠，可點擊、捲動和操作介面"
+msgstr "切換到介面操作，由 Koko 接管滑鼠，可點選、捲動和操作介面"
 
 msgid "Switch to text selection; the local terminal handles dragging and copying text"
 msgstr "切換到文字選取，由本機終端接管滑鼠，可拖曳選取和複製文字"
@@ -1101,7 +1101,7 @@ msgid "Details"
 msgstr "詳情"
 
 msgid "Refresh the current asset list and keep search and tree filters"
-msgstr "刷新目前資產清單，並保留搜尋和資產樹篩選條件"
+msgstr "重新整理目前資產清單，並保留搜尋和資產樹篩選條件"
 
 msgid "Yes"
 msgstr "是"
@@ -1359,3 +1359,49 @@ msgstr "請求失敗（HTTP %d）。"
 
 msgid "Invalid response from server."
 msgstr "伺服器回應無效。"
+
+#: pkg/proxy/command_review.go
+#, c-format
+msgid "Command review submission failed. The command was not executed. Reason: %s"
+msgstr "命令審批提交失敗，命令未執行。原因：%s"
+
+#: pkg/proxy/command_review.go
+msgid "Command review submission failed. The command was not executed. Please contact your administrator."
+msgstr "命令審批提交失敗，命令未執行。請聯絡管理員檢查。"
+
+msgid "Only the operator who submitted the command can answer this prompt."
+msgstr "只有提交此命令的操作者才能回應此提示。"
+
+msgid "Another operator is entering a database command. Wait for the next prompt."
+msgstr "其他操作者正在輸入資料庫命令，請等候下一個提示符。"
+
+msgid "The command review was closed. The command was not executed."
+msgstr "命令審批工單已關閉，命令未執行。"
+
+msgid "Command approval timed out. The command was not executed."
+msgstr "命令審批逾時，命令未執行。"
+
+#. Password prompts printed by sudo, su, PAM and SSSD in this language, one per line.
+#. "%s" stands for the user name. The whole prompt line must match, ignoring case.
+#. Prompts listed here are not recorded as command input, see pkg/proxy/parsercmd.go.
+msgid "password prompts"
+msgstr ""
+"%s 的密碼:\n"
+"[sudo] %s 的密碼:\n"
+"再次輸入新密碼:\n"
+"再次輸入新的 %s 密碼:\n"
+"再次輸入新的 密碼:\n"
+"再輸入一遍新密碼:\n"
+"密碼:\n"
+"新 %s 密碼:\n"
+"新 密碼:\n"
+"新密碼:\n"
+"目前密碼:\n"
+"目前的 %s 密碼:\n"
+"目前的密碼:\n"
+"第一因素:\n"
+"第一因素（目前密碼）:\n"
+"第二因素:\n"
+"第二因素（選填）:\n"
+"舊密碼:\n"
+"輸入 PIN:"
