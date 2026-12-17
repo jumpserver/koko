@@ -54,7 +54,7 @@ type replayRequest struct {
 
 const nativeOutboxVersion = 2
 
-// The unchanged envelope owns both legacy files while held. With the worker
+// A held envelope still owns its recording, if any. With the worker
 // stopped, remove only this suffix to return the record to ordinary delivery.
 const heldReplaySuffix = ".session-not-visible"
 
@@ -65,16 +65,55 @@ func (e *envelope) isRecoveredArchiveConfirmation() bool {
 		e.Command != nil || e.CommandSaved || e.Lifecycle != nil || e.TicketCancel != nil {
 		return false
 	}
-	id, err := uuid.Parse(r.SessionID)
-	return err == nil && id != uuid.Nil && id.String() == r.SessionID
+	return canonicalSessionID(r.SessionID)
+}
+
+func canonicalSessionID(sid string) bool {
+	id, err := uuid.Parse(sid)
+	return err == nil && id != uuid.Nil && id.String() == sid
+}
+
+// Only the remaining close operations of one connected session can share
+// absence evidence. A successful step may already have been checkpointed.
+func (e *envelope) isConnectedClose() bool {
+	if e.Command != nil || e.CommandSaved || e.TicketCancel != nil {
+		return false
+	}
+	var sid string
+	if f := e.Finish; f != nil {
+		if !f.Connected || f.Recovered || f.ConnectionFailed || f.DateEnd <= 0 {
+			return false
+		}
+		sid = f.SessionID
+	}
+	if l := e.Lifecycle; l != nil {
+		if l.Event != model.AssetConnectFinished || connectionFailed(l.Reason) || (e.Finish != nil && l.SessionID != sid) {
+			return false
+		}
+		sid = l.SessionID
+	}
+	if r := e.Replay; r != nil {
+		if r.isArchive() || r.SessionID != sid || (!r.Confirmed && e.Finish == nil) {
+			return false
+		}
+		if _, err := r.recordingDay(); err != nil {
+			return false
+		}
+	}
+	return canonicalSessionID(sid)
+}
+
+func (e *envelope) isSessionFinalization() bool {
+	return e.isRecoveredArchiveConfirmation() || (e.isConnectedClose() && (e.Replay == nil || e.Replay.Uploaded))
 }
 
 var errLegacyOutbox = errors.New("existing Chen audit data belongs to an earlier deployment. Drain its pending commands, replays and session cleanup using that deployment before reusing CHEN_STATE_DIR")
 
 type outbox struct {
-	owner *bolt.DB
-	dir   string
-	mu    sync.Mutex
+	owner            *bolt.DB
+	dir              string
+	mu               sync.Mutex
+	visibilityChecks sync.Map // session IDs with an outstanding Core visibility request
 }
 
 func newOutbox(dir string) (*outbox, error) {
@@ -186,9 +225,13 @@ func readEnvelope(path string) (envelope, error) {
 	return entry, nil
 }
 
+func connectionFailed(reason string) bool {
+	return reason == DatabaseTLSErrorCode || reason == model.ReasonErrConnectFailed.String()
+}
+
 func closeEnvelope(g *Grant, reason string, connected bool) envelope {
 	result := envelope{Finish: &finishRequest{SessionID: g.ID, DateEnd: time.Now().Unix(), Connected: connected}}
-	result.Finish.ConnectionFailed = !connected && (reason == DatabaseTLSErrorCode || reason == model.ReasonErrConnectFailed.String())
+	result.Finish.ConnectionFailed = !connected && connectionFailed(reason)
 	if connected || result.Finish.ConnectionFailed {
 		result.Lifecycle = &lifecycleRequest{SessionID: g.ID, Event: model.AssetConnectFinished, Reason: reason}
 	}
@@ -294,27 +337,32 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				continue
 			}
 		}
-		eligibleForHold := entry.isRecoveredArchiveConfirmation()
+		eligibleForHold := entry.isSessionFinalization()
+		lifecycle, finish := entry.Lifecycle, entry.Finish
+		confirmed := entry.Replay != nil && entry.Replay.Confirmed
 		if err := p.deliver(ctx, &entry, config); err != nil {
-			if eligibleForHold && !entry.Replay.Confirmed {
-				// No upload or other audit work was pending. Preserve the exact
-				// legacy JSON (including omitted fields) across confirmation retries.
-				if !errors.Is(err, errRecoveredSessionNotVisible) {
-					p.report("audit_delivery_deferred")
-				} else if err := p.spool.holdReplay(path); err != nil {
+			// Keep the original bytes when nothing changed (including old
+			// archives with omitted paths). Persist progress before any rename.
+			progress := lifecycle != entry.Lifecycle || finish != entry.Finish ||
+				(entry.Replay != nil && confirmed != entry.Replay.Confirmed)
+			if !eligibleForHold || progress {
+				p.spool.mu.Lock()
+				writeErr := p.spool.write(file.Name(), entry)
+				p.spool.mu.Unlock()
+				if writeErr != nil {
 					p.report("audit_spool_checkpoint_failed")
-				} else {
+					eligibleForHold = false
+				}
+			}
+			if eligibleForHold && err == errSessionNotVisible && ctx.Err() == nil {
+				if err := p.spool.holdReplay(path); err != nil {
+					p.report("audit_spool_checkpoint_failed")
+				} else if entry.isRecoveredArchiveConfirmation() {
 					p.report("audit_recovered_legacy_replay_held")
+				} else {
+					p.report("audit_session_finalization_held")
 				}
 				continue
-			}
-			// Successful sub-operations are checkpointed. Unknown remote outcomes
-			// may be retried when Core accepted a request but its response was lost.
-			p.spool.mu.Lock()
-			writeErr := p.spool.write(file.Name(), entry)
-			p.spool.mu.Unlock()
-			if writeErr != nil {
-				p.report("audit_spool_checkpoint_failed")
 			}
 			p.report("audit_delivery_deferred")
 			// Preserve this session's command order while allowing unrelated

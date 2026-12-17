@@ -30,15 +30,35 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 		return err
 	}
 	var pending error
+	connectedClose := e.isConnectedClose()
 	if e.Replay != nil && !e.Replay.Confirmed {
-		send := func(r *replayRequest) error { return p.uploadReplay(r, config) }
-		if e.isRecoveredArchiveConfirmation() {
-			send = p.confirmRecoveredArchive
+		verify := connectedClose || e.isRecoveredArchiveConfirmation()
+		uploaded := e.Replay.Uploaded
+		// Confirmation and its visibility probe share the original replay
+		// wait budget. A timeout must not cancel the independent lifecycle.
+		replayCtx, cancel := context.WithTimeout(ctx, p.options.RequestTimeout)
+		pending = p.deliverReplay(replayCtx, e.Replay, func(r *replayRequest) error {
+			if !verify {
+				return p.uploadReplay(r, config)
+			}
+			if err := p.uploadRecording(r, config); err != nil || r.Confirmed {
+				return err
+			}
+			return p.confirmReplay(r)
+		})
+		if verify && uploaded && pending == errSessionMissing {
+			pending = p.checkMissingSession(replayCtx, e.Replay.SessionID, false)
 		}
-		pending = p.deliverReplay(ctx, e.Replay, send)
+		cancel()
+		if pending == errSessionNotVisible {
+			return pending
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if connectedClose && (e.Replay == nil || e.Replay.Uploaded) {
+		return p.finalizeSession(ctx, e, pending)
 	}
 	if e.TicketCancel != nil {
 		req := *e.TicketCancel
@@ -127,19 +147,17 @@ func (p *CoreProvider) deliverReplay(ctx context.Context, replay *replayRequest,
 	if transfer.request.Path != replay.Path {
 		return errors.New("another_replay_upload_in_progress")
 	}
-	timeout, cancel := context.WithTimeout(ctx, p.options.RequestTimeout)
-	defer cancel()
 	select {
 	case <-transfer.done:
 		*replay = transfer.request
 		p.replays.transfer = nil
 		return transfer.err
-	case <-timeout.Done():
-		return timeout.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.TerminalConfig, error)) error {
+func (p *CoreProvider) uploadRecording(replay *replayRequest, config func() (model.TerminalConfig, error)) error {
 	if !replay.Uploaded {
 		conf, err := config()
 		if err != nil {
@@ -167,6 +185,13 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 		}
 		replay.Uploaded, replay.Size = true, size
 	}
+	return nil
+}
+
+func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.TerminalConfig, error)) error {
+	if err := p.uploadRecording(replay, config); err != nil || replay.Confirmed {
+		return err
+	}
 	if _, err := p.client.FinishReplyWithSize(replay.SessionID, replay.Size); err != nil {
 		return err
 	}
@@ -174,48 +199,132 @@ func (p *CoreProvider) uploadReplay(replay *replayRequest, config func() (model.
 	return nil
 }
 
-var errRecoveredSessionNotVisible = errors.New("recovered_session_not_visible")
+var (
+	errSessionMissing       = errors.New("session_object_missing")
+	errSessionNotVisible    = errors.New("session_not_visible")
+	errFinalizationDeferred = errors.New("session_finalization_deferred")
+)
 
-// FinishReplyWithSize does not expose the response status. Use the same SDK
-// client, endpoint and payload here so we can distinguish the Core error code.
-func (p *CoreProvider) confirmRecoveredArchive(r *replayRequest) error {
-	deferred := errors.New("recovered_replay_confirmation_deferred")
-	url := fmt.Sprintf(service.SessionDetailURL, r.SessionID)
-	data := map[string]any{"has_replay": true, "replay_size": r.Size}
+type sessionAck struct {
+	ID        string `json:"id"`
+	HasReplay bool   `json:"has_replay"`
+	Size      *int64 `json:"replay_size"`
+	Finished  bool   `json:"is_finished"`
+	Message   string `json:"msg"`
+	Code      string `json:"code"`
+}
+
+// The SDK convenience methods discard the HTTP status or the Core error
+// code. Call with a raw buffer so both must match before checking visibility.
+func (p *CoreProvider) sessionMutation(method, url string, data any, params ...map[string]string) (sessionAck, error) {
+	var ack sessionAck
 	var body bytes.Buffer
-	resp, err := p.client.Call(http.MethodPatch, url, data, &body)
-	if err != nil || !directCoreJSON(resp) {
-		return deferred
+	resp, err := p.client.Call(method, url, data, &body, params...)
+	if err != nil || !directCoreJSON(resp) || json.Unmarshal(body.Bytes(), &ack) != nil {
+		return ack, errFinalizationDeferred
 	}
-	var session struct {
-		ID        string `json:"id"`
-		HasReplay bool   `json:"has_replay"`
-		Size      *int64 `json:"replay_size"`
-		Code      string `json:"code"`
+	if resp.StatusCode == http.StatusNotFound && ack.Code == "object_does_not_exist" {
+		return ack, errSessionMissing
 	}
-	if json.Unmarshal(body.Bytes(), &session) != nil {
-		return deferred
+	if resp.StatusCode != http.StatusOK || ack.Code != "" {
+		return ack, errFinalizationDeferred
 	}
-	switch {
-	case resp.StatusCode == http.StatusOK && session.ID == r.SessionID && session.HasReplay &&
-		session.Size != nil && *session.Size == r.Size:
-		r.Confirmed = true
-		return nil
-	case resp.StatusCode == http.StatusNotFound && session.Code == "object_does_not_exist":
-		// Core's object lookup is scoped. Cross-check the exact UUID with
-		// the same identity; even an explicit empty page warrants only a hold.
-		var page struct {
-			Count   *int              `json:"count"`
-			Results []json.RawMessage `json:"results"`
+	return ack, nil
+}
+
+func (p *CoreProvider) confirmReplay(r *replayRequest) error {
+	data := map[string]any{"has_replay": true, "replay_size": r.Size}
+	ack, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, r.SessionID), data)
+	if err != nil {
+		return err
+	}
+	if ack.ID != r.SessionID || !ack.HasReplay || ack.Size == nil || *ack.Size != r.Size {
+		return errFinalizationDeferred
+	}
+	r.Confirmed = true
+	return nil
+}
+
+// Keep independent close steps moving on transient errors, but never use
+// one step's 404 to park a different, unresolved delivery failure.
+func (p *CoreProvider) finalizeSession(ctx context.Context, e *envelope, pending error) error {
+	if l := e.Lifecycle; l != nil {
+		data := map[string]any{"event": l.Event}
+		if l.Reason != "" {
+			data["reason"] = l.Reason
 		}
-		filter := map[string]string{"id": r.SessionID, "limit": "1", "fields_size": "mini"}
+		ack, err := p.sessionMutation(http.MethodPost, fmt.Sprintf(service.SessionLifecycleLogURL, l.SessionID), data)
+		if err == errSessionMissing && pending == nil {
+			if err := p.checkMissingSession(ctx, l.SessionID, false); err == errSessionNotVisible {
+				return err
+			}
+		}
+		// Core returns the new activity log ID here, not the session ID.
+		if err != nil || ack.Message != "ok" || ack.ID == "" {
+			pending = errFinalizationDeferred
+		} else {
+			e.Lifecycle = nil
+		}
+	}
+	if f := e.Finish; f != nil && (e.Replay == nil || e.Replay.Confirmed) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd), "is_success": f.Connected, "is_finished": true}
+		ack, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID), data,
+			map[string]string{"is_finished": "false"})
+		if err == errSessionMissing && pending == nil {
+			if err := p.checkMissingSession(ctx, f.SessionID, true); err != nil {
+				return err
+			}
+		} else if err != nil || ack.ID != f.SessionID || !ack.Finished {
+			return errFinalizationDeferred
+		}
+		e.Finish = nil
+	}
+	return pending
+}
+
+func (p *CoreProvider) checkMissingSession(ctx context.Context, id string, finish bool) error {
+	// Check the exact UUID with the same component, without the open-session
+	// filter. An explicit empty page only proves invisibility to this client.
+	filter := map[string]string{"id": id, "limit": "1"}
+	if finish {
+		filter["fields"] = "id,is_finished"
+	} else {
+		filter["fields_size"] = "mini"
+	}
+	type sessionPage struct {
+		Count   *int         `json:"count"`
+		Results []sessionAck `json:"results"`
+		Code    string       `json:"code"`
+	}
+	// The SDK GET can outlive our wait. Bound it with the provider's request
+	// pool, suppress concurrent probes for this UUID and discard late pages.
+	page, err := callCore(ctx, p, func() (sessionPage, error) {
+		var page sessionPage
+		if _, busy := p.spool.visibilityChecks.LoadOrStore(id, struct{}{}); busy {
+			return page, errFinalizationDeferred
+		}
+		defer p.spool.visibilityChecks.Delete(id)
 		resp, err := p.client.Call(http.MethodGet, service.SessionListURL, nil, &page, filter)
-		if err == nil && directCoreJSON(resp) && resp.StatusCode == http.StatusOK &&
-			page.Count != nil && *page.Count == 0 && page.Results != nil && len(page.Results) == 0 {
-			return errRecoveredSessionNotVisible
+		if err != nil || !directCoreJSON(resp) || resp.StatusCode != http.StatusOK {
+			return page, errFinalizationDeferred
 		}
+		return page, nil
+	}, nil)
+	if err != nil || ctx.Err() != nil ||
+		page.Code != "" || page.Count == nil || page.Results == nil || *page.Count != len(page.Results) {
+		return errFinalizationDeferred
 	}
-	return deferred
+	if len(page.Results) == 0 {
+		return errSessionNotVisible
+	}
+	// A conditional PATCH also returns 404 for an already finished session.
+	if finish && len(page.Results) == 1 && page.Results[0].ID == id && page.Results[0].Finished {
+		return nil
+	}
+	return errFinalizationDeferred
 }
 
 func directCoreJSON(resp *http.Response) bool {
