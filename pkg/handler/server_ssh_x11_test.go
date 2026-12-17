@@ -19,6 +19,25 @@ import (
 	"github.com/jumpserver/koko/pkg/x11"
 )
 
+func startX11TestServer(t *testing.T, handler ssh.Handler) *net.TCPAddr {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &ssh.Server{Handler: handler, MaxTimeout: 10 * time.Second,
+		ChannelHandlers: map[string]ssh.ChannelHandler{"session": x11.SessionHandler}}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; err != ssh.ErrServerClosed {
+			t.Errorf("SSH server stopped: %v", err)
+		}
+	})
+	return ln.Addr().(*net.TCPAddr)
+}
+
 func TestDirectX11Forwarding(t *testing.T) {
 	check := func(err error) {
 		t.Helper()
@@ -42,22 +61,7 @@ func TestDirectX11Forwarding(t *testing.T) {
 	koko.addVSCodeReq(prior)
 	older := &vscodeReq{reqId: prior.reqId, forwardX11: true}
 
-	serve := func(handler ssh.Handler) *net.TCPAddr {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		check(err)
-		srv := &ssh.Server{Handler: handler, MaxTimeout: 10 * time.Second,
-			ChannelHandlers: map[string]ssh.ChannelHandler{"session": x11.SessionHandler}}
-		done := make(chan error, 1)
-		go func() { done <- srv.Serve(ln) }()
-		t.Cleanup(func() {
-			_ = srv.Close()
-			if err := <-done; err != ssh.ErrServerClosed {
-				t.Errorf("SSH server stopped: %v", err)
-			}
-		})
-		return ln.Addr().(*net.TCPAddr)
-	}
-	asset := serve(func(s ssh.Session) {
+	asset := startX11TestServer(t, func(s ssh.Session) {
 		// A sibling channel exits while this channel still owns forwarding.
 		koko.deleteVSCodeReq(older)
 		req := koko.getVSCodeReq(prior.reqId)
@@ -67,7 +71,7 @@ func TestDirectX11Forwarding(t *testing.T) {
 		_, _ = io.Copy(io.Discard, s)
 		fmt.Fprint(s, "ran ", s.RawCommand())
 	})
-	entry := serve(func(s ssh.Session) {
+	entry := startX11TestServer(t, func(s ssh.Session) {
 		s.Context().SetValue(ctxID, prior.reqId)
 		token := model.ConnectToken{Protocol: model.ProtocolSSH, ExpireAt: model.ExpireInfo(time.Now().Unix() + 60)}
 		token.Asset = model.Asset{Address: "127.0.0.1", Protocols: []model.Protocol{{Name: model.ProtocolSSH, Port: asset.Port}}}
