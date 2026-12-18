@@ -81,9 +81,12 @@ const maxResponseBytes = 4 << 20
 const maxOffset = 1000000
 const maxCatalogNames = 10000
 
+// ErrNotExecuted distinguishes local validation from an error returned by MongoDB.
+var ErrNotExecuted = errors.New("operation rejected before execution")
+
 func Run(ctx context.Context, client *mongo.Client, r Request) (*Result, error) {
 	if err := r.validate(); err != nil {
-		return nil, err
+		return nil, errors.Join(ErrNotExecuted, err)
 	}
 	budget := 60 * time.Second
 	if r.MaxTimeMS > 0 && r.MaxTimeMS < int64(budget/time.Millisecond) {
@@ -93,6 +96,15 @@ func Run(ctx context.Context, client *mongo.Client, r Request) (*Result, error) 
 	defer cancel()
 	result, err := dispatch(ctx, client, r)
 	if err != nil {
+		// Driver errors (including server-side invalid_id) are mapped below.
+		// The catalog size check runs only after the server has answered.
+		var local *ServiceError
+		if errors.As(err, &local) {
+			invalidInput := strings.HasPrefix(local.Code, "invalid_") && local.Field != "catalog"
+			if invalidInput || r.RequirePhysical && local.Code == "forbidden" {
+				return nil, errors.Join(ErrNotExecuted, err)
+			}
+		}
 		if r.IsWrite() {
 			var we mongo.WriteException
 			var se mongo.ServerError

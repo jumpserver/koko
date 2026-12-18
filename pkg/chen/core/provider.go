@@ -3,12 +3,14 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/lion/gateway"
@@ -411,10 +413,33 @@ func (p *CoreProvider) Record(_ context.Context, g *Grant, record AuditRecord) e
 		Input: record.SQL, Output: output, Timestamp: record.StartedAt.Unix(),
 		RiskLevel: risk, CmdFilterAclId: record.ACLID, CmdGroupId: record.GroupID,
 	}
+	entry := envelope{Command: request}
+	if record.CommandID != uuid.Nil {
+		// Hold the synced intent out of delivery until the atomic replacement.
+		// After a crash the next owner can deliver the last durable version.
+		name := fmt.Sprintf("%020d-%s.json", record.StartedAt.UnixNano(), record.CommandID)
+		if record.FinishedAt.IsZero() {
+			p.spool.activeCommands.Store(name, true)
+			if err := p.spool.write(name, entry); err != nil {
+				// Even a failed directory sync can leave the file visible.
+				// Only the final Record may release it for delivery.
+				return errors.Join(ErrAuditDisk, err)
+			}
+			return nil
+		}
+		replayErr := p.FinishReplay(g, record)
+		err := p.spool.write(name, entry)
+		p.spool.activeCommands.Delete(name)
+		p.signal()
+		if err != nil || replayErr != nil {
+			return errors.Join(ErrAuditDisk, err, replayErr)
+		}
+		return nil
+	}
 	if err := p.FinishReplay(g, record); err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}
-	if err := p.spool.put(envelope{Command: request}); err != nil {
+	if err := p.spool.put(entry); err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}
 	p.signal()

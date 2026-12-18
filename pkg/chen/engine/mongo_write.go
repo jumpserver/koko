@@ -29,14 +29,11 @@ func unknownMongoWrite() error {
 	return &mongoservice.ServiceError{Code: "write_outcome_unknown", Message: "The write outcome is unknown. Refresh the document before submitting another change."}
 }
 
-// Must be called after live grant and command-policy checks, including when
-// replaying a receipt. The owner executes the driver call exactly once.
-func (s *session) mongoWriteOnce(ctx context.Context, key string, hash [32]byte, run func() (*mongoservice.Result, error)) (*mongoservice.Result, error) {
-	if key == "" {
-		res, err := run()
-		return res, mongoWriteError(err)
-	}
+// Reserve only after live policy checks. A non-nil receipt denotes a retry,
+// including a request still in flight or a previously failed write.
+func (s *session) reserveMongoWrite(ctx context.Context, key string, hash [32]byte) (*mongoWriteReceipt, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now()
 	var expires time.Time
 	// Browser keys carry their creation time, so an expired retry can never
@@ -46,7 +43,6 @@ func (s *session) mongoWriteOnce(ctx context.Context, key string, hash [32]byte,
 			created := time.UnixMilli(ms)
 			expires = created.Add(mongoWriteRetention)
 			if !now.Before(expires) || created.After(now.Add(5*time.Minute)) {
-				s.mu.Unlock()
 				return nil, &mongoservice.ServiceError{Code: "write_request_expired", Message: "This request ID is outside the retry window. Verify the document before creating a new write."}
 			}
 		}
@@ -60,34 +56,35 @@ func (s *session) mongoWriteOnce(ctx context.Context, key string, hash [32]byte,
 		}
 	}
 	if receipt := s.mongoWrites[key]; receipt != nil {
-		defer s.mu.Unlock()
 		switch {
 		case receipt.hash != hash:
 			return nil, &mongoservice.ServiceError{Code: "idempotency_conflict", Message: "This request ID belongs to different write content."}
 		case receipt.completed.IsZero():
-			return nil, &mongoservice.ServiceError{Code: "write_in_progress", Message: "This write is still in progress. Retry with the same request ID."}
+			return receipt, &mongoservice.ServiceError{Code: "write_in_progress", Message: "This write is still in progress. Retry with the same request ID."}
 		default:
-			return receipt.result, receipt.err
+			return receipt, receipt.err
 		}
 	}
 	if len(s.mongoWrites) >= maxMongoWriteReceipts {
-		s.mu.Unlock()
 		return nil, &mongoservice.ServiceError{Code: "write_receipt_limit", Message: "The session write receipt budget is full. Retry later or open a new session."}
 	}
 	if err := ctx.Err(); err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
-	receipt := &mongoWriteReceipt{hash: hash, expires: expires}
-	s.mongoWrites[key] = receipt
-	s.mu.Unlock()
+	s.mongoWrites[key] = &mongoWriteReceipt{hash: hash, expires: expires}
+	return nil, nil
+}
 
-	result, err := run()
-	if result != nil {
-		result.RequestID = key
-	}
-	err = mongoWriteError(err)
+// Publish the receipt only after final audit. A failed preflight can be
+// retried, but a dispatched write must never be sent again.
+func (s *session) finishMongoWrite(key string, dispatched bool, result *mongoservice.Result, err error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !dispatched {
+		delete(s.mongoWrites, key)
+		return
+	}
+	receipt := s.mongoWrites[key]
 	receipt.completed, receipt.result, receipt.err = time.Now(), result, err
 	if result != nil && len(result.ID) > maxMongoReceiptID {
 		// Retain the fact that the operation committed, without allowing large
@@ -95,8 +92,6 @@ func (s *session) mongoWriteOnce(ctx context.Context, key string, hash [32]byte,
 		receipt.result = nil
 		receipt.err = &mongoservice.ServiceError{Code: "write_committed", Message: "The write was applied. Refresh to see the saved document."}
 	}
-	s.mu.Unlock()
-	return result, err
 }
 
 func mongoWriteError(err error) error {

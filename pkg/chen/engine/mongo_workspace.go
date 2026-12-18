@@ -12,7 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/uuid"
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/mongoservice"
@@ -311,6 +314,82 @@ func mongoFailure(g *core.Grant, err error, masked bool) (int, mongoHTTPError) {
 	}
 }
 
+// Keep display separate from the immutable policy request and its fingerprint.
+func mongoAuditCommand(req mongoservice.Request, command, title string) string {
+	operand := func(raw json.RawMessage) string {
+		value, _ := mongoPolicyValue(raw) // already decoded by decodeMongo
+		return value
+	}
+	selector := func() string { return "{\"_id\":{\"$eq\":" + operand(req.ID) + "}}" }
+	switch req.Operation {
+	case "preview":
+		return "(preview) " + command
+	case "insert":
+		return title + "(" + operand(req.Document) + ")"
+	case "replace":
+		return title + "(" + selector() + ", " + operand(req.Document) + ")"
+	case "update":
+		return title + "(" + selector() + ", " + operand(req.Update) + ")"
+	case "delete":
+		return title + "(" + selector() + ")"
+	default:
+		return command
+	}
+}
+
+// BSON strings and namespace identifiers are already quoted.
+func mongoContainsCredential(g *core.Grant, text string) bool {
+	for _, secret := range []string{g.Config.Password, g.Config.TLS.ClientKey} {
+		if secret == "" {
+			continue
+		}
+		quoted := strconv.Quote(secret)
+		if strings.Contains(text, secret) || strings.Contains(text, quoted[1:len(quoted)-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func mongoAuditInput(g *core.Grant, req mongoservice.Request, command, title string) string {
+	text := mongoAuditCommand(req, command, title)
+	if mongoContainsCredential(g, text) || text != command && mongoContainsCredential(g, command) {
+		return "[command contains a session credential]"
+	}
+	display, safe := dbconn.MongoAuditInput(text)
+	if !safe {
+		return display
+	}
+	// Core keeps just the first and last 62 characters of long inputs.
+	// Preserve the operation and namespace when the method would disappear.
+	if utf8.RuneCountInString(title) > 62 && utf8.RuneCountInString(display) >= 128 {
+		method, _ := mongoArguments(req.Operation, len(req.Pipeline) != 0)
+		if req.Operation == "preview" {
+			method = "preview"
+		}
+		target := strconv.Quote(req.Database)
+		if req.Collection != "" {
+			target += "." + strconv.Quote(req.Collection)
+		}
+		display = method + " " + target + " · " + display
+	}
+	// Match the terminal's input budget without splitting a UTF-8 rune.
+	const max = 100 * 1024
+	if len(display) > max {
+		n := max - len("... [truncated]")
+		for !utf8.RuneStart(display[n]) {
+			n--
+		}
+		display = display[:n] + "... [truncated]"
+	}
+	return display
+}
+
+func mongoPrompt(err error) bool {
+	var policy *core.PolicyError
+	return errors.As(err, &policy) && (policy.Code == "command_review_required" || policy.Code == "command_warning_confirmation_required")
+}
+
 func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 	s := v.auth(w, r, false)
 	if s == nil {
@@ -339,35 +418,33 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Keep audit and ticket display free of document values, but bind the
-	// approved command, options and exact operands to this immutable request.
+	// Keep approval display and its immutable request fingerprint unchanged.
 	digest := sha256.Sum256([]byte(command))
 	auditTitle := s.grant.RedactCredentials(title)
+	if auditTitle == title && mongoContainsCredential(s.grant, title) {
+		auditTitle = "[command contains a session credential]"
+	}
 	if operation == "preview" {
 		auditTitle += " (preview)"
 	}
 	summary := fmt.Sprintf("%s [%x]", auditTitle, digest[:12])
 	started := time.Now()
 	event := &core.ReplayEvent{Kind: "operation", Title: auditTitle}
-	audit := core.AuditRecord{ID: newID("mongo_"), SQL: summary, StartedAt: started, RiskClassified: true}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		fail(w, 503, "audit_persistence_failed", "MongoDB operation could not be audited")
+		return
+	}
+	audit := core.AuditRecord{ID: "mongo_" + id.String(), CommandID: id, SQL: summary, StartedAt: started, RiskClassified: true, Replay: event}
 	persist := func(rec core.AuditRecord) error {
 		auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		return v.provider.Record(auditCtx, s.grant, rec)
 	}
-	pending := audit
-	pending.ID += ":request"
-	pending.Output = "requested"
-	pending.FinishedAt = started
-	pending.Replay = &core.ReplayEvent{Suppress: true}
-	audit.Replay = event
-	if err := persist(pending); err != nil || core.StartReplay(v.provider, s.grant, &audit) != nil {
-		fail(w, 503, "audit_persistence_failed", "MongoDB operation could not be audited")
-		return
-	}
 	masked := s.grant.HasDataMasking()
 	var result *mongoservice.Result
-	var dispatched, reviewApproved bool
+	var dispatched, reviewApproved, retry, reserved bool
+	var writeErr error
 	run := func() error {
 		for _, candidate := range mongoPolicyCommands(req, command, title, masked) {
 			decision, err := v.provider.AuthorizeCommand(ctx, s.grant, core.AuthorizationRequest{
@@ -418,19 +495,46 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		dbCtx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
-		var err error
+		if approval.RequestID != "" {
+			receipt, err := s.reserveMongoWrite(dbCtx, approval.RequestID, digest)
+			retry = receipt != nil
+			if err != nil {
+				return err
+			}
+			if retry {
+				result = receipt.result
+				if err := s.mongoAccess(ctx); err != nil {
+					return unknownMongoWrite()
+				}
+				return nil
+			}
+			reserved = true
+		}
 		req.RedactDiagnostic = s.grant.RedactCredentials
 		if masked {
 			req.RedactDiagnostic = func(string) string { return hiddenDatabaseDiagnostic }
 		}
-		invoke := func() (*mongoservice.Result, error) {
-			dispatched = true
-			return mongoservice.Run(dbCtx, s.mongo, req)
+		intent := audit
+		intent.Output = "outcome unknown"
+		intent.Replay = &core.ReplayEvent{Suppress: true}
+		if err := persist(intent); err != nil {
+			return errors.Join(core.ErrAuditDisk, err)
 		}
+		if err := core.StartReplay(v.provider, s.grant, &audit); err != nil {
+			return errors.Join(core.ErrAuditDisk, err)
+		}
+		if err := s.mongoAccess(dbCtx); err != nil {
+			return err
+		}
+		dispatched = true
+		var err error
+		result, err = mongoservice.Run(dbCtx, s.mongo, req)
 		if req.IsWrite() {
-			result, err = s.mongoWriteOnce(dbCtx, approval.RequestID, digest, invoke)
-		} else {
-			result, err = invoke()
+			if result != nil {
+				result.RequestID = approval.RequestID
+			}
+			err = mongoWriteError(err)
+			writeErr = err
 		}
 		if err != nil {
 			return err
@@ -448,7 +552,8 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	err := run()
+	err = run()
+	notExecuted := !dispatched || errors.Is(err, mongoservice.ErrNotExecuted)
 	var status int
 	var api mongoHTTPError
 	var payload []byte
@@ -466,11 +571,15 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		status, api = mongoFailure(s.grant, err, masked)
 		// Server diagnostics can include document values, e.g. the conflicting unique key.
 		event.Failure, audit.Error = api.Code, api.Code
+		if notExecuted {
+			audit.Error = "not executed: " + api.Code
+		}
 	} else {
 		switch {
-		case req.IsWrite() && !dispatched:
-			// The browser needs the original receipt. Audit only this request's effect.
-			audit.Output = "Cached receipt (no new write)"
+		case result.Plan != nil:
+			audit.Output = "plan returned"
+		case result.Affected != nil && (req.Operation == "update" || req.Operation == "replace"):
+			audit.Output = fmt.Sprintf("matched=%d", *result.Affected)
 		case result.Affected != nil:
 			audit.Output = fmt.Sprintf("affected=%d", *result.Affected)
 		default:
@@ -482,7 +591,23 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	audit.FinishedAt = time.Now()
-	if err := persist(audit); err != nil {
+	var auditErr error
+	if !retry && !mongoPrompt(err) {
+		// Never expose operands when a masking rule denied the operation.
+		blocked := notExecuted || api.Code == "masking_restricted" || api.Code == "forbidden"
+		if !masked || !blocked {
+			audit.SQL = mongoAuditInput(s.grant, req, command, title)
+		}
+		auditErr = persist(audit)
+	}
+	if reserved {
+		receipt := result
+		if auditErr != nil {
+			receipt, writeErr = nil, core.ErrAuditDisk
+		}
+		s.finishMongoWrite(approval.RequestID, dispatched, receipt, writeErr)
+	}
+	if auditErr != nil {
 		if req.IsWrite() && (result != nil || api.Code == "write_outcome_unknown" || api.Code == "write_committed") {
 			fail(w, 503, "write_outcome_unknown", "The write receipt could not be delivered. Retry with the same request ID or verify the document.")
 		} else {

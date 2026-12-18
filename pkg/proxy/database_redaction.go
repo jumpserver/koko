@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
 
@@ -17,17 +18,9 @@ var credentialAssignment = regexp.MustCompile(`(?is)^(\s*(?:create|alter)\s+(?:u
 	`(?:\s*@\s*'(?:[a-z_0-9.%-]+)')?\s+(?:(?:with\s+)?(?:encrypted\s+)?password\s*(?:=\s*)?|identified\s+(?:with\s+[a-z_0-9]+\s+)?(?:by|as)\s+))` +
 	`(?:N?'(?:[^'\\]|'')*'|"(?:[^"\\]|"")*"|[a-z_0-9$#]+)(\s*;?\s*)$`)
 
-var credentialSyntax = regexp.MustCompile(`(?i)\b(?:identified|password(?:_hash)?|passwd|pwd|passphrase|credentials?|secret|` +
-	`(?:aws[ _-]?)?(?:access|secret|api|private|master)[ _-]?key(?:[ _-]?id)?|(?:aws[ _-]?)?secret[ _-]?access[ _-]?key|` +
-	`(?:api|access|auth|refresh|session|security)[ _-]?token|client[ _-]?secret|authentication_string|` +
-	`sp_(?:addlogin|password|addlinkedsrvlogin)|dblink(?:_connect(?:_u)?)?|openrowset|opendatasource|createuser|updateuser|changeuserpassword)\b|` +
-	`[a-z][a-z0-9+.-]*://[^\s/'"]+:[^\s/'"]+@|\b(?:s3(?:Cluster)?|remote(?:Secure)?|mysql|postgresql|odbc|jdbc|mongodb|redis|azureBlobStorage)\s*\(|` +
-	`-----BEGIN [^-]*PRIVATE KEY-----`)
-
 // These client commands can take a new credential as an unnamed argument.
 var redisCredentialSyntax = regexp.MustCompile(`(?i)^\s*["']?(?:(?:auth|hello|migrate)["']?\s+|acl["']?\s+["']?setuser\b|` +
 	`(?:config|sentinel)["']?\s+["']?(?:set|config)\b.*(?:pass|auth|secret))`)
-var mongoCredentialSyntax = regexp.MustCompile(`(?i)\b(?:auth|authenticate|saslStart|saslContinue|connect|Mongo|getnonce|copydb|keyMaterial|authorization)\b`)
 
 func databaseCommandSource(source int) string {
 	if source == model.CommandSourceAI {
@@ -67,16 +60,12 @@ func (s *Server) databaseDisplayInput(text string) (string, bool) {
 			return "[Redis administrative command]", false
 		}
 	case srvconn.ProtocolMongoDB:
-		if mongoCredentialSyntax.MatchString(text) {
-			return "[MongoDB credential command]", false
-		}
+		return dbconn.MongoAuditInput(text)
 	}
-	if !credentialSyntax.MatchString(text) {
+	if !dbconn.HasCredentialSyntax(text) {
 		return text, true
 	}
-	switch s.connOpts.authInfo.Protocol {
-	case srvconn.ProtocolRedis, srvconn.ProtocolMongoDB:
-	default:
+	if s.connOpts.authInfo.Protocol != srvconn.ProtocolRedis {
 		if match := credentialAssignment.FindStringSubmatch(text); match != nil {
 			return match[1] + "'[redacted]'" + match[2], true
 		}
