@@ -47,16 +47,17 @@ type Permissions struct {
 	Download bool `json:"can_download"`
 }
 type SessionView struct {
-	ID               string      `json:"id"`
-	Dialect          string      `json:"dialect"`
-	Asset            string      `json:"asset"`
-	Account          string      `json:"account"`
-	Permissions      Permissions `json:"permissions"`
-	ExpiresAt        time.Time   `json:"expires_at"`
-	State            string      `json:"state"`
-	CanCancel        bool        `json:"can_cancel"`
-	StateReason      string      `json:"state_reason,omitempty"`
-	CancellationMode string      `json:"cancellation_mode,omitempty"`
+	ExclusiveExecution bool        `json:"exclusive_execution,omitempty"`
+	ID                 string      `json:"id"`
+	Dialect            string      `json:"dialect"`
+	Asset              string      `json:"asset"`
+	Account            string      `json:"account"`
+	Permissions        Permissions `json:"permissions"`
+	ExpiresAt          time.Time   `json:"expires_at"`
+	State              string      `json:"state"`
+	CanCancel          bool        `json:"can_cancel"`
+	StateReason        string      `json:"state_reason,omitempty"`
+	CancellationMode   string      `json:"cancellation_mode,omitempty"`
 }
 type ConsoleView struct {
 	Transaction *TransactionView `json:"transaction,omitempty"`
@@ -66,11 +67,13 @@ type ConsoleView struct {
 	State       string           `json:"state"`
 }
 type StatementResult struct {
+	ResultRole   string `json:"result_role,omitempty"`
 	ResultID     string `json:"result_id,omitempty"`
 	SourceSQL    string `json:"source_sql,omitempty"`
 	RowsAffected string `json:"rows_affected,omitempty"`
 }
 type ExecutionView struct {
+	ObjectPlan       *ObjectPlanOutcome     `json:"object_plan,omitempty"`
 	CancelReason     string                 `json:"cancel_reason,omitempty"`
 	maskedDiagnostic bool                   // the stored database error (including any script warning) is safe for AI
 	Revision         uint64                 `json:"revision"`
@@ -98,6 +101,8 @@ type Column struct {
 	DataType string `json:"data_type"`
 }
 type Result struct {
+	CursorSource    *cursorSource `json:"cursor_source,omitempty"`
+	objectRole      string
 	SourceSQL       string     `json:"source_sql,omitempty"` // exact server-bound statement, including script result provenance
 	QueryPage       *QueryPage `json:"query_page,omitempty"`
 	querySource     *queryPagePlan
@@ -131,12 +136,15 @@ type Event struct {
 }
 
 type execution struct {
-	restoreReadContext    func() error    // worker-owned; restore before publishing source-bound reads
-	consoleMode           bool            // raw console boundaries; ordinary query parsing is unchanged
-	confirmationDecisions map[string]bool // protected by mu; immutable identities survive retries
-	confirmationResponse  chan bool       // protected by mu; one response per pending confirmation
-	replayOutput          string          // worker-owned, contains displayed masked values only
-	auditRows             int             // worker-owned current statement result count
+	objectStep            int // worker-owned position in the immutable object plan
+	objectPlan            *objectPlan
+	objectDecisions       map[string]core.AuthorizationDecision // worker-owned, whole-plan policy outcomes
+	restoreReadContext    func() error                          // worker-owned; restore before publishing source-bound reads
+	consoleMode           bool                                  // raw console boundaries; ordinary query parsing is unchanged
+	confirmationDecisions map[string]bool                       // protected by mu; immutable identities survive retries
+	confirmationResponse  chan bool                             // protected by mu; one response per pending confirmation
+	replayOutput          string                                // worker-owned, contains displayed masked values only
+	auditRows             int                                   // worker-owned current statement result count
 	transactionAction     string
 	replayResultSets      int // worker-owned current statement result-set count
 	transactionOnPending  string
@@ -165,6 +173,7 @@ type execution struct {
 	cancelRequested       atomic.Bool
 	deadlineExpired       atomic.Bool
 	transactionBoundary   bool // protected by mu
+	exclusive             bool // immutable after admission
 	submitReview          bool
 	confirmWarnings       bool
 	deadlineTimer         *time.Timer
@@ -192,6 +201,11 @@ func (e *execution) snapshot() ExecutionView {
 	}
 	v.ResultIDs = append([]string{}, v.ResultIDs...)
 	v.StatementResults = append([]StatementResult{}, v.StatementResults...)
+	if v.ObjectPlan != nil {
+		data := *v.ObjectPlan
+		data.Steps = append([]ObjectStepOutcome(nil), data.Steps...)
+		v.ObjectPlan = &data
+	}
 	if v.Edit != nil {
 		copy := *v.Edit
 		v.Edit = &copy
@@ -208,6 +222,7 @@ func terminal(s string) bool {
 }
 
 type console struct {
+	objectBindings      string           // fixed output variable namespace on this connection, protected by mu
 	sockets             *databaseSockets // physical transports captured at login; immutable after publication
 	manual              bool             // protected by mu
 	manualTx            driver.Tx        // worker-owned on the pinned physical connection
@@ -227,10 +242,12 @@ type console struct {
 	requests            map[string]*execution // protected by session.mu
 	backendID           int64
 	ownedDB             *sql.DB
-	catalogAuditAt      map[string]time.Time // protected by console.mu
+	catalogAuditMu      sync.Mutex
+	catalogAuditAt      map[string]time.Time // protected by catalogAuditMu
 }
 type session struct {
-	editPlans      map[string]*editPlan // protected by mu; bounded, never client-owned SQL
+	objectPlans    map[string]*objectPlan // guarded by mu
+	editPlans      map[string]*editPlan   // protected by mu; bounded, never client-owned SQL
 	exports        map[string]*exportJob
 	exportRequests map[string]*exportJob
 	aiTasks        map[string]*aiTask // protected by mu; bounded and canceled with the session
@@ -277,7 +294,19 @@ func (s *session) viewLocked() SessionView {
 	if d == dialect.Dameng || d == dialect.DB2 {
 		mode = "connection"
 	}
-	return SessionView{s.id, string(d), s.grant.AssetName, s.grant.AccountName, Permissions{p.Copy, p.Paste, p.Upload, p.Download}, s.grant.ExpiresAt, state, supportsActiveCancellation(d), reason, mode}
+	return SessionView{
+		ID:                 s.id,
+		Dialect:            string(d),
+		Asset:              s.grant.AssetName,
+		Account:            s.grant.AccountName,
+		Permissions:        Permissions{p.Copy, p.Paste, p.Upload, p.Download},
+		ExpiresAt:          s.grant.ExpiresAt,
+		State:              state,
+		CanCancel:          supportsActiveCancellation(d),
+		StateReason:        reason,
+		CancellationMode:   mode,
+		ExclusiveExecution: true,
+	}
 }
 func (s *session) emit(kind string, data any) {
 	s.mu.Lock()
