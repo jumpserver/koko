@@ -20,7 +20,9 @@ import (
 	"go.uber.org/zap"
 )
 
-const modelRequestMaxRetries = 2
+// The gateway owns the retry budget and reports every attempt to the panel.
+// Keep both Codex retry loops disabled to avoid replaying tools or output.
+const modelRequestMaxRetries = 5
 
 type ToolObservation struct {
 	ToolCallID string
@@ -45,6 +47,7 @@ type Input struct {
 type Callbacks struct {
 	// This records one harness turn, not individual internal model requests.
 	ModelStarted   func(int, model.Info) error
+	ModelRetrying  func(attempt, maxRetries, status int) error
 	ModelCompleted func(int, model.Result, time.Duration) error
 	MessageDelta   func(string) error
 	CallTool       func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error)
@@ -323,7 +326,7 @@ base_url = %s
 env_key = "KAEL_MODEL_API_KEY"
 wire_api = "responses"
 supports_websockets = false
-request_max_retries = %d
+request_max_retries = 0
 stream_max_retries = 0
 stream_idle_timeout_ms = %d
 [features]
@@ -346,7 +349,7 @@ multi_agent = false
 [memories]
 generate_memories = false
 use_memories = false
-`, baseURL, modelRequestMaxRetries, modelIdleTimeout(config).Milliseconds())
+`, baseURL, modelIdleTimeout(config).Milliseconds())
 	if err = os.WriteFile(filepath.Join(home, "config.toml"), []byte(policy), 0600); err != nil {
 		return nil, false, err
 	}
@@ -369,7 +372,7 @@ use_memories = false
 		dynamic = append(dynamic, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "inputSchema": tool.Parameters, "deferLoading": false})
 	}
 	params := map[string]any{"model": config.Model, "modelProvider": "kael", "cwd": workspace, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never", "environments": []any{}, "dynamicTools": dynamic, "developerInstructions": instructions(input), "config": map[string]any{
-		"model_providers.kael": map[string]any{"name": "Kael", "base_url": upstream.BaseURL(), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": modelRequestMaxRetries, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
+		"model_providers.kael": map[string]any{"name": "Kael", "base_url": upstream.BaseURL(), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": 0, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
 	}}
 	var response struct {
 		Thread struct {
@@ -442,7 +445,7 @@ func (h *Harness) Execute(ctx context.Context, input Input, callbacks Callbacks)
 			session.used = time.Now()
 		}
 	}()
-	release, err := session.upstream.Activate(ctx,
+	release, err := session.upstream.ActivateWithRetries(ctx, modelRequestMaxRetries, callbacks.ModelRetrying,
 		zap.String("subject_id", input.Run.SubjectID), zap.String("org_id", input.Run.OrganizationID),
 		zap.String("conversation_id", input.Run.ConversationID), zap.String("panel_session_id", input.Run.PanelSessionID),
 		zap.String("run_id", input.Run.ID))

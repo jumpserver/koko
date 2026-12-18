@@ -151,6 +151,10 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 	}{
 		{`{"responseTooManyFailedAttempts":{"httpStatusCode":503}}`, "upstream body with private data", "", "responseTooManyFailedAttempts (HTTP 503)", model.ErrorUnavailable},
 		{`"other"`, "unexpected status 502 Bad Gateway: private response, url: private URL", "", "other (HTTP 502)", model.ErrorUnavailable},
+		{`"other"`, `{"error":{"code":"upstream_error","http_status":400,"message":"private data"}}`, "", "invalidRequest (HTTP 400)", model.ErrorInvalidRequest},
+		{`"other"`, "unexpected status 422 Unprocessable Entity", "", "invalidRequest (HTTP 422)", model.ErrorInvalidRequest},
+		{`{"httpConnectionFailed":{"httpStatusCode":429}}`, "", "", "httpConnectionFailed (HTTP 429)", model.ErrorRateLimit},
+		{`"other"`, "unexpected status 504 Gateway Timeout", "", "other (HTTP 504): timeout", model.ErrorTimeout},
 		{`{"httpConnectionFailed":{"httpStatusCode":401}}`, "Bearer secret", "", "httpConnectionFailed (HTTP 401)", model.ErrorAuthentication},
 		{`{"responseStreamDisconnected":{"httpStatusCode":null}}`, "provider URL", "connection reset by peer: private URL", "responseStreamDisconnected: connection reset by peer", model.ErrorUnavailable},
 		{`"contextWindowExceeded"`, "", "", "contextWindowExceeded", model.ErrorContextExceeded},

@@ -81,9 +81,11 @@ Kael 内置的模型网关只在 `127.0.0.1` 随机端口提供 `POST /v1/respon
 - `CHAT_AI_API_TYPE` 默认为 `auto`，也可固定为 `responses` 或 `chat_completions`。
 - 自动模式优先透传 Responses。配置的地址以 `/chat/completions` 结尾或 Provider 明确为 `chat_completions` 时直接使用 Chat。上游返回路由不存在或明确拒绝 Responses 时，网关尝试一次 Chat，转换成功后在该 Codex 会话内复用。若 Responses 接口直接返回标准 Chat 数据，网关就地转换。
 - Chat 路径转换消息、函数工具及回执，将 JSON 或 SSE 回复、工具调用和用量转换为 Responses 格式。需要完整消息历史，不支持依赖 `previous_response_id` 的请求、专有工具或厂商私有推理字段。
-- 鉴权失败、模型不存在、限流、超时或已开始输出时不切换协议。Codex 对可重试的 HTTP 请求最多重试两次，流式响应中断后不重试。
+- 鉴权失败、模型不存在、限流、超时或已开始输出时不切换协议。普通 HTTP 400 和 429 不自动重试。
+- Codex 的请求和流式重试均关闭。智能体使用网关统一重试网络故障和 HTTP 408、500、502、503、504，每次模型请求最多重试 5 次，含首次共 6 次。各次重试前依次等待 0.5、1、2、4、4 秒，取消或达到 Run 时限时停止。终端命令补全不启用此重试。
+- Responses 流仅收到启动事件就断开时按 502 处理，等待输出超时按 504 处理。转发正文、工具或错误事件后不重放流，也不重新执行整个 Run。
 
-网关在 Kael 本地服务日志中按请求记录身份与会话关联、请求 ID、上游协议、模型、状态、耗时和可用的 token 用量。一次自动切换的两次请求共享请求 ID。网关日志不记录密钥、令牌、提示词、回答或工具参数，不新增集中审计存储。
+网关在 Kael 本地服务日志中按请求记录身份与会话关联、请求 ID、上游协议、模型、状态、耗时和可用的 token 用量。一次请求中的协议切换和重试共享请求 ID，`retry_attempt` 标识重试次数。失败时可通过 `error_code`、`error_param` 和 `error_hint` 排查。`error_hint` 仅表示上游错误信息中提到了该字段。网关不记录上游错误原文、密钥、令牌、提示词、回答或工具参数，不新增集中审计存储。
 
 Luna 终端补全调用 `POST /kael/api/v1/command-suggestions`。Kael 为每次补全创建临时网关会话，可用 `COMMAND_SUGGESTION_MODEL` 覆盖默认模型。请求包含 `question`、`environment` 和可选的 `history`（最多六条 user/assistant 消息）。Luna 还传入 `session_id`，供 Core 核对会话归属并匹配命令 ACL。返回数组最多包含三个 `{command, description, risk}` 对象。模型输出上限为 512 tokens，建议处理时限为 8 秒，用户问题经脱敏后进入 kael 审计记录。
 
@@ -191,6 +193,8 @@ HTTP 命令与事件订阅分离，创建 Message/Run 不直接建立响应流�
 DomainEvent 与状态在同一 Store 事务中提交；Event Projector 为指定 Panel 分配独立递增 sequence，生成 PanelDelivery，事务成功后 Bus 才通知订阅者。工具、完整结果、文本增量和审批投递给发起 Panel；可共享的终态消息和脱敏 Run 状态投影给显式打开同一 Conversation 的有效 Panel。
 
 SSE 的 `data` 是完整 PanelDelivery，`event` 为 `delivery.type` 的 dot 名称，`id` 为该 Panel 的十进制 sequence。主要事件包括 `message.delta`、`message.completed`、`run.*`、`model.*`、`tool.call`、`tool.progress`、`tool.completed`、`tool.failed`、`tool.cancel`、`approval.required`、`approval.resolved`。
+
+网关等待重试时，Kael 在当前 Run 和 ModelCall 上发送 `model.retrying`，携带 `attempt`、`max_retries`、`error_code` 和可用的 `http_status`。Luna 原位更新提示，收到正文、工具或结束事件后清除。
 
 重连通过 `after` 或 `Last-Event-ID` 续传；同时传入时必须一致。客户端按 Panel ID 和 sequence 去重，不能将 Conversation 的 DomainEvent seq 当作 SSE cursor。建连时 cursor 过期返回 `410 cursor_expired`；已连接流遇到读取失败或 cursor 失效会关闭，由客户端重新查询状态。heartbeat 每 15 秒发送无 ID 的 SSE comment。
 

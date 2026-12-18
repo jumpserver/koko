@@ -1,12 +1,15 @@
 package modelgateway
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jumpserver/koko/internal/kael/model"
 	"go.uber.org/zap"
@@ -71,12 +74,113 @@ func TestGatewayResponses(t *testing.T) {
 		t.Fatalf("got %d model request logs", len(entries))
 	}
 	fields := entries[0].ContextMap()
-	if fields["run_id"] != "r" || fields["success"] != true || fields["input_tokens"] != int64(7) || fields["output_tokens"] != int64(2) {
+	if fields["run_id"] != "r" || fields["success"] != true || fields["stream_event"] != "response.completed" || fields["input_tokens"] != int64(7) || fields["output_tokens"] != int64(2) {
 		t.Error("incorrect model request metadata")
 	}
 	logged := fmt.Sprint(entries[0].Message, fields)
 	if strings.Contains(logged, s.Token()) || strings.Contains(logged, "upstream-key") || strings.Contains(logged, "private") {
 		t.Error("credential or content logged")
+	}
+}
+
+func TestGatewayReleaseAfterFlush(t *testing.T) {
+	for event, success := range map[string]bool{"response.completed": true, "response.output_item.added": false} {
+		t.Run(event, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, "data: {\"type\":%q}\n\n", event)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer upstream.Close()
+			core, logs := observer.New(zap.InfoLevel)
+			s := gatewaySession(t, zap.New(core), model.Config{BaseURL: upstream.URL})
+			release, err := s.Activate(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.BaseURL()+"/responses", strings.NewReader(gatewayInput))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+s.Token())
+			client := http.Client{Timeout: 3 * time.Second}
+			resp, err := client.Do(req)
+			release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if _, err = io.Copy(io.Discard, resp.Body); err != nil || logs.Len() != 1 || logs.All()[0].ContextMap()["success"] != success {
+				t.Fatalf("unexpected outcome after %s: %v", event, err)
+			}
+		})
+	}
+}
+
+func TestGatewayStreamStartTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	s := gatewaySession(t, nil, model.Config{BaseURL: upstream.URL})
+	s.timeout = 50 * time.Millisecond
+	release, err := s.Activate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !strings.Contains(gatewayPost(t, s, http.StatusGatewayTimeout), "response_start_timeout") {
+		t.Fatal("expected a retryable failure before the first output")
+	}
+}
+
+func TestGatewayCancelRetry(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	s := gatewaySession(t, nil, model.Config{BaseURL: upstream.URL})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release, err := s.ActivateWithRetries(ctx, 5, func(int, int, int) error {
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	gatewayPost(t, s, http.StatusServiceUnavailable)
+	if ctx.Err() == nil || requests.Load() != 1 {
+		t.Fatal("cancelled retry reached the upstream")
+	}
+}
+
+func TestGatewayRejectedRequest(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"private-code","type":"invalid_request_error","param":"input[1].private","message":"invalid tool_call_id: private prompt"}}`)
+	}))
+	defer upstream.Close()
+	core, logs := observer.New(zap.InfoLevel)
+	s := gatewaySession(t, zap.New(core), model.Config{BaseURL: upstream.URL})
+	release, err := s.Activate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	body := gatewayPost(t, s, http.StatusBadRequest)
+	if logs.Len() != 1 || !strings.Contains(body, `"http_status":400`) {
+		t.Fatal("expected one rejected request with its HTTP status")
+	}
+	fields := logs.All()[0].ContextMap()
+	if fields["error_code"] != "invalid_request_error" || fields["error_param"] != "input" || fields["error_hint"] != "tool_call_id" ||
+		strings.Contains(fmt.Sprint(body, fields), "private") {
+		t.Fatal("incorrect or unsafe upstream diagnostics")
 	}
 }
 

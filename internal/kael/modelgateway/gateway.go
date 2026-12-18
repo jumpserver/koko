@@ -53,6 +53,7 @@ type Session struct {
 	key     string
 	model   string
 	client  *http.Client
+	timeout time.Duration
 }
 
 type binding struct {
@@ -60,6 +61,8 @@ type binding struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	logger  *zap.Logger
+	retries int
+	onRetry func(attempt, maxRetries, status int) error
 }
 
 func New(logger *zap.Logger) (*Gateway, error) {
@@ -154,7 +157,10 @@ func (g *Gateway) NewSession(cfg model.Config) (*Session, error) {
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	session := &Session{gateway: g, token: rand.Text(), base: base, auto: apiType == Auto, key: cfg.APIKey, model: cfg.Model, client: client}
+	session := &Session{
+		gateway: g, token: rand.Text(), base: base, auto: apiType == Auto,
+		key: cfg.APIKey, model: cfg.Model, client: client, timeout: transport.ResponseHeaderTimeout,
+	}
 	session.chat.Store(apiType == ChatCompletions)
 	return session, nil
 }
@@ -165,6 +171,11 @@ func (s *Session) Token() string   { return s.token }
 // Activate binds the process credential to the current run. A reused process
 // has at most one active turn. Release also cancels requests still in flight.
 func (s *Session) Activate(ctx context.Context, fields ...zap.Field) (release func(), err error) {
+	return s.ActivateWithRetries(ctx, 0, nil, fields...)
+}
+
+// ActivateWithRetries scopes the retry budget and progress callback to one run.
+func (s *Session) ActivateWithRetries(ctx context.Context, retries int, onRetry func(int, int, int) error, fields ...zap.Field) (release func(), err error) {
 	g := s.gateway
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -172,7 +183,7 @@ func (s *Session) Activate(ctx context.Context, fields ...zap.Field) (release fu
 		return nil, errors.New("model session already active")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	b := &binding{s, ctx, cancel, g.logger.With(fields...)}
+	b := &binding{session: s, ctx: ctx, cancel: cancel, logger: g.logger.With(fields...), retries: retries, onRetry: onRetry}
 	g.active[s.token] = b
 	return func() {
 		g.mu.Lock()
@@ -230,27 +241,61 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Stream bool
 	}
 	if json.Unmarshal(body, &params) != nil || params.Model != b.session.model {
-		http.Error(out, "invalid model request", http.StatusBadRequest)
+		out.writeError(http.StatusBadRequest, "invalid_request_error")
 		return
 	}
 	out.stream = params.Stream
-	if protocol == Responses {
-		if !b.session.forward(ctx, out, body, r.Header, Responses) {
-			return
+	converted := false
+	for {
+		if protocol == ChatCompletions && !converted {
+			body, err = chatRequest(body)
+			if err != nil {
+				out.writeError(http.StatusBadRequest, "unsupported_chat_input")
+				return
+			}
+			converted = true
 		}
-		// Only a definitive endpoint rejection can reach this point. No
-		// headers, stream bytes or tool events have been sent to Codex.
-		out.log(b.logger, id, Responses, b.session.model, time.Since(start))
-		out.status = 0
+		fallback := b.session.forward(ctx, out, body, r.Header, protocol)
+		if out.errorCode == "" {
+			return // The response has already been delivered. Never replay it.
+		}
+		elapsed := time.Since(start)
+		attempt := out.attempt
+		if !fallback {
+			attempt++
+			if !b.waitRetry(ctx, attempt, out.status) {
+				out.writeError(out.status, out.errorCode)
+				return
+			}
+		}
+		out.log(b.logger, id, protocol, b.session.model, elapsed)
+		if fallback {
+			protocol = ChatCompletions
+		}
+		clear(w.Header())
+		out = &responseWriter{ResponseWriter: w, stream: params.Stream, attempt: attempt}
 		start = time.Now()
-		protocol = ChatCompletions
 	}
-	body, err = chatRequest(body)
-	if err != nil {
-		http.Error(out, "unsupported Chat Completions request", http.StatusBadRequest)
-		return
+}
+
+func (b *binding) waitRetry(ctx context.Context, attempt, status int) bool {
+	if attempt > b.retries || ctx.Err() != nil {
+		return false
 	}
-	b.session.forward(ctx, out, body, r.Header, ChatCompletions)
+	switch status {
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
+		return false
+	}
+	if b.onRetry != nil && b.onRetry(attempt, b.retries, status) != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(500 * time.Millisecond << min(attempt-1, 3)):
+		return ctx.Err() == nil
+	}
 }
 
 // forward returns true only when auto detection should try Chat Completions.
@@ -278,13 +323,23 @@ func (s *Session) forward(ctx context.Context, w *responseWriter, body []byte, h
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		http.Error(w, "model upstream unavailable", http.StatusBadGateway)
+		var certErr *tls.CertificateVerificationError
+		if errors.As(err, &certErr) {
+			http.Error(w, "model certificate verification failed", http.StatusBadGateway)
+			return false
+		}
+		w.status, w.errorCode = http.StatusBadGateway, "upstream_unavailable"
+		if errors.Is(err, context.DeadlineExceeded) {
+			w.status, w.errorCode = http.StatusGatewayTimeout, "upstream_timeout"
+		}
 		return false
 	}
 	defer resp.Body.Close()
 	var failure struct {
 		Error struct {
 			Code    string
+			Type    string
+			Param   string
 			Message string
 		}
 	}
@@ -297,32 +352,55 @@ func (s *Session) forward(ctx context.Context, w *responseWriter, body []byte, h
 		}
 		if s.auto && protocol == Responses && unsupportedEndpoint(resp.StatusCode, failure.Error.Code, failure.Error.Message) {
 			w.status = resp.StatusCode
+			w.errorCode = "unsupported_endpoint"
 			return true
 		}
 	}
-	for _, name := range []string{"X-Request-Id", "Retry-After", "X-Codex-Turn-State"} {
+	for _, name := range []string{"X-Request-Id", "Retry-After"} {
 		if v := resp.Header.Get(name); v != "" {
 			w.Header().Set(name, v)
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		// Keep status-based retry behavior and the context-limit diagnostic.
-		// Provider error bodies may echo headers, prompts or credentials.
-		code := "upstream_error"
-		if failure.Error.Code == "context_length_exceeded" {
-			code = failure.Error.Code
+		// Only retain known diagnostics. Provider bodies may echo credentials,
+		// prompts or tool arguments, even in the code and parameter fields.
+		switch param, _, _ := strings.Cut(failure.Error.Param, "["); param {
+		case "input", "messages", "model", "tools", "tool_choice", "reasoning", "previous_response_id":
+			w.errorParam = param
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":"model upstream error"}}`, code)
+		// Compatible providers often mention the field only in the message.
+		// A match is a diagnostic hint, never grounds for replaying a 400.
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+			message := strings.ToLower(failure.Error.Message)
+			for _, hint := range []string{"reasoning_content", "function_call_output", "tool_call_id", "parallel_tool_calls", "tool_calls", "previous_response_id", "encrypted_content"} {
+				if strings.Contains(message, hint) {
+					w.errorHint = hint
+					break
+				}
+			}
+		}
+		w.status, w.errorCode = resp.StatusCode, upstreamErrorCode(failure.Error.Code, failure.Error.Type)
 		return false
 	}
 	var input io.Reader = resp.Body
 	chat := protocol == ChatCompletions
-	if s.auto && !chat {
-		// Some compatible endpoints accept Responses input but return Chat
-		// output. Convert that reply in place without resending the prompt.
-		input, chat = detectChat(resp.Body, w.stream)
+	if !chat && (s.auto || w.stream) {
+		// Codex's stream idle timeout only applies after we send headers.
+		timer := time.AfterFunc(s.timeout, func() { _ = resp.Body.Close() })
+		var isChat bool
+		input, isChat = inspectResponse(resp.Body, w.stream)
+		if !timer.Stop() {
+			w.status, w.errorCode = http.StatusGatewayTimeout, "response_start_timeout"
+			return false
+		}
+		if input == nil {
+			w.status, w.errorCode = http.StatusBadGateway, "stream_interrupted"
+			return false
+		}
+		chat = s.auto && isChat
+	}
+	if state := resp.Header.Get("X-Codex-Turn-State"); state != "" {
+		w.Header().Set("X-Codex-Turn-State", state)
 	}
 	if chat {
 		w.converted = true
@@ -333,45 +411,91 @@ func (s *Session) forward(ctx context.Context, w *responseWriter, body []byte, h
 	} else {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		_, err = io.Copy(w, input)
+		// Codex may close the stream immediately after the final event, while
+		// the gateway is still reading the upstream connection.
+		if w.terminal == "response.completed" && errors.Is(err, context.Canceled) {
+			err = nil
+		}
 	}
 	if err != nil || w.status == 0 {
 		w.failed = true
-		if w.status == 0 {
+		if w.status == 0 && errors.Is(err, io.ErrUnexpectedEOF) {
+			w.status, w.errorCode = http.StatusBadGateway, "stream_interrupted"
+		} else if w.status == 0 {
 			http.Error(w, "invalid model response", http.StatusBadGateway)
 		}
 	}
 	return false
 }
 
-// Look at the first SSE data line or a small non-streamed response. Replay
-// every byte, including the first event, through the selected decoder.
-func detectChat(body io.Reader, stream bool) (io.Reader, bool) {
-	r := bufio.NewReaderSize(body, 64<<10)
-	var data []byte
-	var input io.Reader = r
-	if stream {
-		var prefix bytes.Buffer
-		for prefix.Len() < r.Size() {
-			line, err := r.ReadSlice('\n')
-			prefix.Write(line)
-			if bytes.HasPrefix(line, []byte("data:")) {
-				data = line[len("data:"):]
-				break
-			}
-			if err != nil || bytes.HasPrefix(line, []byte("event: response.")) {
-				break
-			}
+func upstreamErrorCode(code, kind string) string {
+	for _, value := range []string{code, kind} {
+		switch value {
+		case "context_length_exceeded", "model_not_found", "invalid_request_error",
+			"invalid_value", "missing_required_parameter", "unsupported_parameter",
+			"unsupported_value", "invalid_tool_call", "invalid_function_parameters",
+			"invalid_api_key", "rate_limit_exceeded", "insufficient_quota":
+			return value
 		}
-		input = io.MultiReader(&prefix, r)
-	} else {
-		data, _ = r.Peek(r.Size())
 	}
-	var head struct {
+	return "upstream_error"
+}
+
+func (w *responseWriter) writeError(status int, code string) {
+	// For HTTP 400 Codex may only pass the JSON body to turn/completed.
+	w.errorCode = code
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"http_status":%d,"message":"model request failed"}}`, code, status)
+}
+
+// Hold only the bounded SSE startup events. A disconnect here can use the
+// HTTP retry budget. Once output, a tool or an error starts, relay it verbatim.
+func inspectResponse(body io.Reader, stream bool) (io.Reader, bool) {
+	r := bufio.NewReaderSize(body, 64<<10)
+	type header struct {
+		Type    string
 		Object  string
 		Choices json.RawMessage
 	}
-	chat := json.Unmarshal(data, &head) == nil && (head.Object == "chat.completion" || head.Object == "chat.completion.chunk" || len(head.Choices) > 0)
-	return input, chat
+	isChat := func(h header) bool {
+		return h.Object == "chat.completion" || h.Object == "chat.completion.chunk" || len(h.Choices) > 0
+	}
+	if !stream {
+		data, _ := r.Peek(r.Size())
+		var h header
+		return r, json.Unmarshal(data, &h) == nil && isChat(h)
+	}
+	var prefix bytes.Buffer
+	var chat bool
+	for prefix.Len() < r.Size() {
+		line, err := r.ReadSlice('\n')
+		prefix.Write(line)
+		line = bytes.TrimSpace(line)
+		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			var h header
+			if json.Unmarshal(data, &h) != nil {
+				break
+			}
+			chat = isChat(h)
+			if chat || (h.Type != "response.created" && h.Type != "response.in_progress") {
+				break
+			}
+		} else if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			if kind := string(bytes.TrimSpace(name)); kind != "response.created" && kind != "response.in_progress" {
+				break
+			}
+		} else if len(line) != 0 && line[0] != ':' {
+			break
+		}
+		if err != nil {
+			if err == bufio.ErrBufferFull {
+				break
+			}
+			return nil, false
+		}
+	}
+	return io.MultiReader(&prefix, r), chat
 }
 
 func unsupportedEndpoint(status int, code, message string) bool {

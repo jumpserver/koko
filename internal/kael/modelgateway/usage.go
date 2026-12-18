@@ -13,14 +13,18 @@ import (
 // prompts, model output, tool arguments, keys, or upstream error bodies.
 type responseWriter struct {
 	http.ResponseWriter
-	status    int
-	stream    bool
-	converted bool
-	failed    bool
-	finished  bool
-	pending   []byte
-	oversized bool
-	usage     *tokenUsage
+	status     int
+	attempt    int
+	stream     bool
+	converted  bool
+	failed     bool
+	terminal   string
+	errorCode  string
+	errorParam string
+	errorHint  string
+	pending    []byte
+	oversized  bool
+	usage      *tokenUsage
 }
 
 type tokenUsage struct {
@@ -44,15 +48,13 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	n, err := w.ResponseWriter.Write(p)
-	if w.status == http.StatusOK {
-		if w.stream {
-			if err == nil {
-				err = http.NewResponseController(w.ResponseWriter).Flush()
-			}
-			w.observeStream(p[:n])
-		} else {
-			w.appendData(p[:n])
-		}
+	if err != nil || w.status != http.StatusOK {
+		return n, err
+	}
+	if !w.stream {
+		w.appendData(p[:n])
+	} else if err = http.NewResponseController(w.ResponseWriter).Flush(); err == nil {
+		w.observeStream(p[:n])
 	}
 	return n, err
 }
@@ -101,10 +103,11 @@ func (w *responseWriter) observeEvent() {
 	}
 	switch event.Type {
 	case "response.completed", "response.incomplete", "response.failed":
-		w.finished = true
+		w.terminal = event.Type
 		w.failed = w.failed || event.Type != "response.completed"
 		w.usage = event.Response.Usage
 	case "error":
+		w.terminal = event.Type
 		w.failed = true
 	}
 }
@@ -124,7 +127,22 @@ func (w *responseWriter) log(logger *zap.Logger, id, protocol, model string, ela
 		zap.String("request_id", id), zap.String("api_type", protocol), zap.String("model", model),
 		zap.Int("status", w.status), zap.Int64("duration_ms", elapsed.Milliseconds()),
 		zap.Bool("stream", w.stream), zap.Bool("chat_converted", w.converted),
-		zap.Bool("success", w.status == http.StatusOK && !w.failed && (!w.stream || w.finished)),
+		zap.Bool("success", w.status == http.StatusOK && !w.failed && (!w.stream || w.terminal == "response.completed")),
+	}
+	if w.terminal != "" {
+		fields = append(fields, zap.String("stream_event", w.terminal))
+	}
+	if w.attempt > 0 {
+		fields = append(fields, zap.Int("retry_attempt", w.attempt))
+	}
+	if w.errorCode != "" {
+		fields = append(fields, zap.String("error_code", w.errorCode))
+	}
+	if w.errorParam != "" {
+		fields = append(fields, zap.String("error_param", w.errorParam))
+	}
+	if w.errorHint != "" {
+		fields = append(fields, zap.String("error_hint", w.errorHint))
 	}
 	if u := w.usage; u != nil {
 		fields = append(fields, zap.Int64("input_tokens", u.Input), zap.Int64("output_tokens", u.Output),

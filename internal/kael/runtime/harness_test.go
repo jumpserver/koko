@@ -112,8 +112,14 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		mu.Lock()
 		if requests == 1 && failedFollowups < 2 {
 			failedFollowups++
+			attempt := failedFollowups
 			mu.Unlock()
-			w.WriteHeader(http.StatusServiceUnavailable)
+			if attempt == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+			}
 			return
 		}
 		requests++
@@ -288,8 +294,10 @@ func TestCodexModelFailureRetries(t *testing.T) {
 		name             string
 		status, requests int
 	}{
-		{"persistent 503", http.StatusServiceUnavailable, 3},
-		{"interrupted stream", http.StatusOK, 1},
+		{"persistent 503", http.StatusServiceUnavailable, 1 + modelRequestMaxRetries},
+		{"rejected request", http.StatusBadRequest, 1},
+		{"rate limited", http.StatusTooManyRequests, 1},
+		{"interrupted after output", http.StatusOK, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -305,22 +313,37 @@ func TestCodexModelFailureRetries(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+				fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
 			}))
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			harness := fixtureHarness(t, ctx, binary, server.URL, "auto")
 			input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
-			_, err := harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+			callbacks := callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
 				t.Fatal("unexpected tool execution")
 				return ToolObservation{}, nil
-			}))
+			})
+			var progress atomic.Int32
+			callbacks.ModelRetrying = func(attempt, maxRetries, status int) error {
+				if attempt != int(progress.Add(1)) || maxRetries != 5 || status != tc.status {
+					t.Errorf("unexpected retry %d/%d, status %d", attempt, maxRetries, status)
+				}
+				return nil
+			}
+			_, err := harness.Execute(ctx, input, callbacks)
+			if int(progress.Load()) != tc.requests-1 {
+				t.Fatalf("expected %d retries, got %d", tc.requests-1, progress.Load())
+			}
 			var providerErr *model.ProviderError
 			if !errors.As(err, &providerErr) || int(requests.Load()) != tc.requests || strings.Contains(err.Error(), "private provider response") {
 				t.Fatalf("requests=%d want=%d, error=%v", requests.Load(), tc.requests, err)
 			}
-			if tc.status == http.StatusServiceUnavailable && providerErr.Status != tc.status {
+			if tc.status != http.StatusOK && providerErr.Status != tc.status {
 				t.Fatalf("missing upstream HTTP status in %v", err)
+			}
+			if tc.status == http.StatusBadRequest && providerErr.Kind != model.ErrorInvalidRequest {
+				t.Fatalf("unexpected provider error kind %s", providerErr.Kind)
 			}
 		})
 	}
