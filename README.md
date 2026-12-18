@@ -16,6 +16,12 @@ Koko is implemented using Golang, and the name comes from a Dota hero [Kunkka](h
 - Web File Management
 - [Agent MCP setup, common client configuration and troubleshooting (Chinese)](./docs/agent-mcp.md#用户接入与操作流程)
 
+## SSH and SFTP behind a TCP proxy
+
+Set the `TRUSTED_PROXY_CIDRS` environment variable to the comma-separated IPv4 or IPv6 CIDRs of the proxies that connect directly to KoKo. Use a `/32` or `/128` for a single address. SSH and SFTP accept optional PROXY v1 and v2 headers from those peers and reject headers from other peers. Direct connections without a header still work from any address.
+
+If the variable is unset or blank, SSH and SFTP retain their legacy behavior and accept headers from any peer. Set the ranges explicitly when relying on client IPs for access control or audit. The Web proxy shares these ranges, accepts only PROXY v1 TCP headers, and leaves header processing disabled when the variable is empty.
+
 ## Chen database workspace
 
 Koko serves Luna's SQL workspace at `/koko/chen/api/v1/` using HTTP and SSE. Route this prefix to the Koko HTTP listener, disable proxy response buffering, and route each session back to its owning instance. The proxy must replace client-supplied `X-Forwarded-For`. Koko uses its own Core credentials for authorization, approvals and audit. Persist `CHEN_STATE_DIR` (default `data/chen`) per instance. When replacing an existing Chen server, drain its managed sessions and pending audits before stopping the old service.

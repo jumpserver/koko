@@ -16,6 +16,12 @@ Koko 使用 Golang 来实现，名字来自 Dota 英雄 [Kunkka](https://www.dot
 - web文件管理
 - [Agent MCP 接入、常用客户端配置与排障](./docs/agent-mcp.md#用户接入与操作流程)
 
+## 通过 TCP 代理接入 SSH 和 SFTP
+
+将环境变量 `TRUSTED_PROXY_CIDRS` 设为直接连接 KoKo 的代理所在的 IPv4 或 IPv6 网段，多个网段用逗号分隔。只信任单个地址时使用 `/32` 或 `/128`。SSH 和 SFTP 接受这些来源发送的 PROXY v1 和 v2 头，拒绝其他来源携带 PROXY 头的连接。未携带该头的客户端仍可正常直连。
+
+未设置或留空时，SSH 和 SFTP 保留原有行为，接受任意来源的 PROXY 头。若访问控制或审计依赖客户端 IP，请显式指定可信网段。Web 代理共用这份配置，只接受 PROXY v1 TCP 头，留空时不解析 PROXY 头。
+
 ## Chen 数据库工作台
 
 Koko 在自己的 HTTP 端口通过 `/koko/chen/api/v1/` 提供 Luna 数据库工作台。代理需要关闭 SSE 响应缓冲，覆盖客户端传入的 `X-Forwarded-For`，并将同一会话的后续请求转发到创建它的实例。数据库会话、审批与审计使用 Koko 的 Core 身份。每个 Koko 实例单独持久化 `CHEN_STATE_DIR`，默认目录为 `data/chen`。替换原 Chen 部署时，先让原服务完成已有会话和待传审计，再停止服务。
