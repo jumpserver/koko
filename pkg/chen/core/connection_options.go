@@ -9,6 +9,7 @@ import (
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/jumpserver/koko/pkg/chen/mongoservice"
 )
 
 func managedConnectionConfig(token model.ConnectToken) (ConnectionConfig, error) {
@@ -23,13 +24,33 @@ func managedConnectionConfig(token model.ConnectToken) (ConnectionConfig, error)
 		protocol = "oceanbase"
 		tenant, _ = settings["tenant_mode"].(string)
 	}
-	d, err := dialect.Parse(protocol, tenant)
+	d, err := dialect.ParseProtocol(protocol, tenant)
 	if err != nil {
 		return ConnectionConfig{}, err
 	}
 	c := dbconn.FromToken(token)
 	c.Dialect = string(d)
 	switch d {
+	case dialect.MongoDB:
+		method := token.ConnectMethod
+		if method.Component != "chen" || method.Type != "web" || method.Value != "web_gui" {
+			return ConnectionConfig{}, errors.New("workbench_method_required")
+		}
+		for name, target := range map[string]*string{
+			"auth_source":        &c.MongoAuthSource,
+			"connection_options": &c.MongoConnectionOptions,
+		} {
+			if raw, exists := settings[name]; exists {
+				value, ok := raw.(string)
+				if !ok {
+					return ConnectionConfig{}, mongoservice.ConfigError("MongoDB " + name + " must be a string")
+				}
+				*target = value
+			}
+		}
+		if err := mongoservice.ValidateConfig(c); err != nil {
+			return ConnectionConfig{}, err
+		}
 	case dialect.ClickHouse:
 		if value, configured := settings["transport"]; configured {
 			transport, _ := value.(string)

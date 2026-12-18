@@ -52,7 +52,7 @@ func (v *Server) beginCatalog(w http.ResponseWriter, r *http.Request, operation 
 // AI editor metadata uses its existing console connection. Database/root
 // contexts use the same independently authorized pool as the resource tree.
 func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, operation string, editor *aiEditorContext) *catalogRequest {
-	s := v.auth(w, r, false)
+	s := v.requireSQLSession(w, r)
 	if s == nil {
 		return nil
 	}

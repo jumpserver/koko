@@ -166,6 +166,9 @@ func compileMaskers(rules []model.DataMaskingRule) (masking.Policy, error) {
 	return masking.Compile(input)
 }
 
+// HasDataMasking reports whether the active grant has a masking policy.
+func (g *Grant) HasDataMasking() bool { return g.maskers.Enabled() }
+
 // The WebGUI owns its fallback for missing provenance and non-scalar values.
 func (p *CoreProvider) Mask(g *Grant, column, label string, value any) (any, bool) {
 	if g == nil {
