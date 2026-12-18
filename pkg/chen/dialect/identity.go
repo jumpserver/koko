@@ -12,23 +12,24 @@ import (
 type ID = shared.ID
 
 const (
-	MySQL           = shared.MySQL
-	MariaDB         = shared.MariaDB
-	PostgreSQL      = shared.PostgreSQL
-	SQLServer       = shared.SQLServer
-	Oracle          = shared.Oracle
-	Dameng          = shared.Dameng
-	ClickHouse      = shared.ClickHouse
-	OceanBaseMySQL  = shared.OceanBaseMySQL
-	OceanBaseOracle = shared.OceanBaseOracle
-	DB2             = shared.DB2
+	MySQL              = shared.MySQL
+	MariaDB            = shared.MariaDB
+	PostgreSQL         = shared.PostgreSQL
+	SQLServer          = shared.SQLServer
+	Oracle             = shared.Oracle
+	Dameng             = shared.Dameng
+	ClickHouse         = shared.ClickHouse
+	OceanBaseMySQL     = shared.OceanBaseMySQL
+	OceanBaseOracle    = shared.OceanBaseOracle
+	DB2                = shared.DB2
+	MongoDB         ID = "mongodb"
 )
 
 const oceanBaseProtocol = "oceanbase"
 
 var supported = [...]ID{MySQL, MariaDB, PostgreSQL, SQLServer, Oracle, Dameng, ClickHouse, OceanBaseMySQL, OceanBaseOracle, DB2}
 
-// SupportedProtocols returns the advertised protocol names in API order.
+// SupportedProtocols returns the SQL workspace protocol names in API order.
 func SupportedProtocols() []string {
 	protocols := make([]string, 0, len(supported)+1)
 	for _, d := range supported {
@@ -38,6 +39,14 @@ func SupportedProtocols() []string {
 		protocols = append(protocols, string(d))
 	}
 	return protocols
+}
+
+// ParseProtocol resolves a workbench connection, including non-SQL backends.
+func ParseProtocol(protocol, tenantMode string) (ID, error) {
+	if strings.EqualFold(strings.TrimSpace(protocol), string(MongoDB)) && strings.TrimSpace(tenantMode) == "" {
+		return MongoDB, nil
+	}
+	return Parse(protocol, tenantMode)
 }
 
 // Parse resolves configured protocols and aliases to their canonical dialect.

@@ -33,7 +33,7 @@ func aiManifest(s *session) aiFrame {
 	return aiFrame{"mcp.manifest", 1, s.id, data}
 }
 func (v *Server) aiManifestHTTP(w http.ResponseWriter, r *http.Request) {
-	s := v.auth(w, r, false)
+	s := v.requireSQLSession(w, r)
 	if s == nil {
 		return
 	}

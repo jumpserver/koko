@@ -69,7 +69,7 @@ func aiRequestID(raw json.RawMessage) (string, error) {
 	return id, nil
 }
 func (v *Server) aiMessages(w http.ResponseWriter, r *http.Request) {
-	s := v.auth(w, r, false)
+	s := v.requireSQLSession(w, r)
 	if s == nil {
 		return
 	}

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlanalysis"
@@ -47,9 +49,11 @@ type Permissions struct {
 	Download bool `json:"can_download"`
 }
 type SessionView struct {
+	DocumentOperations []string    `json:"document_operations,omitempty"`
 	ExclusiveExecution bool        `json:"exclusive_execution,omitempty"`
 	ID                 string      `json:"id"`
 	Dialect            string      `json:"dialect"`
+	DataModel          string      `json:"data_model"`
 	Asset              string      `json:"asset"`
 	Account            string      `json:"account"`
 	Permissions        Permissions `json:"permissions"`
@@ -246,8 +250,10 @@ type console struct {
 	catalogAuditAt      map[string]time.Time // protected by catalogAuditMu
 }
 type session struct {
-	objectPlans    map[string]*objectPlan // guarded by mu
-	editPlans      map[string]*editPlan   // protected by mu; bounded, never client-owned SQL
+	mongoWrites    map[string]*mongoWriteReceipt // recent write outcomes, protected by mu
+	mongoRequests  map[string]context.CancelFunc // bounded, protected by mu; canceled by session controls
+	objectPlans    map[string]*objectPlan        // guarded by mu
+	editPlans      map[string]*editPlan          // protected by mu; bounded, never client-owned SQL
 	exports        map[string]*exportJob
 	exportRequests map[string]*exportJob
 	aiTasks        map[string]*aiTask // protected by mu; bounded and canceled with the session
@@ -257,6 +263,7 @@ type session struct {
 	id             string
 	grant          *core.Grant
 	db             *sql.DB
+	mongo          *mongo.Client
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
@@ -294,7 +301,19 @@ func (s *session) viewLocked() SessionView {
 	if d == dialect.Dameng || d == dialect.DB2 {
 		mode = "connection"
 	}
+	var operations []string
+	canCancel := supportsActiveCancellation(d)
+	model := "relational"
+	if d == dialect.MongoDB {
+		model = "document"
+		if s.mongo != nil {
+			operations = mongoOperations(s.grant.HasDataMasking())
+			canCancel, mode = true, "request"
+		}
+	}
 	return SessionView{
+		DataModel:          model,
+		DocumentOperations: operations,
 		ID:                 s.id,
 		Dialect:            string(d),
 		Asset:              s.grant.AssetName,
@@ -302,10 +321,10 @@ func (s *session) viewLocked() SessionView {
 		Permissions:        Permissions{p.Copy, p.Paste, p.Upload, p.Download},
 		ExpiresAt:          s.grant.ExpiresAt,
 		State:              state,
-		CanCancel:          supportsActiveCancellation(d),
+		CanCancel:          canCancel,
 		StateReason:        reason,
 		CancellationMode:   mode,
-		ExclusiveExecution: true,
+		ExclusiveExecution: d != dialect.MongoDB,
 	}
 }
 func (s *session) emit(kind string, data any) {
@@ -346,6 +365,7 @@ type creation struct {
 	expiresAt time.Time
 }
 type Server struct {
+	mongoSlots    chan struct{} // bound concurrent document operations across sessions
 	exportDir     string
 	exportLock    *os.File
 	exportInitErr error
