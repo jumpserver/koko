@@ -54,17 +54,21 @@ func Forward(ctx context.Context, client *gossh.Client, session *gossh.Session, 
 	if opts.VideoPath != "" {
 		payload.ScreenNumber = 0 // the nested display has one screen
 	}
-	// A stuck channel request cannot be canceled independently in x/crypto.
-	// This transport belongs only to the current asset session.
-	timeout := time.AfterFunc(15*time.Second, func() { _ = client.Close() })
+	// Luna requests X11 automatically. Send it before the PTY without waiting
+	// for an acknowledgement from assets that ignore X11. Native -X/-Y
+	// requests still need a reply so we can report an explicit refusal.
+	wantReply := request.web == nil
+	if wantReply {
+		timeout := time.AfterFunc(15*time.Second, func() { _ = client.Close() })
+		defer timeout.Stop()
+	}
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
-	ok, err := session.SendRequest("x11-req", true, gossh.Marshal(payload))
-	timeout.Stop()
+	ok, err := session.SendRequest("x11-req", wantReply, gossh.Marshal(payload))
 	stop()
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if wantReply && !ok {
 		return nil, errors.New("asset refused X11 forwarding")
 	}
 	incoming := client.HandleChannelOpen("x11")

@@ -17,12 +17,12 @@ func check(t *testing.T, err error) {
 	}
 }
 
-func testServer(t *testing.T) (func() *gossh.Client, <-chan ssh.Context) {
+func testServer(t *testing.T, handler ssh.ChannelHandler) (func() *gossh.Client, <-chan ssh.Context) {
 	t.Helper()
 	sessions := make(chan ssh.Context, 2)
 	server := &ssh.Server{
 		MaxTimeout:      20 * time.Second,
-		ChannelHandlers: map[string]ssh.ChannelHandler{"session": SessionHandler},
+		ChannelHandlers: map[string]ssh.ChannelHandler{"session": handler},
 		Handler: func(s ssh.Session) {
 			sessions <- s.Context()
 			<-s.Context().Done()
@@ -51,7 +51,7 @@ func testServer(t *testing.T) (func() *gossh.Client, <-chan ssh.Context) {
 }
 
 func TestSessionRequest(t *testing.T) {
-	dial, sessions := testServer(t)
+	dial, sessions := testServer(t, SessionHandler)
 	client := dial()
 	first, err := client.NewSession()
 	check(t, err)

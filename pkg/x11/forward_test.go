@@ -19,7 +19,7 @@ var origin = gossh.Marshal(struct {
 // Use separate SSH transports for the user's terminal and the asset.
 func x11Pair(t *testing.T, req Request, web *Web, opts Options) (*gossh.ServerConn, *Request, <-chan gossh.NewChannel, func()) {
 	t.Helper()
-	dial, sessions := testServer(t)
+	dial, sessions := testServer(t, SessionHandler)
 	ctx := t.Context()
 	var incoming <-chan gossh.NewChannel
 	if web != nil {
@@ -98,6 +98,33 @@ func TestForward(t *testing.T) {
 	if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, clientSetup) {
 		t.Fatalf("X11 setup did not round trip with the client's cookie: %v", err)
 	}
+}
+
+func TestWebShellWithoutX11Reply(t *testing.T) {
+	dial, _ := testServer(t, func(_ *ssh.Server, _ *gossh.ServerConn, ch gossh.NewChannel, _ ssh.Context) {
+		conn, requests, err := ch.Accept()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		// Ignore X11 but accept a normal interactive shell on the same channel.
+		if req := <-requests; req == nil || req.Type != "x11-req" || req.WantReply {
+			t.Error("expected a no-reply X11 request before the PTY")
+			return
+		}
+		for req := range requests {
+			_ = req.Reply(req.Type == "pty-req" || req.Type == "shell", nil)
+		}
+	})
+	client := dial()
+	session, err := client.NewSession()
+	check(t, err)
+	stop, err := Forward(WithWeb(t.Context(), &Web{}), client, session, Options{})
+	check(t, err)
+	defer stop()
+	check(t, session.RequestPty("xterm", 24, 80, nil))
+	check(t, session.Shell())
 }
 
 func TestClientInputPause(t *testing.T) {
