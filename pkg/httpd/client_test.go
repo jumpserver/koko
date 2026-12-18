@@ -269,3 +269,29 @@ func TestDatabaseOutputBufferOwnsQueuedFrames(t *testing.T) {
 		t.Fatalf("queued output was overwritten: %q", first.Raw)
 	}
 }
+
+func TestTerminalX11Envelope(t *testing.T) {
+	ws := &UserWebsocket{envelopeProtocol: true, wsParams: &WsRequestParams{}, ConnectToken: &model.ConnectToken{Protocol: model.ProtocolSSH}}
+	handler := &tty{ws: ws}
+	if !handler.supportsX11() {
+		t.Fatal("missing X11 capability on SSH terminal")
+	}
+	for _, target := range []string{TargetTypeMonitor, TargetTypeShare} {
+		ws.wsParams.TargetType = target
+		if handler.supportsX11() {
+			t.Fatal("X11 available to non-owner")
+		}
+	}
+	raw, err := encodeMessageEnvelope(&Message{Type: TerminalX11, TerminalId: 7, Raw: []byte("rfb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := parseEnvelope(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := decodeEnvelopeMessage(frame)
+	if err != nil || msg.Type != TerminalX11 || msg.TerminalId != 7 || string(msg.Raw) != "rfb" {
+		t.Fatalf("unexpected X11 frame: %v %v", msg, err)
+	}
+}

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+
+	"github.com/jumpserver/koko/pkg/logger"
 )
 
 // SessionLabels accompany an offline replay, which has no access to Core.
@@ -49,6 +51,7 @@ type Manifest struct {
 
 type Part struct {
 	Name     string `json:"name"`
+	Track    string `json:"track,omitempty"`
 	Start    int64  `json:"start"`
 	End      int64  `json:"end"`
 	Duration int64  `json:"duration"`
@@ -58,13 +61,14 @@ type Part struct {
 func (m *Manifest) Filename() string { return m.ID + ".replay.json" }
 
 func (m *Manifest) PartName() string {
-	if m.Type == "asciicast" {
-		return m.ID + ".0.part.cast.gz"
+	if m.Type == "mp4" {
+		return m.ID + ".0.part.mp4"
 	}
-	return m.ID + ".0.part.mp4"
+	return m.ID + ".0.part.cast.gz"
 }
 
-// Commit publishes the V5 manifest for one complete recording.
+// Commit publishes a V5 recording, including a completed X11 capture alongside
+// the terminal cast when present. Both parts share the same session clock.
 func (m *Manifest) Commit(dir string, durationMS int64) error {
 	name := m.PartName()
 	info, err := os.Stat(filepath.Join(dir, name))
@@ -72,7 +76,32 @@ func (m *Manifest) Commit(dir string, durationMS int64) error {
 		return err
 	}
 	m.Files = []Part{{Name: name, End: durationMS, Duration: durationMS, Size: info.Size()}}
-	m.DateEnd = m.DateStart.Add(time.Duration(durationMS) * time.Millisecond)
+	if m.Type == "asciicast" {
+		m.Files[0].Track = "terminal"
+		video, start, err := x11Part(dir)
+		if err == nil {
+			// An empty type lets Luna choose the player from each part's suffix.
+			m.Type = ""
+			video.Track = "x11"
+			video.Start = max(0, start.Sub(m.DateStart).Milliseconds())
+			video.End = video.Start + video.Duration
+			m.Files = append(m.Files, video)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			if videoIOError(err) {
+				return err
+			}
+			logger.Warnf("Session %s: skipping unreadable X11 replay: %v", m.ID, err)
+		}
+	}
+	return m.publish(dir)
+}
+
+func (m *Manifest) publish(dir string) error {
+	var end int64
+	for _, part := range m.Files {
+		end = max(end, part.End)
+	}
+	m.DateEnd = m.DateStart.Add(time.Duration(end) * time.Millisecond)
 	fmeta, err := os.Open(filepath.Join(dir, "session.json"))
 	if err == nil {
 		defer fmeta.Close()
@@ -128,16 +157,34 @@ func Upload(dir string, send func(path, target string) error) (int64, error) {
 		}
 		return err
 	}
-	part := m.Files[0]
-	stat, err := os.Stat(filepath.Join(dir, part.Name))
-	if err != nil {
+	first := m.Files[0]
+	if stat, err := os.Stat(filepath.Join(dir, first.Name)); err != nil {
 		return 0, err
+	} else if stat.Size() != first.Size {
+		return 0, fmt.Errorf("replay part size changed: %s", first.Name)
 	}
-	if stat.Size() != part.Size {
-		return 0, fmt.Errorf("replay part size changed: %s", part.Name)
+	// Validate the optional video before uploading either part. If only the
+	// video is missing or damaged, preserve the terminal audit trail.
+	if len(m.Files) == 2 {
+		video := m.Files[1]
+		current, _, err := videoPart(filepath.Join(dir, video.Name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) && videoIOError(err) {
+			return 0, err
+		}
+		if err != nil || current.Size != video.Size || current.Duration != video.Duration {
+			logger.Warnf("Session %s: X11 replay missing or damaged, uploading terminal only", id)
+			m.Type, m.Files = "asciicast", m.Files[:1]
+			if err := m.publish(dir); err != nil {
+				return 0, err
+			}
+		}
 	}
-	if err := uploadFile(part.Name); err != nil {
-		return 0, err
+	var size int64
+	for _, part := range m.Files {
+		if err := uploadFile(part.Name); err != nil {
+			return 0, err
+		}
+		size += part.Size
 	}
 	info, err := os.Stat(filepath.Join(dir, manifestName))
 	if err != nil {
@@ -146,7 +193,7 @@ func Upload(dir string, send func(path, target string) error) (int64, error) {
 	if err := uploadFile(manifestName); err != nil {
 		return 0, err
 	}
-	return part.Size + info.Size(), nil
+	return size + info.Size(), nil
 }
 
 func Load(dir string) (Manifest, error) {
@@ -160,19 +207,36 @@ func Load(dir string) (Manifest, error) {
 	if err = json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&m); err != nil {
 		return m, err
 	}
-	if m.ID != id || (m.Type != "asciicast" && m.Type != "mp4") || m.DateStart.IsZero() || len(m.Files) != 1 || m.Files[0].Name != m.PartName() {
+	single := len(m.Files) == 1 && (m.Type == "asciicast" || m.Type == "mp4")
+	mixed := len(m.Files) == 2 && m.Type == "" && m.Files[1].Name == id+".1.part.mp4"
+	if m.ID != id || m.DateStart.IsZero() || !(single || mixed) || m.Files[0].Name != m.PartName() {
 		return m, fmt.Errorf("invalid replay manifest for %s", id)
 	}
 	return m, nil
 }
 
-// LastActivity recovers the recording end from the raw journal or committed manifest.
+// LastActivity includes graphical activity after the last terminal output.
 func LastActivity(dir string, fallback time.Time) time.Time {
-	if raw, err := os.Stat(filepath.Join(dir, filepath.Base(dir)+".cast")); err == nil {
-		return raw.ModTime()
-	}
 	if m, err := Load(dir); err == nil && !m.DateEnd.IsZero() {
 		return m.DateEnd
+	}
+	base := filepath.Join(dir, filepath.Base(dir))
+	var last time.Time
+	if raw, err := os.Stat(base + ".cast"); err == nil && raw.Size() > 0 {
+		last = raw.ModTime()
+	}
+	for _, suffix := range []string{".0.part.mp4", ".1.part.mp4"} {
+		if part, start, err := videoPart(base + suffix); err == nil {
+			if end := start.Add(time.Duration(part.Duration) * time.Millisecond); end.After(last) {
+				last = end
+			}
+		}
+	}
+	if tmp, err := os.Stat(base + ".1.part.mp4.tmp.mp4"); err == nil && tmp.ModTime().After(last) {
+		last = tmp.ModTime()
+	}
+	if !last.IsZero() {
+		return last
 	}
 	return fallback
 }

@@ -46,6 +46,7 @@ const (
 	TerminalAction  = "TERMINAL_ACTION"
 	TerminalSession = "TERMINAL_SESSION"
 	TerminalReady   = "TERMINAL_READY"
+	TerminalX11     = "TERMINAL_X11"
 
 	TerminalSessionPause  = "TERMINAL_SESSION_PAUSE"
 	TerminalSessionResume = "TERMINAL_SESSION_RESUME"
@@ -99,8 +100,9 @@ type WindowSize struct {
 }
 
 type TerminalConnectData struct {
-	Cols int `json:"cols"`
-	Rows int `json:"rows"`
+	X11  bool `json:"x11,omitempty"`
+	Cols int  `json:"cols"`
+	Rows int  `json:"rows"`
 }
 
 type ShareRequestMeta struct {

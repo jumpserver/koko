@@ -106,6 +106,10 @@ clean:
 libghostty-vt:
 	@./utils/setup-libghostty-vt.sh
 
+.PHONY: xvnc
+xvnc:
+	@./utils/setup-xvnc.sh
+
 .PHONY: lint
 lint:
 	@$(GOLANGCI_LINT) version

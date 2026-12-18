@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/sshd"
 	"github.com/jumpserver/koko/pkg/webproxy"
+	"github.com/jumpserver/koko/pkg/x11"
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
@@ -47,6 +49,8 @@ func (k *Koko) Start() {
 }
 
 func (k *Koko) Stop() {
+	var shutdown sync.WaitGroup
+	shutdown.Go(x11.Shutdown)
 	k.chen.Stop()
 	k.webSrv.Stop()
 	k.sshSrv.Stop()
@@ -58,6 +62,7 @@ func (k *Koko) Stop() {
 	}
 	k.cancel()
 	k.lion.Stop()
+	shutdown.Wait()
 	logger.Info("Quit The KoKo")
 }
 

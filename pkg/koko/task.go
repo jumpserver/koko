@@ -215,11 +215,10 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 			return false, videoErr
 		}
 		if !video {
-			if raw, statErr := os.Stat(filepath.Join(dir, id+".cast")); statErr == nil && raw.Size() == 0 {
-				// The original recorder creates an empty file until the first output.
+			err = asciinema.PrepareReplay(dir)
+			if errors.Is(err, replay.ErrEmptyReplay) {
 				return false, nil
 			}
-			err = asciinema.PrepareReplay(dir)
 			if err != nil {
 				return false, err
 			}
@@ -230,7 +229,7 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 		return false, err
 	}
 	var size int64
-	if manifest.Type == "mp4" {
+	if manifest.Type == "mp4" && manifest.Protocol != model.ProtocolSSH {
 		size, err = replay.Upload(dir, func(path, _ string) error { return client.UploadReplay(id, path, model.Version5) })
 	} else {
 		size, err = proxy.UploadCastReplay(client, storage, dir)

@@ -92,6 +92,9 @@ type Config struct {
 
 	EnableReversePortForward bool `mapstructure:"ENABLE_REVERSE_PORT_FORWARD"`
 
+	EnableX11Forward bool   `mapstructure:"ENABLE_X11_FORWARD"`
+	X11FFmpegPath    string `mapstructure:"X11_FFMPEG_PATH"`
+
 	KokoPrivileged bool `mapstructure:"KOKO_PRIVILEGED"`
 
 	HiddenFields []string `mapstructure:"HIDDEN_FIELDS"`
@@ -241,6 +244,8 @@ func getDefaultConfig() Config {
 		DriveScope:             LionDriveScopeUser,
 
 		EnableLocalPortForward: false,
+		EnableX11Forward:       true,
+		X11FFmpegPath:          "ffmpeg",
 		EnableVscodeSupport:    false,
 		KokoPrivileged:         true,
 		DisableInputAsCommand:  true,

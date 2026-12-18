@@ -1,4 +1,4 @@
-FROM jumpserver/koko-base:20261208_075713 AS stage-build
+FROM jumpserver/koko-base:20261217_122533 AS stage-build
 WORKDIR /opt/koko
 ARG TARGETARCH
 
@@ -29,6 +29,12 @@ USER root
 ARG DEPENDENCIES="                    \
         bash-completion               \
         libx264-164                   \
+        libxcb1                       \
+        libxcb-xfixes0                \
+        xserver-xephyr                \
+        tigervnc-standalone-server    \
+        xfonts-base                   \
+        twm                           \
         ghostscript                   \
         less                          \
         openssl                       \
@@ -42,6 +48,8 @@ RUN set -ex \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && apt-get update \
     && apt-get install -y --no-install-recommends ${DEPENDENCIES} \
+    && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin koko-x11 \
+    && install -d -m 1777 /tmp/.X11-unix \
     && apt-get clean all \
     && rm -rf /var/lib/apt/lists/*
 
@@ -68,7 +76,10 @@ RUN chmod +x /etc/cont-init.d/10-koko-init \
     /etc/services.d/kael/run \
     /etc/services.d/guacd/run \
     /etc/services.d/guacd/log/run \
-    && ffmpeg -hide_banner -version
+    && test "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg \
+    && ffmpeg -hide_banner -devices | grep -q ' x11grab ' \
+    && ffmpeg -hide_banner -protocols | grep -q ' pipe$' \
+    && ffmpeg -hide_banner -encoders | grep -q ' libx264 '
 
 COPY --from=stage-build /opt/koko/build/koko ./koko
 COPY --from=stage-build /opt/koko/build/kael /opt/kael/kael

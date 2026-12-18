@@ -74,6 +74,8 @@ $ make run # 3. 运行；从源码编译 usql，首次运行时准备 libghostty
 
 `make build` 生成 `build/koko`、`build/kael` 和 `build/usql`。WebCLI 仍以子进程运行 usql。手工运行解压后的离线包时，请把解压目录放在 `PATH` 最前面；`make dev` 和容器已使用随包构建的二进制。
 
+在 macOS 14 及以上版本使用 Luna 的 SSH X11 转发时，先安装 [XQuartz](https://www.xquartz.org/)。`make dev` 和 `make run` 会自动识别 Apple Silicon 或 Intel，优先使用对应的 [Xvnc 预编译包](https://github.com/LeeEirc/xvnc/releases)。首次下载会校验 SHA-256，缓存位于 `third_party/xvnc`，`make clean` 会保留缓存。也可用 `make xvnc` 提前下载。下载失败仍可使用普通 SSH。Core 启用录像时还需要支持 `x11grab` 和 `libx264` 的 FFmpeg。
+
 [usql](tools/usql/README.md) 与 KoKo 共用根目录的 go.mod 和 go.sum，仍作为独立的无 CGO 子进程构建。迁入基线为 [jumpserver-dev/usql v0.2.14](https://github.com/jumpserver-dev/usql/tree/3bb1da2711c04d84a3699aed75a209621e4eef86)。单独编译使用 `make usql`，测试使用 `CGO_ENABLED=0 go test ./tools/usql/...`。修改 usql 源码后随 KoKo 发布，无需单独发布 usql；模块依赖变化时才需要为此重建 base 镜像。
 
 WebCLI 和 WebGUI 的公共数据库契约在 [dbkit](pkg/dbkit/README.md)。该模块只依赖标准库，独立测试使用 `go -C pkg/dbkit test ./...`。

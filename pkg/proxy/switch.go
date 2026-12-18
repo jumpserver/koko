@@ -225,7 +225,11 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 		}
 		logger.Infof("Conn[%s] create ParseEngine success", userConn.ID())
 	}
-	replayRecorder := s.p.GetReplayRecorder()
+	replayRecorder := s.p.x11Replay
+	if replayRecorder == nil {
+		replayRecorder = s.p.GetReplayRecorder()
+		defer replayRecorder.End()
+	}
 	logger.Infof("Conn[%s] create replay success", userConn.ID())
 	srvInChan := make(chan []byte, 1)
 	done := make(chan struct{})
@@ -283,8 +287,6 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 		if parser != nil {
 			parser.Close()
 		}
-		// 关闭录像
-		replayRecorder.End()
 	}()
 
 	// 记录命令
@@ -715,6 +717,9 @@ func (s *SwitchSession) disconnection(room *exchange.Room, parser *Parser, repla
 }
 
 func (s *SwitchSession) recordSessionFinished(reason model.SessionLifecycleReasonErr) {
+	if s.p.x11Replay != nil {
+		s.cancel() // revoke X11 before the synchronous lifecycle request
+	}
 	s.p.SessionEndReason = reason
 	logObj := model.SessionLifecycleLog{Reason: string(reason)}
 	if err := s.p.jmsService.RecordSessionLifecycleLog(s.ID, model.AssetConnectFinished, logObj); err != nil {

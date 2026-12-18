@@ -91,7 +91,7 @@ WEB_PROXY_FFMPEG_PATH: ffmpeg
 # JUMPSERVER_CLEAN_DRIVE_SCHEDULE_TIME: 1
 # LION_DRIVE_SCOPE: user
 
-# 终端和 Web 的录像在 data/session_recordings/<UTC日期>/<会话ID>/，每个会话上传一份完整录像和 V5 索引。
+# 终端和 Web 的录像在 data/session_recordings/<UTC日期>/<会话ID>/，每个会话上传录像和 V5 索引。
 # Chen SQL 使用 CHEN_STATE_DIR/outbox/session_recordings/ 下的相同布局。
 
 # Lion 分片录像大小上限（字节）及录像输入记录配置。
@@ -108,6 +108,15 @@ WEB_PROXY_FFMPEG_PATH: ffmpeg
 
 # 是否开启本地转发 (目前仅对 vscode remote ssh 有效果)
 # ENABLE_LOCAL_PORT_FORWARD: false
+
+# 默认允许 SSH 客户端 (-X/-Y) 和 Luna Web 终端使用资产的 X11，资产需开启 X11Forwarding 并安装 xauth。
+# ENABLE_X11_FORWARD: true
+# X11 录像沿用 Core 下发的会话录像存储配置。存储类型为 null 时不录制。
+# 启用录像时，仅录制本会话的虚拟显示，生成 MP4，可与同一会话的终端录像同步回放。
+# 每个 KoKo 实例最多同时运行 4 个虚拟显示（Web 终端和原生 SSH 录像共用），单个视频上限 1 GB，录制中止后不回退到直通。
+# Web 终端使用 Xvnc 和 twm，仅通过终端 WebSocket 传输。原生 SSH 需本地 X Server，录像时另需 Xephyr 和 twm。
+# 镜像内 X11 与 Web 资产录像默认共用预编译的 FFmpeg。自定义 X11 录像路径时需支持 x11grab、pipe 和 libx264。
+# X11_FFMPEG_PATH: ffmpeg
 
 # 是否开启 针对 vscode 的 remote-ssh 远程开发支持 (前置条件: 必须开启 ENABLE_LOCAL_PORT_FORWARD )
 # ENABLE_VSCODE_SUPPORT: false

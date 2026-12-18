@@ -28,6 +28,7 @@ import (
 	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/pkg/sshcert"
 	"github.com/jumpserver/koko/pkg/utils"
+	"github.com/jumpserver/koko/pkg/x11"
 	"github.com/jumpserver/koko/pkg/zmodem"
 )
 
@@ -161,6 +162,8 @@ type Server struct {
 	backgroundActiveAt       atomic.Int64
 
 	cacheSSHConnection *srvconn.SSHConnection
+	x11Ctx             context.Context
+	x11Replay          *ReplyRecorder
 
 	CreateSessionCallback   func() error
 	ConnectedFailedCallback func(err error) error
@@ -724,7 +727,7 @@ const (
 )
 
 func (s *Server) checkReuseSSHClient() bool {
-	if config.GetConf().ReuseConnection {
+	if config.GetConf().ReuseConnection && x11.FromContext(s.UserConn.Context()) == nil {
 		platform := s.connOpts.authInfo.Platform
 		protocol := s.connOpts.authInfo.Protocol
 		platformMatched := strings.EqualFold(platform.Type.Value, linuxPlatform)
@@ -1008,11 +1011,40 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		logger.Errorf("Get new ssh client err: %s", err)
 		return nil, err
 	}
-	srvconn.AddClientCache(key, sshClient)
+	// Reverse X11 channels belong to the transport, so this client must never
+	// be put in the shared SSH pool, even when reuse is disabled for lookups.
+	release := func() { _ = sshClient.Close() }
+	if s.x11Ctx == nil {
+		srvconn.AddClientCache(key, sshClient)
+		release = func() { srvconn.ReleaseClientCacheKey(key, sshClient) }
+	}
 	sess, err := sshClient.AcquireSession()
 	if err != nil {
+		release()
 		logger.Errorf("SSH client(%s) start session err %s", sshClient, err)
 		return nil, err
+	}
+	if s.x11Ctx != nil {
+		s.x11Replay = s.GetReplayRecorder()
+		err = s.x11Replay.ForwardX11(s.x11Ctx, sshClient.Client, sess, func(active bool) error {
+			if err := s.x11Ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.CheckAgentToolExecution(); err != nil {
+				return err
+			}
+			if active {
+				s.backgroundActiveAt.Store(time.Now().UnixNano())
+			}
+			return nil
+		})
+		if err != nil {
+			logger.Warnf("Session %s: X11 forwarding unavailable: %v", s.ID, err)
+			// Web clients negotiate automatically, even for assets without X11.
+			if s.UserConn.LoginFrom() != string(model.LoginFromWeb) {
+				utils.IgnoreErrWriteString(s.UserConn, "X11 forwarding unavailable.\r\n")
+			}
+		}
 	}
 
 	pty := s.UserConn.Pty()
@@ -1051,7 +1083,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 	if err != nil {
 		_ = sess.Close()
 		sshClient.ReleaseSession(sess)
-		srvconn.ReleaseClientCacheKey(key, sshClient)
+		release()
 		return nil, err
 	}
 	if s.OnSSHClient != nil {
@@ -1070,7 +1102,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		_ = sess.Wait()
 		sshClient.ReleaseSession(sess)
 		logger.Infof("SSH client(%s) shell connection release", sshClient)
-		srvconn.ReleaseClientCacheKey(key, sshClient)
+		release()
 	}()
 	return sshConn, nil
 }
@@ -1310,6 +1342,14 @@ func (s *Server) Proxy() {
 	}()
 	lang := s.connOpts.getLang()
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if user := s.UserConn.Context(); x11.FromContext(user) != nil {
+		// The SSH channel and the administrator can each end forwarding.
+		var stop context.CancelFunc
+		s.x11Ctx, stop = context.WithCancel(user)
+		defer stop()
+		context.AfterFunc(ctx, stop)
+	}
 	maxIdleTime := s.terminalConf.MaxIdleTime
 	maxSessionTime := time.Now().Add(time.Duration(s.terminalConf.MaxSessionTime) * time.Hour)
 	sw := SwitchSession{
@@ -1415,6 +1455,9 @@ func (s *Server) Proxy() {
 		}
 	}
 	srvCon, err := s.getServerConn(proxyAddr)
+	if s.x11Replay != nil {
+		defer s.x11Replay.End()
+	}
 	if err != nil {
 		s.ConnectionError = err
 		logger.Error(err)

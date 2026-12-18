@@ -29,7 +29,7 @@ func rowTime(row []byte) (float64, error) {
 	return at, nil
 }
 
-// PrepareReplay packages the session cast as a single V5 recording.
+// PrepareReplay packages the session cast and any X11 capture as a V5 replay.
 func PrepareReplay(dir string) error {
 	m := replay.Manifest{ID: filepath.Base(dir), Type: "asciicast"}
 	if _, err := replay.Load(dir); !errors.Is(err, os.ErrNotExist) {
@@ -41,11 +41,16 @@ func PrepareReplay(dir string) error {
 		return err
 	}
 	defer f.Close()
+	if s, err := f.Stat(); err != nil {
+		return err
+	} else if s.Size() == 0 {
+		return replay.PrepareVideoReplay(dir)
+	}
 	h, end, err := compressCast(f, filepath.Join(dir, m.PartName()))
 	if err != nil {
 		return err
 	}
-	m.DateStart = time.Unix(h.Timestamp, 0).UTC()
+	m.DateStart = time.Unix(h.Timestamp, h.SubsecondNanos).UTC()
 	if err := m.Commit(dir, int64(math.Round(end*1000))); err != nil {
 		return err
 	}
@@ -82,7 +87,8 @@ func copyCast(src io.Reader, out io.Writer) (Header, float64, error) {
 	if !scan.Scan() {
 		return h, 0, errors.Join(io.ErrUnexpectedEOF, scan.Err())
 	}
-	if err := json.Unmarshal(scan.Bytes(), &h); err != nil || h.Timestamp <= 0 || h.Version != version {
+	if err := json.Unmarshal(scan.Bytes(), &h); err != nil || h.Timestamp <= 0 || h.Version != version ||
+		h.SubsecondNanos < 0 || h.SubsecondNanos >= int64(time.Second) {
 		return h, 0, errors.New("invalid cast header")
 	}
 	if _, err := out.Write(append(scan.Bytes(), '\n')); err != nil {
