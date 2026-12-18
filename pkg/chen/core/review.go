@@ -42,20 +42,16 @@ func (p *CoreProvider) AuthorizeCommand(ctx context.Context, g *Grant, request A
 	if !errors.As(err, &policy) || policy.Code != "command_review_required" {
 		return decision, err
 	}
-	shown := request.ReviewSQL
-	if shown == "" {
-		shown = request.SQL
-	}
 	batch := request.BatchSQL
 	if batch == "" {
-		batch = shown
+		batch = request.SQL
 	}
 	if !request.SubmitReview {
 		return decision, err
 	}
 	command := batch
-	if batch != shown {
-		command = fmt.Sprintf("Batch SQL:\n%s\n\nReview-triggering SQL:\n%s", batch, shown)
+	if batch != request.SQL {
+		command = fmt.Sprintf("Batch SQL:\n%s\n\nReview-triggering SQL:\n%s", batch, request.SQL)
 	}
 	affected := "unknown"
 	if request.AffectedRows != nil {

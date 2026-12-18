@@ -126,8 +126,6 @@ func (v *Server) catalogConsole(w http.ResponseWriter, r *http.Request) (*sessio
 // typed SQL into audit on every keystroke. Each console and operation has a
 // one-minute audit window; a persistence failure prevents new metadata access.
 func (v *Server) auditCatalog(ctx context.Context, s *session, c *console, kind string) error {
-	c.catalogAuditMu.Lock()
-	defer c.catalogAuditMu.Unlock()
 	if c.catalogAuditAt == nil {
 		c.catalogAuditAt = map[string]time.Time{}
 	}

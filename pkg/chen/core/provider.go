@@ -346,11 +346,13 @@ func (p *CoreProvider) Close(_ context.Context, g *Grant) error {
 	defer g.closeMu.Unlock()
 	g.mu.Lock()
 	g.closed = true
-	reason := g.rememberCloseReasonLocked(model.ReasonErrConnectDisconnect.String())
+	if g.closeReason == "" {
+		g.closeReason = "connect_disconnect"
+	}
 	forward := g.gateway
 	replayReason := g.closeReason
 	g.gateway = nil
-	cleanup := closeEnvelope(g, reason, g.connected)
+	cleanup := closeEnvelope(g, g.closeReason, g.connected)
 	g.mu.Unlock()
 	if forward != nil {
 		forward.Stop()
