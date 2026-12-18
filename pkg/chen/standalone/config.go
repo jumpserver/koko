@@ -15,6 +15,7 @@ import (
 
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/jumpserver/koko/pkg/chen/mongoservice"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -48,13 +49,17 @@ type BackendConfig struct {
 	ServerName       string `yaml:"server_name" json:"-"`
 	SSLMode          string `yaml:"ssl_mode" json:"-"`
 	AllowInvalidCert bool   `yaml:"allow_invalid_cert" json:"-"`
+
+	AuthSource        string `yaml:"auth_source" json:"-"`
+	ConnectionOptions string `yaml:"connection_options" json:"-"`
 }
 
 func (b BackendConfig) connectionConfig() dbconn.Config {
 	return dbconn.Config{
 		Dialect: b.Protocol, OracleSYSDBA: b.UseSYSDBA, Host: b.Host, Port: b.Port,
 		User: b.User, Password: b.Password, Database: b.Database, Schema: b.Schema,
-		Transport: b.Transport,
+		Transport:       b.Transport,
+		MongoAuthSource: b.AuthSource, MongoConnectionOptions: b.ConnectionOptions,
 		TLS: dbconn.TLSConfig{
 			Enabled: b.UseSSL, ServerName: b.ServerName, InsecureSkipVerify: b.AllowInvalidCert,
 			Mode: b.SSLMode, CACert: b.CACert, ClientCert: b.ClientCert, ClientKey: b.ClientKey,
@@ -143,11 +148,14 @@ func selectBackends(cfg configFile, selectors []string) (*Config, error) {
 		if len(item.Name) > 256 || strings.ContainsFunc(item.Name, unicode.IsControl) {
 			return invalid("name", "must be a short display name without control characters")
 		}
-		d, err := dialect.Parse(item.Protocol, item.TenantMode)
+		d, err := dialect.ParseProtocol(item.Protocol, item.TenantMode)
 		if err != nil {
 			return invalid("protocol", err.Error())
 		}
 		item.Protocol = string(d)
+		if d != dialect.MongoDB && (item.AuthSource != "" || item.ConnectionOptions != "") {
+			return invalid("auth_source/connection_options", "is supported only for mongodb")
+		}
 		if item.UseSYSDBA && d != dialect.Oracle {
 			return invalid("use_sysdba", "is supported only for oracle")
 		}
@@ -203,7 +211,12 @@ func selectBackends(cfg configFile, selectors []string) (*Config, error) {
 		if item.UseSSL && item.ServerName == "" {
 			item.ServerName = item.Host
 		}
-		if _, err := dbconn.MakeTLS(item.connectionConfig(), false); err != nil {
+		c := item.connectionConfig()
+		if d == dialect.MongoDB {
+			if err := mongoservice.ValidateConfig(c); err != nil {
+				return invalid("mongodb", err.Error())
+			}
+		} else if _, err := dbconn.MakeTLS(c, false); err != nil {
 			return invalid("tls", err.Error())
 		}
 		configured[item.Selector] = item

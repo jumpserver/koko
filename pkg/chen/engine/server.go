@@ -19,6 +19,7 @@ import (
 
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/jumpserver/koko/pkg/chen/mongoservice"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
 )
 
@@ -33,7 +34,7 @@ func New(provider core.Provider, opts Options) *Server {
 		opts.TransactionIdleTimeout = 5 * time.Minute
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	v := &Server{provider: provider, opts: opts, sessions: make(map[[32]byte]*session), creations: make(map[[32]byte]*creation), ctx: ctx, cancel: cancel, shutdownDone: make(chan struct{}), catalogSlots: make(chan struct{}, 16), exportSlots: make(chan struct{}, 4), downloads: make(map[[32]byte]downloadTicket)}
+	v := &Server{provider: provider, opts: opts, sessions: make(map[[32]byte]*session), creations: make(map[[32]byte]*creation), ctx: ctx, cancel: cancel, shutdownDone: make(chan struct{}), catalogSlots: make(chan struct{}, 16), mongoSlots: make(chan struct{}, 16), exportSlots: make(chan struct{}, 4), downloads: make(map[[32]byte]downloadTicket)}
 	v.exportDir, v.exportLock, v.exportInitErr = openExportStore(opts.StateDir)
 	return v
 }
@@ -46,17 +47,28 @@ func (v *Server) Handler() http.Handler {
 		if v.opts.SingleMode {
 			mode = "single"
 		}
-		writeJSON(w, 200, map[string]any{"version": 1, "mode": mode, "protocols": dialect.SupportedProtocols(), "transport": "http+sse", "features": []string{"query", "cancel", "completion", "audit", "grid_edit", "csv_import", "copy_sql"}})
+		writeJSON(w, 200, map[string]any{
+			"version": 1, "mode": mode, "transport": "http+sse",
+			"protocols":                 append(dialect.SupportedProtocols(), string(dialect.MongoDB)),
+			"connection_only_protocols": []dialect.ID{},
+			"features":                  []string{"query", "cancel", "completion", "audit", "grid_edit", "csv_import", "copy_sql", "mongodb_workspace"},
+		})
 	})
 	mux.HandleFunc("POST "+apiPath+"/sessions", v.createSession)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}", v.sessionStatus)
 	mux.HandleFunc("DELETE "+apiPath+"/sessions/{sid}", v.deleteSession)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/events", v.events)
+	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/mongo/{operation}", v.mongoWorkspace)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/ai/manifest", v.aiManifestHTTP)
 	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/ai/messages", v.aiMessages)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/databases", v.catalogDatabases)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/schemas", v.catalogSchemas)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/objects", v.catalogObjects)
+	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/catalog/object-detail", v.catalogProgramObject)
+	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/catalog/object-definition", v.catalogProgramObject)
+	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/object-detail", v.catalogProgramObject)
+	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/object-definition", v.catalogProgramObject)
+	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/capabilities", v.catalogCapabilities)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/columns", v.catalogColumns)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/inspect", v.catalogInspect)
 	mux.HandleFunc("GET "+apiPath+"/sessions/{sid}/catalog/ddl", v.catalogDDL)
@@ -65,7 +77,11 @@ func (v *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+apiPath+"/sessions/{sid}/consoles", v.createConsole)
 	mux.HandleFunc("DELETE "+apiPath+"/consoles/{cid}", v.deleteConsole)
 	mux.HandleFunc("GET "+apiPath+"/consoles/{cid}/transaction-state", v.consoleTransactionState)
+	mux.HandleFunc("GET "+apiPath+"/consoles/{cid}/rollback-receipt", v.rollbackReceipt)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/executions", v.submit)
+	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/executions/{eid}/object-recovery", v.objectRecovery)
+	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/object-plans/preview", v.previewObjectPlan)
+	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/object-plans/{pid}/apply", v.applyObjectPlan)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/browse", v.browseTable)
 	mux.HandleFunc("GET "+apiPath+"/consoles/{cid}/results/{rid}/edit", v.editMetadata)
 	mux.HandleFunc("POST "+apiPath+"/consoles/{cid}/results/{rid}/copy-sql", v.copyResultSQL)
@@ -251,6 +267,17 @@ func (v *Server) auth(w http.ResponseWriter, r *http.Request, allowLocked bool) 
 	}
 	return s
 }
+
+// SQL consoles, catalog reads and SQL editor tools require a relational session.
+func (v *Server) requireSQLSession(w http.ResponseWriter, r *http.Request) *session {
+	s := v.auth(w, r, false)
+	if s != nil && s.grant.Dialect() == dialect.MongoDB {
+		fail(w, http.StatusConflict, "sql_workspace_unavailable", "This session does not support SQL workspace operations")
+		return nil
+	}
+	return s
+}
+
 func (v *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token     string `json:"connect_token"`
@@ -348,14 +375,8 @@ func (v *Server) createSession(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			poolSize := 0
-			if v.opts.MaxConsoles > 0 {
-				poolSize = v.opts.MaxConsoles + 2
-			}
-			db, err := openDatabase(g.Config, poolSize)
-			if err == nil {
-				err = db.PingContext(ctx)
-			}
+			s := &session{grant: g}
+			err = s.connect(ctx, v.opts.MaxConsoles)
 			databaseFailed := err != nil
 			if err == nil {
 				err = v.provider.Connected(ctx, g)
@@ -371,20 +392,22 @@ func (v *Server) createSession(w http.ResponseWriter, r *http.Request) {
 				if databaseFailed && v.ctx.Err() == nil {
 					g.RecordConnectionFailure(failure.Code)
 				}
-				if db != nil {
-					_ = db.Close()
-				}
+				_ = s.disconnect()
 				cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = v.provider.Close(cleanup, g)
 				stop()
 				if errors.Is(err, core.ErrAuditDisk) {
-					failure = &APIError{"audit_persistence_failed", "Audit storage is unavailable; SQL was not sent"}
+					failure = &APIError{"audit_persistence_failed", "Audit storage is unavailable"}
 				}
 				v.finishCreation(key, c, "", nil, failure)
 				return
 			}
-			sctx, scancel := context.WithCancel(v.ctx)
-			s := &session{id: newID("ses_"), grant: g, db: db, ctx: sctx, cancel: scancel, consoles: map[string]*console{}, executions: map[string]*execution{}, results: map[string]*Result{}, subscribers: map[uint64]chan Event{}}
+			s.id = newID("ses_")
+			s.ctx, s.cancel = context.WithCancel(v.ctx)
+			s.consoles = make(map[string]*console)
+			s.executions = make(map[string]*execution)
+			s.results = make(map[string]*Result)
+			s.subscribers = make(map[uint64]chan Event)
 			if !v.finishCreation(key, c, newID(""), s, nil) {
 				v.closeSession(s, "server_shutdown")
 				return
@@ -407,6 +430,8 @@ func (v *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		switch api.Code {
 		case "session_closed":
 			status = 410
+		case "invalid_mongodb_configuration":
+			status = http.StatusUnprocessableEntity
 		case core.DatabaseConnectionErrorCode, core.DatabaseTLSErrorCode, "token_exchange_failed":
 			status = 502
 		case "server_stopping", "audit_persistence_failed", "session_control_not_ready", "session_control_unavailable":
@@ -482,6 +507,10 @@ func authorizationError(err error) *APIError {
 	if errors.As(err, &api) {
 		return api
 	}
+	var invalidMongoConfig mongoservice.ConfigError
+	if errors.As(err, &invalidMongoConfig) {
+		return &APIError{"invalid_mongodb_configuration", invalidMongoConfig.Error()}
+	}
 	if errors.Is(err, core.ErrClosed) {
 		return &APIError{"session_closed", "Session is closed"}
 	}
@@ -495,6 +524,7 @@ func authorizationError(err error) *APIError {
 		"token_exchange_failed":                         "Connection authorization service is unavailable",
 		"connection_token_rejected":                     "The Core connection token was rejected",
 		"connect_permission_denied":                     "Connection permission is denied",
+		"workbench_method_required":                     "A Chen Web GUI connection token is required",
 		"permission_expired":                            "Connection permission has expired",
 		"face_monitor_join_failed":                      "Core could not attach this session to face monitoring",
 		"unsupported_database_credential_type":          "This credential type requires the legacy workspace",
@@ -534,6 +564,9 @@ func (v *Server) monitor(s *session) {
 			for _, e := range s.executions {
 				e.cancel()
 			}
+			for _, cancel := range s.mongoRequests {
+				cancel()
+			}
 			s.mu.Unlock()
 		}
 		s.emit("session.updated", s.view())
@@ -564,6 +597,7 @@ func (v *Server) closeSession(s *session, reason string) {
 	}
 	v.cleanup.Add(1)
 	s.closed = true
+	reason = s.grant.RememberCloseReason(reason)
 	cs := make([]*console, 0, len(s.consoles))
 	for _, c := range s.consoles {
 		cs = append(cs, c)
@@ -612,16 +646,15 @@ func (v *Server) closeSession(s *session, reason string) {
 			c.mu.Lock()
 			c.mu.Unlock() //nolint:staticcheck // SA2001: wait for console operations to release the connection before closing its gateway.
 		}
+		// The managed grant owns the gateway used by the session's driver.
+		disconnectErr := s.disconnect()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := v.provider.Close(ctx, s.grant)
+		err := errors.Join(disconnectErr, v.provider.Close(ctx, s.grant))
 		cancel()
 		if err != nil {
 			v.mu.Lock()
 			v.cleanupErr = errors.Join(v.cleanupErr, err)
 			v.mu.Unlock()
-		}
-		if s.db != nil {
-			_ = s.db.Close()
 		}
 	}()
 }
@@ -676,7 +709,7 @@ func validIdentifier(s string) bool {
 	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= 128 && !strings.ContainsRune(s, 0)
 }
 func (v *Server) createConsole(w http.ResponseWriter, r *http.Request) {
-	s := v.auth(w, r, false)
+	s := v.requireSQLSession(w, r)
 	if s == nil {
 		return
 	}
@@ -810,6 +843,15 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
+	if query := r.URL.Query(); query.Has("transaction_revision") {
+		revision, err := strconv.ParseUint(query.Get("transaction_revision"), 10, 64)
+		if err != nil || revision == 0 {
+			fail(w, 400, "invalid_transaction_action", "A current transaction revision is required")
+			return
+		}
+		v.releaseIdleConsole(w, r, s, revision)
+		return
+	}
 	s.mu.Lock()
 	c := s.consoles[r.PathValue("cid")]
 	if c != nil {
@@ -820,6 +862,64 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.WriteHeader(204)
 }
+
+// The object editor has already resolved the transaction before releasing its
+// last view. Validate the same pinned connection and refuse newly admitted work.
+func (v *Server) releaseIdleConsole(w http.ResponseWriter, r *http.Request, s *session, revision uint64) {
+	c := v.findConsole(w, r, s)
+	if c == nil {
+		return
+	}
+	s.mu.Lock()
+	busy := c.executionConflictLocked(true)
+	s.mu.Unlock()
+	if busy {
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
+	// Terminal execution updates may arrive before the worker finishes its audit.
+	_, c, ctx, done := v.editConsole(w, r)
+	if c == nil {
+		return
+	}
+	defer done()
+	tx := c.transaction.Load()
+	if tx == nil || tx.Revision != revision {
+		fail(w, 409, "transaction_changed", "Reload the console transaction state")
+		return
+	}
+	if err := v.auditCatalog(ctx, s, c, "transaction-state"); err != nil {
+		fail(w, 503, "audit_persistence_failed", "Transaction state access could not be audited")
+		return
+	}
+	if c.manualTx != nil {
+		fail(w, 409, "transaction_pending", "Finish the transaction before closing the console")
+		return
+	}
+	state, err := editTransactionState(ctx, c, s.grant.Dialect())
+	if err != nil || state == editTxUnknown {
+		fail(w, 409, "transaction_outcome_unknown", "The transaction state could not be confirmed")
+		return
+	}
+	if state != editTxIdle {
+		fail(w, 409, "transaction_pending", "Finish the transaction before closing the console")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.consoles[c.id] != c || s.closed || c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil {
+		fail(w, 409, "session_unavailable", "Session or console is unavailable")
+		return
+	}
+	if c.executionConflictLocked(true) {
+		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
+		return
+	}
+	delete(s.consoles, c.id)
+	v.closeConsole(s, c)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func positiveInt(value string, def, max int) int {
 	n, err := strconv.Atoi(value)
 	if err != nil || n < 0 {

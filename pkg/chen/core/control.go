@@ -178,7 +178,7 @@ func (p *CoreProvider) terminate(grant *Grant, reason, actor string) {
 	grant.mu.Lock()
 	if !grant.closed {
 		grant.closed = true
-		grant.closeReason = reason
+		reason = grant.rememberCloseReasonLocked(reason)
 		// Connected hands ownership to the engine before it publishes a browser
 		// session. This also closes the tiny Connected -> Watch registration gap.
 		grant.terminationOwned = grant.opening || grant.connected || len(grant.watchers) > 0

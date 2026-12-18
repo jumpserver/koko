@@ -22,6 +22,9 @@ type Config struct {
 	Transport    string                                                  `json:"-"`
 	TLS          TLSConfig                                               `json:"-"`
 	DialContext  func(context.Context, string, string) (net.Conn, error) `json:"-"`
+
+	MongoAuthSource        string `json:"-"`
+	MongoConnectionOptions string `json:"-"`
 }
 
 type TLSConfig struct {
