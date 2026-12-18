@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/internal/kael/modelgateway"
 	"github.com/jumpserver/koko/internal/kael/ports"
 	"github.com/jumpserver/koko/internal/kael/store"
 )
@@ -22,15 +23,27 @@ func TestCommandSuggestions(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer test" || body["model"] != "fast" || body["max_output_tokens"] != float64(512) || body["tools"] != nil {
+		if r.Header.Get("Authorization") != "Bearer test" || body["model"] != "fast" || body["tools"] != nil {
 			t.Error("unexpected provider request")
 		}
-		if _, err := w.Write([]byte(`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"[{\"command\":\"pwd\",\"description\":\"Current directory\",\"risk\":\"low\"}]"}]}]}`)); err != nil {
+		if r.URL.Path == "/v1/responses" && body["max_output_tokens"] == float64(512) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/v1/chat/completions" || body["max_tokens"] != float64(512) || body["messages"] == nil {
+			t.Error("invalid Chat fallback")
+		}
+		if _, err := w.Write([]byte(`{"choices":[{"message":{"content":"[{\"command\":\"pwd\",\"description\":\"Current directory\",\"risk\":\"low\"}]"},"finish_reason":"stop"}]}`)); err != nil {
 			t.Error(err)
 		}
 	}))
 	defer server.Close()
-	svc := Service{store: store.NewMemory(), suggestionModel: "fast",
+	gateway, err := modelgateway.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	svc := Service{store: store.NewMemory(), suggestionModel: "fast", modelGateway: gateway,
 		modelConfig: func(ctx context.Context) (model.Config, error) {
 			deadline, ok := ctx.Deadline()
 			if !ok || time.Until(deadline) > 8*time.Second {

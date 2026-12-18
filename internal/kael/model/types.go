@@ -78,13 +78,15 @@ func (e *ProviderError) Error() string { return e.Message }
 func (e *ProviderError) Unwrap() error { return e.cause }
 
 type Config struct {
-	Provider        string
-	BaseURL         string
-	APIKey          string
-	Model           string
-	Proxy           string
-	ReasoningEffort string
-	Timeout         time.Duration
+	Provider          string
+	BaseURL           string
+	APIKey            string
+	APIType           string
+	IgnoreVerifyCerts bool
+	Model             string
+	Proxy             string
+	ReasoningEffort   string
+	Timeout           time.Duration
 }
 
 type ConfigLoader func(context.Context) (Config, error)

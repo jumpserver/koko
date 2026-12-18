@@ -78,12 +78,14 @@ type registrationResponse struct {
 }
 
 type terminalConfig struct {
-	ChatAIEnabled  *bool  `json:"CHAT_AI_ENABLED"`
-	ChatAIProvider string `json:"CHAT_AI_PROVIDER"`
-	ChatAIBaseURL  string `json:"CHAT_AI_BASE_URL"`
-	ChatAIAPIKey   string `json:"CHAT_AI_API_KEY"`
-	ChatAIProxy    string `json:"CHAT_AI_PROXY"`
-	ChatAIModel    string `json:"CHAT_AI_MODEL"`
+	ChatAIEnabled           *bool  `json:"CHAT_AI_ENABLED"`
+	ChatAIProvider          string `json:"CHAT_AI_PROVIDER"`
+	ChatAIBaseURL           string `json:"CHAT_AI_BASE_URL"`
+	ChatAIAPIKey            string `json:"CHAT_AI_API_KEY"`
+	ChatAIAPIType           string `json:"CHAT_AI_API_TYPE"`
+	ChatAIIgnoreVerifyCerts bool   `json:"CHAT_AI_IGNORE_VERIFY_CERTS"`
+	ChatAIProxy             string `json:"CHAT_AI_PROXY"`
+	ChatAIModel             string `json:"CHAT_AI_MODEL"`
 }
 
 type RuntimeStoreRecord struct {
@@ -561,13 +563,15 @@ func modelConfig(value terminalConfig) (kaelmodel.Config, error) {
 		return kaelmodel.Config{}, fmt.Errorf("Chat AI is disabled in TerminalConfig")
 	}
 	config := kaelmodel.Config{
-		Provider:        strings.ToLower(strings.TrimSpace(value.ChatAIProvider)),
-		BaseURL:         strings.TrimSpace(value.ChatAIBaseURL),
-		APIKey:          strings.TrimSpace(value.ChatAIAPIKey),
-		Model:           strings.TrimSpace(value.ChatAIModel),
-		Proxy:           strings.TrimSpace(value.ChatAIProxy),
-		ReasoningEffort: "low",
-		Timeout:         5 * time.Minute,
+		Provider:          strings.ToLower(strings.TrimSpace(value.ChatAIProvider)),
+		BaseURL:           strings.TrimSpace(value.ChatAIBaseURL),
+		APIKey:            strings.TrimSpace(value.ChatAIAPIKey),
+		APIType:           strings.ToLower(strings.TrimSpace(value.ChatAIAPIType)),
+		IgnoreVerifyCerts: value.ChatAIIgnoreVerifyCerts,
+		Model:             strings.TrimSpace(value.ChatAIModel),
+		Proxy:             strings.TrimSpace(value.ChatAIProxy),
+		ReasoningEffort:   "low",
+		Timeout:           5 * time.Minute,
 	}
 	if config.Provider == "" {
 		config.Provider = "openai_compatible"

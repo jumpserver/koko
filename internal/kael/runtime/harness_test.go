@@ -17,6 +17,7 @@ import (
 
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/internal/kael/modelgateway"
 )
 
 func TestCompatibleCodexVersion(t *testing.T) {
@@ -40,13 +41,36 @@ func TestCompatibleCodexVersion(t *testing.T) {
 	}
 }
 
-// Runs an actual compatible Codex executable against a local Responses fixture.
-// No real model request or external API credential is used.
-func TestCodexAppServerIntegration(t *testing.T) {
+func codexBinary(t *testing.T) string {
+	t.Helper()
 	binary := os.Getenv("KAEL_TEST_CODEX")
 	if binary == "" {
 		t.Skip("set KAEL_TEST_CODEX to a compatible Codex binary for the protocol integration test")
 	}
+	return binary
+}
+
+func fixtureHarness(t *testing.T, ctx context.Context, binary, upstream, apiType string) *Harness {
+	t.Helper()
+	gateway, err := modelgateway.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gateway.Close)
+	harness, err := NewHarness(ctx, binary, t.TempDir(), func(context.Context) (model.Config, error) {
+		return model.Config{Provider: "openai", Model: "gpt-5.4", APIKey: "fixture-key", BaseURL: upstream + "/v1", APIType: apiType}, nil
+	}, gateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(harness.Close)
+	return harness
+}
+
+// Runs an actual compatible Codex executable against a local Responses fixture.
+// No real model request or external API credential is used.
+func TestCodexAppServerIntegration(t *testing.T) {
+	binary := codexBinary(t)
 	var mu sync.Mutex
 	requests := 0
 	failedFollowups := 0
@@ -144,14 +168,9 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(releaseCancelledRequest)
-	config := model.Config{Provider: "openai", Model: "gpt-5.4", APIKey: "fixture-key", BaseURL: server.URL + "/v1"}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	harness, err := NewHarness(ctx, binary, t.TempDir(), func(context.Context) (model.Config, error) { return config, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer harness.Close()
+	harness := fixtureHarness(t, ctx, binary, server.URL, "responses")
 	input := Input{Run: domain.Run{SubjectID: "user", OrganizationID: "org", ConversationID: "conversation", PanelSessionID: "panel"}, OutputMessageID: "out-1", Messages: []domain.Message{{ID: "in-1", Role: "user", Content: "Inspect the service and verify health."}}, Registrations: []domain.Registration{{ID: "registration", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`), AnnotationsJSON: json.RawMessage(`{"readOnlyHint":true}`)}}}
 	input.Messages[0].Parts = json.RawMessage(`[{"type":"text","text":"Inspect the service and verify health."},{"type":"artifact","artifact_id":"script"}]`)
 	input.Artifacts = map[string][]model.ContentPart{"script": {{Type: "text", Text: script}}}
@@ -209,11 +228,62 @@ func TestCodexAppServerIntegration(t *testing.T) {
 
 }
 
-func TestCodexModelFailureRetries(t *testing.T) {
-	binary := os.Getenv("KAEL_TEST_CODEX")
-	if binary == "" {
-		t.Skip("set KAEL_TEST_CODEX for the protocol integration test")
+func TestCodexAutoChatCompletions(t *testing.T) {
+	binary := codexBinary(t)
+	var probes, requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/responses" {
+			probes.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Stream   bool
+			Tools    json.RawMessage
+			Messages []struct {
+				Role       string
+				ToolCallID string `json:"tool_call_id"`
+				Content    json.RawMessage
+			}
+		}
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil || !body.Stream || len(body.Messages) == 0 {
+			t.Error("invalid Chat Completions request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			if !strings.Contains(string(body.Tools), `"kael_inspect"`) {
+				t.Error("missing registered tool")
+			}
+			fmt.Fprint(w, `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"kael_inspect","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
+		} else {
+			last := body.Messages[len(body.Messages)-1]
+			if last.Role != "tool" || last.ToolCallID != "call_1" || !strings.Contains(string(last.Content), "healthy") {
+				t.Error("missing Chat Completions tool result")
+			}
+			fmt.Fprint(w, `data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"content":"Verified."},"finish_reason":"stop"}]}`+"\n\n")
+		}
+		fmt.Fprint(w, `data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	harness := fixtureHarness(t, ctx, binary, server.URL, "auto")
+	input := Input{
+		Messages:      []domain.Message{{ID: "input", Role: "user", Content: "Inspect the service."}},
+		Registrations: []domain.Registration{{ID: "reg", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)}},
 	}
+	result, err := harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+		return ToolObservation{Status: "success", Result: json.RawMessage(`{"healthy":true}`)}, nil
+	}))
+	if err != nil || probes.Load() != 1 || requests.Load() != 2 || result.Answer != "Verified." || result.Usage.InputTokens != 20 {
+		t.Fatalf("probes=%d requests=%d result=%+v err=%v", probes.Load(), requests.Load(), result, err)
+	}
+}
+
+func TestCodexModelFailureRetries(t *testing.T) {
+	binary := codexBinary(t)
 	for _, tc := range []struct {
 		name             string
 		status, requests int
@@ -239,15 +309,9 @@ func TestCodexModelFailureRetries(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			harness, err := NewHarness(ctx, binary, t.TempDir(), func(context.Context) (model.Config, error) {
-				return model.Config{Provider: "openai", Model: "gpt-5.4", APIKey: "fixture-key", BaseURL: server.URL + "/v1"}, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer harness.Close()
+			harness := fixtureHarness(t, ctx, binary, server.URL, "auto")
 			input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
-			_, err = harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+			_, err := harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
 				t.Fatal("unexpected tool execution")
 				return ToolObservation{}, nil
 			}))

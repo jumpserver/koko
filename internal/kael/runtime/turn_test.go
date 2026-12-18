@@ -168,7 +168,7 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 	}
 }
 
-func TestHistoryAndConfigurationBoundaries(t *testing.T) {
+func TestHistoryBoundaries(t *testing.T) {
 	before := []historyEntry{{ID: "a", Role: "user", Content: "question"}, {ID: "b", Role: "assistant", Content: "answer"}}
 	after := append(append([]historyEntry{}, before...), historyEntry{ID: "c", Role: "user", Content: "continue"})
 	if !matchesHistory(before, after) {
@@ -177,18 +177,6 @@ func TestHistoryAndConfigurationBoundaries(t *testing.T) {
 	after[0].Content = "edited"
 	if matchesHistory(before, after) {
 		t.Fatal("edited history reused")
-	}
-	cfg := model.Config{Provider: "deepseek", Model: "test", APIKey: "key", BaseURL: "https://example.test/v1"}
-	if validateConfig(cfg) == nil {
-		t.Fatal("Chat Completions provider accepted")
-	}
-	cfg.Provider = "compatible"
-	if err := validateConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg.BaseURL = "https://key@example.test/v1"
-	if validateConfig(cfg) == nil {
-		t.Fatal("URL credential accepted")
 	}
 }
 

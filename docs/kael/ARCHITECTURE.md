@@ -13,6 +13,7 @@
 | [internal/kael/service](../../internal/kael/service/service.go) | Conversation、Message、Panel、Run、工具调用、审批、Artifact、审计与 worker 调度 |
 | [internal/kael/runtime](../../internal/kael/runtime/harness.go) | 通过 stdio JSON-RPC 管理 Codex App Server、上下文、动态工具和回调 |
 | [internal/kael/model](../../internal/kael/model/types.go) | 模型配置、消息、usage 和错误值类型 |
+| [internal/kael/modelgateway](../../internal/kael/modelgateway/gateway.go) | 本机模型代理、会话鉴权、协议转换和逐次请求日志 |
 | [internal/kael/policy](../../internal/kael/policy/profiles.go) | Profile、工具风险、审批模式和 shell 参数级只读判定 |
 | [internal/kael/platformgateway](../../internal/kael/platformgateway/gateway.go) | Core OpenAPI Registry、Operation 筛选、请求构建、用户凭据转发与结果脱敏 |
 | [internal/kael/ports](../../internal/kael/ports/store.go) | Store/Tx 和 CapabilityProvider 接口 |
@@ -71,9 +72,20 @@ Message、Run 和结果提交各有幂等校验：同一个幂等键或回执序
 
 Core TerminalConfig 的 `CHAT_AI_*` 是模型配置与凭据来源。每次 Run 执行前读取配置，已开始的 turn 不热切模型。Chat AI 关闭或模型未配置不阻止 Kael 启动，但会拒绝执行 Run；Core 保存有效配置后可再次发起请求。
 
-模型端点必须支持 Responses API。Harness 不提供 Chat Completions 路径，明确拒绝 DeepSeek Provider 配置；Codex 对可重试的模型 HTTP 请求最多重试两次，流式响应中断后不重试。Kael 在服务端失败日志中记录 Codex 提供的错误类型、HTTP 状态码和可识别的连接错误。Harness 通过子进程环境接收模型密钥，不写入命令行、配置文件或客户端。
+Kael 内置的模型网关只在 `127.0.0.1` 随机端口提供 `POST /v1/responses`。Codex 子进程使用网关地址和随机会话令牌。令牌仅在对应 Run 执行期间生效，结束时撤销绑定并取消在途请求。网关按会话使用 Core 下发的模型、地址、密钥和代理，子进程不接收上游密钥。
 
-Luna 终端补全调用 `POST /kael/api/v1/command-suggestions`。Kael 直接请求同一端点的 Responses API。可用 `COMMAND_SUGGESTION_MODEL` 覆盖默认模型。请求包含 `question`、`environment` 和可选的 `history`（最多六条 user/assistant 消息）。Luna 还传入 `session_id`，供 Core 核对会话归属并匹配命令 ACL。返回数组最多包含三个 `{command, description, risk}` 对象。模型输出上限为 512 tokens，建议处理时限为 8 秒，用户问题经脱敏后进入 kael 审计记录。
+管理员在 Lina 的 Chat AI 设置中配置模型协议、网络代理和证书校验。Core 独立执行模型发现和连接测试。Kael 在下一次 Run 或终端补全时使用 Core 已保存的配置，无需重启。旧版 Core 未下发新字段时默认自动识别协议并校验证书。
+
+- `CHAT_AI_PROXY` 为空时直连。代理地址只支持 HTTP(S) 主机和可选端口，不允许携带凭据、非根路径、查询参数或片段。代理连接失败时不会改为直连。
+- `CHAT_AI_IGNORE_VERIFY_CERTS` 默认为 `false`。开启后跳过模型链路的 TLS 证书校验，无法确认服务端身份。Kael 本地的 `IGNORE_VERIFY_CERTS` 仅用于连接 Core。
+- `CHAT_AI_API_TYPE` 默认为 `auto`，也可固定为 `responses` 或 `chat_completions`。
+- 自动模式优先透传 Responses。配置的地址以 `/chat/completions` 结尾或 Provider 明确为 `chat_completions` 时直接使用 Chat。上游返回路由不存在或明确拒绝 Responses 时，网关尝试一次 Chat，转换成功后在该 Codex 会话内复用。若 Responses 接口直接返回标准 Chat 数据，网关就地转换。
+- Chat 路径转换消息、函数工具及回执，将 JSON 或 SSE 回复、工具调用和用量转换为 Responses 格式。需要完整消息历史，不支持依赖 `previous_response_id` 的请求、专有工具或厂商私有推理字段。
+- 鉴权失败、模型不存在、限流、超时或已开始输出时不切换协议。Codex 对可重试的 HTTP 请求最多重试两次，流式响应中断后不重试。
+
+网关在 Kael 本地服务日志中按请求记录身份与会话关联、请求 ID、上游协议、模型、状态、耗时和可用的 token 用量。一次自动切换的两次请求共享请求 ID。网关日志不记录密钥、令牌、提示词、回答或工具参数，不新增集中审计存储。
+
+Luna 终端补全调用 `POST /kael/api/v1/command-suggestions`。Kael 为每次补全创建临时网关会话，可用 `COMMAND_SUGGESTION_MODEL` 覆盖默认模型。请求包含 `question`、`environment` 和可选的 `history`（最多六条 user/assistant 消息）。Luna 还传入 `session_id`，供 Core 核对会话归属并匹配命令 ACL。返回数组最多包含三个 `{command, description, risk}` 对象。模型输出上限为 512 tokens，建议处理时限为 8 秒，用户问题经脱敏后进入 kael 审计记录。
 
 `bootstrap` 返回 `agent_engine=codex`、`agent_protocol_version=1`。`model.requested` / `model.completed` 的 `scope=agent_turn` 表示完整 turn，耗时包含工具和审批等待。ModelCall 与 ModelRequestCount 记录 turn，不能解释为 Codex 内部模型请求数；usage 使用 Codex 累积计数减去本 turn 起点。
 

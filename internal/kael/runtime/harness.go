@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/internal/kael/modelgateway"
+	"go.uber.org/zap"
 )
 
 const modelRequestMaxRetries = 2
@@ -65,6 +66,7 @@ type Harness struct {
 	mu           sync.Mutex
 	binary, root string
 	loader       model.ConfigLoader
+	gateway      *modelgateway.Gateway
 	info         model.Info
 	sessions     map[string]*harnessSession
 	closed       bool
@@ -73,6 +75,7 @@ type Harness struct {
 
 type harnessSession struct {
 	process                      *rpcProcess
+	upstream                     *modelgateway.Session
 	directory, thread, signature string
 	history                      []historyEntry
 	usage                        tokenUsage
@@ -92,9 +95,9 @@ type tokenUsage struct {
 	Reasoning int64 `json:"reasoningOutputTokens"`
 }
 
-func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoader) (*Harness, error) {
-	if loader == nil {
-		return nil, fmt.Errorf("Codex model configuration loader is required")
+func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoader, gateway *modelgateway.Gateway) (*Harness, error) {
+	if loader == nil || gateway == nil {
+		return nil, fmt.Errorf("Codex model configuration loader and gateway are required")
 	}
 	resolved, err := exec.LookPath(binary)
 	if err != nil {
@@ -117,7 +120,7 @@ func NewHarness(ctx context.Context, binary, root string, loader model.ConfigLoa
 	// may intentionally keep Chat AI disabled until an administrator configures
 	// the model in the UI. Load and validate it in Execute so Kael stays healthy
 	// and picks up the first valid configuration without a restart.
-	h := &Harness{binary: resolved, root: directory, loader: loader, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
+	h := &Harness{binary: resolved, root: directory, loader: loader, gateway: gateway, info: configInfo(model.Config{}), sessions: map[string]*harnessSession{}, stop: make(chan struct{})}
 	go h.reap()
 	return h, nil
 }
@@ -165,23 +168,6 @@ func parseCodexVersion(version string) ([3]uint64, bool) {
 		parsed[i] = value
 	}
 	return parsed, true
-}
-
-func validateConfig(config model.Config) error {
-	parsed, err := url.Parse(config.BaseURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || strings.TrimSpace(config.Model) == "" || strings.TrimSpace(config.APIKey) == "" {
-		return fmt.Errorf("Codex requires a Responses endpoint, model and API key in TerminalConfig")
-	}
-	if config.Provider == "deepseek" || config.Provider == "deep-seek" {
-		return fmt.Errorf("Codex requires Responses API; the DeepSeek Chat Completions adapter has been removed")
-	}
-	if config.Proxy != "" {
-		u, e := url.Parse(config.Proxy)
-		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
-			return fmt.Errorf("model proxy is invalid")
-		}
-	}
-	return nil
 }
 
 func modelIdleTimeout(config model.Config) time.Duration {
@@ -311,18 +297,18 @@ func (h *Harness) acquire(ctx context.Context, key, signature string, config mod
 	if err = os.MkdirAll(workspace, 0700); err != nil {
 		return nil, false, err
 	}
-	// No user Codex config, login, MCP servers, plugins, or inherited application secrets.
-	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "XDG_CONFIG_HOME=" + home, "KAEL_MODEL_API_KEY=" + config.APIKey}
-	for _, key := range []string{"TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "SYSTEMROOT"} {
+	upstream, err := h.gateway.NewSession(config)
+	if err != nil {
+		return nil, false, err
+	}
+	// Codex receives only the loopback endpoint and a process-scoped token.
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CODEX_HOME=" + home, "XDG_CONFIG_HOME=" + home, "KAEL_MODEL_API_KEY=" + upstream.Token()}
+	for _, key := range []string{"TMPDIR", "SYSTEMROOT"} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
-	if config.Proxy != "" {
-		env = append(env, "HTTPS_PROXY="+config.Proxy, "HTTP_PROXY="+config.Proxy, "ALL_PROXY="+config.Proxy)
-	}
-	// Install only a private runtime policy; provider credentials stay in child env.
-	baseURL, err := json.Marshal(strings.TrimRight(config.BaseURL, "/"))
+	baseURL, err := json.Marshal(upstream.BaseURL())
 	if err != nil {
 		return nil, false, err
 	}
@@ -341,6 +327,8 @@ request_max_retries = %d
 stream_max_retries = 0
 stream_idle_timeout_ms = %d
 [features]
+goals = false
+view_image = false
 shell_tool = false
 unified_exec = false
 code_mode = false
@@ -381,7 +369,7 @@ use_memories = false
 		dynamic = append(dynamic, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "inputSchema": tool.Parameters, "deferLoading": false})
 	}
 	params := map[string]any{"model": config.Model, "modelProvider": "kael", "cwd": workspace, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never", "environments": []any{}, "dynamicTools": dynamic, "developerInstructions": instructions(input), "config": map[string]any{
-		"model_providers.kael": map[string]any{"name": "Kael", "base_url": strings.TrimRight(config.BaseURL, "/"), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": modelRequestMaxRetries, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
+		"model_providers.kael": map[string]any{"name": "Kael", "base_url": upstream.BaseURL(), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": modelRequestMaxRetries, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
 	}}
 	var response struct {
 		Thread struct {
@@ -396,7 +384,7 @@ use_memories = false
 		proc.close()
 		return nil, false, fmt.Errorf("Codex returned no thread id")
 	}
-	s := &harnessSession{process: proc, directory: directory, thread: response.Thread.ID, signature: signature, busy: true, used: time.Now()}
+	s := &harnessSession{process: proc, upstream: upstream, directory: directory, thread: response.Thread.ID, signature: signature, busy: true, used: time.Now()}
 	h.sessions[key] = s
 	success = true
 	return s, false, nil
@@ -423,9 +411,6 @@ func (h *Harness) Execute(ctx context.Context, input Input, callbacks Callbacks)
 	}
 	config, err := h.loader(ctx)
 	if err != nil {
-		return completion, err
-	}
-	if err = validateConfig(config); err != nil {
 		return completion, err
 	}
 	contracts, tools, err := compileTools(input.Registrations)
@@ -457,6 +442,14 @@ func (h *Harness) Execute(ctx context.Context, input Input, callbacks Callbacks)
 			session.used = time.Now()
 		}
 	}()
+	release, err := session.upstream.Activate(ctx,
+		zap.String("subject_id", input.Run.SubjectID), zap.String("org_id", input.Run.OrganizationID),
+		zap.String("conversation_id", input.Run.ConversationID), zap.String("panel_session_id", input.Run.PanelSessionID),
+		zap.String("run_id", input.Run.ID))
+	if err != nil {
+		return completion, err
+	}
+	defer release()
 	turnInput := input
 	if reused {
 		turnInput.Messages = input.Messages[len(session.history):]
