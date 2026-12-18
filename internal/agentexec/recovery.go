@@ -52,7 +52,11 @@ func (r *Runtime) sessionAvailability(p Principal, result map[string]any) {
 	if s.closing || result["closed"] == true || (!s.info.ExpiresAt.IsZero() && !s.info.ExpiresAt.After(time.Now())) || (s.info.Status == "active" && s.connection == nil) {
 		return
 	}
-	for key, value := range r.publicSession(s.info) {
+	// Core may have created the ticket since the last background check.
+	info := s.info
+	info.AuthorizationURL = stringValue(result["authorization_url"])
+	info.TicketURL = stringValue(result["ticket_url"])
+	for key, value := range r.publicSession(info) {
 		if key == "connection_status" || key == "next_step" || key == "poll_after_ms" {
 			result[key] = value
 		}
@@ -127,7 +131,7 @@ func (r *Runtime) ListResources(ctx context.Context, p Principal, sessions bool,
 
 func sessionFields(value map[string]any) map[string]any {
 	result := make(map[string]any)
-	for _, key := range []string{"session_id", "action_id", "status", "asset_id", "account", "org_id", "protocol", "expires_at", "closed", "requires_terminal", "terminal_session_id", "approval_url", "result_expires_at", "capabilities"} {
+	for _, key := range []string{"session_id", "action_id", "status", "asset_id", "account", "org_id", "protocol", "expires_at", "closed", "requires_terminal", "terminal_session_id", "authorization_url", "ticket_url", "result_expires_at", "capabilities"} {
 		if item, ok := value[key]; ok {
 			result[key] = item
 		}

@@ -50,6 +50,8 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	var mu sync.Mutex
 	requests := 0
 	failedFollowups := 0
+	const tail = "脚本结尾"
+	script := strings.Repeat("#", 100*1024-len(tail)) + tail
 	var firstInput []any
 	var firstInstructions any
 	releaseCancelledRequest := make(chan struct{})
@@ -95,6 +97,9 @@ func TestCodexAppServerIntegration(t *testing.T) {
 		currentInput := body["input"].([]any)
 		if n == 1 {
 			firstInput, firstInstructions = currentInput, body["instructions"]
+			if !strings.Contains(string(encodedInput), script) {
+				t.Error("model request did not include the complete 100 KiB attachment")
+			}
 		}
 		if n == 3 && (len(currentInput) < len(firstInput) || !reflect.DeepEqual(firstInput, currentInput[:len(firstInput)]) || !reflect.DeepEqual(firstInstructions, body["instructions"])) {
 			t.Error("switching response language changed the existing model request prefix")
@@ -148,6 +153,8 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	}
 	defer harness.Close()
 	input := Input{Run: domain.Run{SubjectID: "user", OrganizationID: "org", ConversationID: "conversation", PanelSessionID: "panel"}, OutputMessageID: "out-1", Messages: []domain.Message{{ID: "in-1", Role: "user", Content: "Inspect the service and verify health."}}, Registrations: []domain.Registration{{ID: "registration", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`), AnnotationsJSON: json.RawMessage(`{"readOnlyHint":true}`)}}}
+	input.Messages[0].Parts = json.RawMessage(`[{"type":"text","text":"Inspect the service and verify health."},{"type":"artifact","artifact_id":"script"}]`)
+	input.Artifacts = map[string][]model.ContentPart{"script": {{Type: "text", Text: script}}}
 	calls := 0
 	input.Context = &domain.ContextSnapshot{Data: json.RawMessage(`{"response_language":"zh"}`)}
 	output := ""

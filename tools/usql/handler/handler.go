@@ -284,7 +284,12 @@ func (h *Handler) Run() error {
 	var lastErr error
 	for {
 		err := h.runStatements(&lastErr)
-		if !errors.Is(err, commandcontrol.ErrCommandCanceled) || h.control == nil || h.control.Closed() {
+		if h.control == nil || h.control.Closed() {
+			return err
+		}
+		if notice, ok := errors.AsType[commandcontrol.DenialNotice](err); ok {
+			fmt.Fprintln(stdout, string(notice))
+		} else if !errors.Is(err, commandcontrol.ErrCommandCanceled) {
 			return err
 		}
 		h.discardPending()

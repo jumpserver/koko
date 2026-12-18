@@ -261,7 +261,7 @@ Kael 不直接连接业务数据库。首次通过 BootstrapToken 注册 `kael` 
 | 单条消息 / 单个工具 schema | 各 64 KiB |
 | Registration / 单 turn 工具请求 | 64 / 128 |
 | 工具参数 / 结果 / Event payload | 128 KiB / 128 KiB / 256 KiB |
-| 单 Artifact / 提取文本 / 图片像素 | 20 MiB / 40 KiB / 4000 万像素 |
+| 单 Artifact / 单个 UTF-8 文本附件 / 图片像素 | 20 MiB / 512 KiB（超限拒绝，限额内读取全文） / 4000 万像素 |
 | Panel / Registration lease | 默认 2 分钟 |
 | Approval / Delivery 保留 | 默认 10 分钟 / 24 小时 |
 

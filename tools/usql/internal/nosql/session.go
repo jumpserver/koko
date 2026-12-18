@@ -346,6 +346,10 @@ func (r *runner) reportCommandError(err error) bool {
 	if err == nil || errors.Is(err, commandcontrol.ErrCommandCanceled) {
 		return false
 	}
+	if notice, ok := errors.AsType[commandcontrol.DenialNotice](err); ok {
+		fmt.Fprintln(r.terminal.Stdout(), string(notice))
+		return false
+	}
 	fmt.Fprintln(r.terminal.Stderr(), "error:", err)
 	return true
 }

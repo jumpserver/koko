@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -357,23 +357,22 @@ func (s *Service) CreateArtifact(ctx context.Context, principal domain.Principal
 	}
 	extractedText := ""
 	if kind == "file" && textArtifact(mediaType, name) {
-		textFile, openErr := os.Open(target)
-		if openErr == nil {
-			text, readErr := io.ReadAll(io.LimitReader(textFile, domain.MaxExtractedTextBytes+1))
-			_ = textFile.Close()
-			if len(text) > domain.MaxExtractedTextBytes {
-				end := domain.MaxExtractedTextBytes
-				for end > 0 && !utf8.RuneStart(text[end]) {
-					end--
-				}
-				text = text[:end]
-			}
-			if readErr == nil && utf8.Valid(text) {
-				extractedText = string(text)
-			}
+		if size > domain.MaxExtractedTextBytes {
+			_ = os.Remove(target)
+			return nil, serviceError(Invalid, "artifact_text_too_large", fmt.Sprintf("text attachment exceeds the %d KiB limit", domain.MaxExtractedTextBytes/1024), nil)
 		}
+		text, readErr := os.ReadFile(target)
+		if readErr != nil {
+			_ = os.Remove(target)
+			return nil, serviceError(Internal, "artifact_store_failed", "artifact text could not be read", readErr)
+		}
+		if !utf8.Valid(text) {
+			_ = os.Remove(target)
+			return nil, serviceError(Invalid, "artifact_invalid_encoding", "text attachment must be UTF-8 encoded", nil)
+		}
+		extractedText = string(text)
 	}
-	if sensitiveArtifactName(name) || containsAuditSecret(extractedText) {
+	if sensitiveArtifactName(name) || containsArtifactSecret(extractedText) {
 		_ = os.Remove(target)
 		return nil, serviceError(Invalid, "artifact_sensitive", "artifact name or extracted text contains sensitive data", nil)
 	}

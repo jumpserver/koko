@@ -243,7 +243,11 @@ func (s *Server) MatchCommandACL(command string) CommandACLDecision {
 		token := s.connOpts.authInfo
 		shell = session.UsesShellACL(token.Protocol, &token.Platform)
 	}
-	match := session.MatchCommandACL(s.commandACLs, command, shell)
+	return matchCommandACL(s.commandACLs, command, shell)
+}
+
+func matchCommandACL(rules model.CommandACLs, command string, shell bool) CommandACLDecision {
+	match := session.MatchCommandACL(rules, command, shell)
 	if match.ACL == nil {
 		return CommandACLDecision{Action: model.ActionUnknown}
 	}
@@ -959,9 +963,18 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 		ans := make([]string, len(questions))
 		for i := range questions {
 			q := questions[i]
-			vt.SetPrompt(questions[i])
-			logger.Debugf("Conn[%s] keyboard auth question %d [ %s ]", s.UserConn.ID(), i, q)
-			if strings.Contains(strings.ToLower(q), "password") {
+
+			// Write multiline prompts directly so the line editor doesn't wrap content such as QR codes.
+			prompt := q
+			if lastNewline := strings.LastIndexByte(q, '\n'); lastNewline >= 0 {
+				utils.IgnoreErrWriteString(s.UserConn, q[:lastNewline+1])
+				prompt = q[lastNewline+1:]
+			}
+
+			vt.SetPrompt(prompt)
+			logger.Debugf("Conn[%s] keyboard auth question %d", s.UserConn.ID(), i)
+
+			if strings.Contains(strings.ToLower(prompt), "password") {
 				if password != "" {
 					ans[i] = password
 					continue
@@ -974,7 +987,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 			if echos[i] {
 				line, err2 = vt.ReadLine()
 			} else {
-				line, err2 = vt.ReadPassword(q)
+				line, err2 = vt.ReadPassword(prompt)
 			}
 			if err2 != nil {
 				logger.Errorf("Conn[%s] keyboard auth read err: %s", s.UserConn.ID(), err2)

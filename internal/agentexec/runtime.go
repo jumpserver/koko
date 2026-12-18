@@ -242,7 +242,7 @@ func (r *Runtime) Connect(ctx context.Context, p Principal, asset, account, prot
 		}
 		existing.lastUsed = time.Now()
 		existing.info.Capabilities = executionCapabilities(info.Capabilities, existing.connection)
-		existing.info.AuthorizationStatus = info.AuthorizationStatus
+		existing.info.updateAuthorization(info)
 		return r.publicSession(existing.info), nil
 	}
 	// A durable operation is never opened again after its process-local
@@ -295,6 +295,13 @@ func (r *Runtime) Connect(ctx context.Context, p Principal, asset, account, prot
 	return r.publicSession(info), nil
 }
 
+func (s *Session) updateAuthorization(checked Session) {
+	s.AuthorizationStatus = checked.Status
+	s.RequiresTerminal = checked.RequiresTerminal
+	s.AuthorizationURL = checked.AuthorizationURL
+	s.TicketURL = checked.TicketURL
+}
+
 func (r *Runtime) publicSession(s Session) map[string]any {
 	result := map[string]any{"session_id": s.ID, "action_id": s.ActionID, "status": s.Status}
 	authorization := s.AuthorizationStatus
@@ -310,7 +317,7 @@ func (r *Runtime) publicSession(s Session) map[string]any {
 	if s.Status == "active" {
 		result["connection_status"], result["next_step"] = "ready", "submit_operation"
 	} else if s.Status == "awaiting_approval" {
-		result["next_step"] = "open_approval"
+		result["next_step"] = connectionApprovalStep(s.AuthorizationURL, s.TicketURL, "poll_connection")
 	} else if s.Status == "failed" || s.Status == "context_lost" || s.Status == "closed" {
 		result["connection_status"], result["next_step"] = s.Status, "create_session"
 	}
@@ -334,8 +341,11 @@ func (r *Runtime) publicSession(s Session) map[string]any {
 	if result["next_step"] != "poll_connection" {
 		delete(result, "poll_after_ms")
 	}
-	if s.ApprovalURL != "" {
-		result["approval_url"] = s.ApprovalURL
+	if s.AuthorizationURL != "" {
+		result["authorization_url"] = s.AuthorizationURL
+	}
+	if s.TicketURL != "" {
+		result["ticket_url"] = s.TicketURL
 	}
 	return result
 }
@@ -399,22 +409,29 @@ func (r *Runtime) sessionCall(ctx context.Context, s Session, operation string, 
 	return r.core.Call(ctx, path, extra, result)
 }
 
-// Only retry the status check while the user is completing authorization.
-// Credential release and dispatch must never be replayed by this loop.
 func (r *Runtime) checkOpeningSession(ctx context.Context, info Session) (Session, error) {
-	const maxRetries = 3
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return Session{}, err
-		}
+	return checkApproval(ctx, info.Status == "awaiting_approval", func() (Session, error) {
 		var checked Session
 		err := r.sessionCall(ctx, info, "check", nil, &checked)
+		return checked, err
+	})
+}
+
+// Only retry approval checks. Credential release and dispatch claims must never be replayed.
+func checkApproval[T any](ctx context.Context, retryTransient bool, check func() (T, error)) (T, error) {
+	const maxRetries = 3
+	var zero T
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		checked, err := check()
 		if err == nil {
 			return checked, nil
 		}
 		var failure *CoreError
-		if info.Status != "awaiting_approval" || attempt == maxRetries || !errors.As(err, &failure) {
-			return Session{}, err
+		if !retryTransient || attempt == maxRetries || !errors.As(err, &failure) {
+			return zero, err
 		}
 		switch failure.Status {
 		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
@@ -422,11 +439,11 @@ func (r *Runtime) checkOpeningSession(ctx context.Context, info Session) (Sessio
 			delay := max(time.Second<<attempt, time.Duration(failure.RetryAfterMS)*time.Millisecond)
 			select {
 			case <-ctx.Done():
-				return Session{}, ctx.Err()
+				return zero, ctx.Err()
 			case <-time.After(delay):
 			}
 		default:
-			return Session{}, err
+			return zero, err
 		}
 	}
 }
@@ -451,9 +468,7 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 			return
 		}
 		s.mu.Lock()
-		s.info.AuthorizationStatus = checked.Status
-		s.info.RequiresTerminal = checked.RequiresTerminal
-		s.info.ApprovalURL = checked.ApprovalURL
+		s.info.updateAuthorization(checked)
 		s.mu.Unlock()
 		if checked.RequiresTerminal {
 			fail(errors.New("this connection requires a controlled web terminal; call open_terminal with this session_id"))
@@ -760,7 +775,10 @@ func (r *Runtime) run(ctx context.Context, action Action, s *liveSession) {
 	s.mu.Unlock()
 	finish := func(state string, result map[string]any) { r.finish(action.ID, state, result) }
 	for {
-		checked, err := r.authorize(queueCtx, action, info)
+		// Core reuses the ticket for this action ID even if the first response was lost.
+		checked, err := checkApproval(queueCtx, action.Kind == "execute_command", func() (Action, error) {
+			return r.authorize(queueCtx, action, info)
+		})
 		if err != nil {
 			if queueCtx.Err() != nil {
 				finish("expired", map[string]any{"error": "approval or queue timeout"})

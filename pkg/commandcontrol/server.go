@@ -228,7 +228,7 @@ func (s *Session) serveRequest(ctx context.Context, msgs <-chan incoming, contro
 	default:
 		return errProtocol
 	}
-	reply := message{Type: "decision", ID: req.ID, Action: d.Action, Message: d.Message, InputOffset: d.InputOffset}
+	reply := message{Type: "decision", ID: req.ID, Action: d.Action, Message: d.Message, Notice: d.Notice, InputOffset: d.InputOffset}
 	if d.Action == Deny && d.InputOffset != 0 {
 		// Clients already understand Cancel as a request to discard this paste.
 		// Keep the review rejection distinct in the result and the audit.

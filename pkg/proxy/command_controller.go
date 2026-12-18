@@ -46,8 +46,9 @@ type databaseCommand struct {
 }
 
 type databaseController struct {
-	server  *Server
-	notices chan databaseNotice
+	server             *Server
+	notices            chan databaseNotice
+	mongoOperationACLs model.CommandACLs
 	// Serve serializes callbacks. A MongoDB script or Redis cluster command
 	// can have one operation pending beneath its own execution record.
 	pending     map[uint64]*databaseCommand
@@ -65,18 +66,28 @@ type databaseController struct {
 const databaseApprovalTimeout = 15 * time.Minute
 
 func newDatabaseController(s *Server) *databaseController {
-	return &databaseController{server: s, notices: make(chan databaseNotice), pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand)}
+	c := &databaseController{server: s, notices: make(chan databaseNotice), pending: make(map[uint64]*databaseCommand), queued: make(map[uint64]*databaseCommand)}
+	if s.isDatabaseSession() && s.connOpts.authInfo.Protocol == srvconn.ProtocolMongoDB {
+		// Review the submitted JavaScript only. Filter before matching so a
+		// review rule cannot shadow a later denial on the evaluated operation.
+		for _, rule := range s.commandACLs {
+			if rule.Action != model.ActionReview {
+				c.mongoOperationACLs = append(c.mongoOperationACLs, rule)
+			}
+		}
+	}
+	return c
 }
 
 // Existing ACLs can match text as originally typed, including one line of a
 // multiline paste. Preserve first-match ordering for each representation.
 // A single Core command record and review can carry only one restrictive ACL.
-func (s *Server) matchDatabaseACL(representations ...string) (CommandACLDecision, error) {
+func matchDatabaseACL(rules model.CommandACLs, representations ...string) (CommandACLDecision, error) {
 	best := CommandACLDecision{Action: model.ActionUnknown}
 	if len(representations) == 0 {
 		return best, errors.New("missing database operation name")
 	}
-	if len(s.commandACLs) == 0 {
+	if len(rules) == 0 {
 		return best, nil
 	}
 	var conflict error
@@ -100,7 +111,7 @@ func (s *Server) matchDatabaseACL(representations ...string) (CommandACLDecision
 			}
 		}
 		for _, input := range inputs {
-			match := s.MatchCommandACL(input)
+			match := matchCommandACL(rules, input, false)
 			switch match.Action {
 			case model.ActionUnknown:
 			case model.ActionAccept:
@@ -190,11 +201,26 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 	if !s.allowsCommandKind(req.Kind) {
 		return deny("unsupported command kind for database session")
 	}
-	rule, err := s.matchDatabaseACL(aclInputs...)
+	forbidden := func(text string) (commandcontrol.Decision, error) {
+		lang := s.connOpts.getLang()
+		command := terminalReviewText(text)
+		// Bound only the terminal notice, leaving the ACL input and audit intact.
+		limit := commandcontrol.MaxMessageBytes - len(utils.WrapperString(commandForbiddenMessage(lang, "..."), utils.Red))
+		if len(command) > limit {
+			command = strings.ToValidUTF8(command[:limit], "") + "..."
+		}
+		message := utils.WrapperString(commandForbiddenMessage(lang, command), utils.Red)
+		return commandcontrol.Decision{ID: req.ID, Action: commandcontrol.Deny, Message: message, Notice: true}, nil
+	}
+	rules := s.commandACLs
+	if req.Kind == commandcontrol.KindMongoOperation {
+		rules = c.mongoOperationACLs
+	}
+	rule, err := matchDatabaseACL(rules, aclInputs...)
 	item.CmdFilterACLId, item.CmdGroupId = rule.ACLID, rule.ItemID
 	if err != nil {
 		item.RiskLevel = model.RejectLevel
-		return deny(err.Error())
+		return forbidden(item.Command)
 	}
 	if item.actor.primary && item.actor.source == model.CommandSourceAI && req.ParentID == 0 && s.consumeDatabaseGrant(req, rule) {
 		if rule.Action == model.ActionReview {
@@ -207,7 +233,11 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 	switch rule.Action {
 	case model.ActionReject:
 		item.RiskLevel = model.RejectLevel
-		return deny("command rejected by ACL")
+		// Match the terminal parser only when the match is part of the safe display text.
+		if !nested && !item.private && rule.Matched != "" && strings.Contains(item.Command, rule.Matched) {
+			return forbidden(rule.Matched)
+		}
+		return forbidden(item.Command)
 	case model.ActionWarning:
 		item.RiskLevel = model.WarningLevel
 	case model.ActionNotifyAndWarn, model.ActionReview:
@@ -217,14 +247,14 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 		}
 		reviewText := item.Command
 		if item.private {
-			return deny("database command cannot be safely displayed for confirmation")
+			return forbidden(item.Command)
 		}
 		if nested {
 			// Generated arguments can contain earlier query results. Only present
 			// them if the actor already supplied this exact public command.
 			if parent.private || req.Command != parent.Command {
 				item.RiskLevel = model.RejectLevel
-				return deny("generated database operation cannot be displayed in full for confirmation")
+				return forbidden(item.Command)
 			}
 			reviewText = parent.Command
 		}
@@ -292,7 +322,7 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 			}
 			if !approved {
 				item.RiskLevel = model.ReviewReject
-				return deny("command review rejected")
+				return forbidden(item.Command)
 			}
 			item.RiskLevel = model.ReviewAccept
 		}
@@ -304,7 +334,7 @@ func (c *databaseController) Authorize(ctx context.Context, req commandcontrol.R
 		}
 	case model.ActionAccept, model.ActionUnknown:
 	default:
-		return deny("unsupported command ACL action")
+		return forbidden(item.Command)
 	}
 	if err := ctx.Err(); err != nil {
 		return commandcontrol.Decision{}, err
@@ -473,10 +503,9 @@ func (c *databaseController) confirm(ctx context.Context, cancel context.CancelF
 		return err
 	}
 	lang := c.server.connOpts.getLang()
-	command := terminalReviewText(sql)
-	message := command + utils.CharNewLine + commandWarningPrompt(lang)
+	message := commandWarningPrompt(lang)
 	if action == model.ActionReview {
-		message = commandReviewPrompt(lang, command)
+		message = commandReviewPrompt(lang, terminalReviewText(sql))
 	}
 	for {
 		if err := c.display(ctx, utils.CharNewLine+message+utils.CharNewLine, prompt); err != nil {

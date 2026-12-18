@@ -89,12 +89,25 @@ type Transfer struct {
 	ExpiresAt              *time.Time        `json:"expires_at,omitempty"`
 }
 
+func connectionApprovalStep(authorizationURL, ticketURL, waitStep string) string {
+	if authorizationURL != "" {
+		return "open_authorization"
+	}
+	if ticketURL != "" {
+		return "open_approval"
+	}
+	return waitStep
+}
+
 func describeAction(action *Action, p Principal) {
 	action.Terminal = terminalState(action.Status)
 	if action.NextStep == "" {
 		switch action.Status {
 		case "awaiting_approval":
 			action.NextStep = "open_approval"
+			if action.Kind == "connect_asset" {
+				action.NextStep = connectionApprovalStep(action.AuthorizationURL, action.TicketURL, "poll_action")
+			}
 		case "awaiting_input":
 			action.NextStep = "open_terminal"
 		case "unknown":
@@ -113,10 +126,11 @@ func describeAction(action *Action, p Principal) {
 	if action.EvidencePending || action.NextOffset != nil {
 		action.NextStep = "read_output"
 	}
-	if action.Status == "accepted" || action.Status == "queued" || action.Status == "dispatching" || action.Status == "running" || action.EvidencePending {
+	if action.Status == "accepted" || action.Status == "queued" || action.Status == "dispatching" || action.Status == "running" ||
+		action.NextStep == "poll_action" || action.EvidencePending {
 		action.PollAfterMS = 1000
 	}
-	if action.NextStep == "open_approval" || action.NextStep == "open_terminal" {
+	if action.NextStep == "open_authorization" || action.NextStep == "open_approval" || action.NextStep == "open_terminal" {
 		action.PollAfterMS = 0
 	}
 	if (action.Kind != "file_upload" && action.Kind != "file_download") || p.Resource == "" {

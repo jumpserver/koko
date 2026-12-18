@@ -107,7 +107,14 @@ type Decision struct {
 	ID          uint64
 	Action      Action
 	Message     string
+	Notice      bool // Message is ready for terminal display instead of an error detail.
 }
+
+// DenialNotice carries a safe terminal message separately from the error used for logging.
+type DenialNotice string
+
+func (DenialNotice) Error() string { return ErrDenied.Error() }
+func (DenialNotice) Unwrap() error { return ErrDenied }
 
 type ExecutionStatus string
 

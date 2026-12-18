@@ -17,6 +17,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/httplib"
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/logger"
 )
 
 const corePrefix = "/api/v1/terminal/agent/"
@@ -62,7 +63,8 @@ type Session struct {
 	SessionToken        string         `json:"session_token,omitempty"`
 	TerminalSessionID   string         `json:"terminal_session_id,omitempty"`
 	Protocol            string         `json:"protocol,omitempty"`
-	ApprovalURL         string         `json:"approval_url,omitempty"`
+	AuthorizationURL    string         `json:"authorization_url,omitempty"`
+	TicketURL           string         `json:"ticket_url,omitempty"`
 	ExpiresAt           time.Time      `json:"expires_at,omitempty"`
 	RequiresTerminal    bool           `json:"requires_terminal,omitempty"`
 	Capabilities        map[string]any `json:"capabilities,omitempty"`
@@ -77,6 +79,8 @@ type Action struct {
 	Request              map[string]any `json:"request,omitempty"`
 	RequestHash          string         `json:"request_hash,omitempty"`
 	Result               map[string]any `json:"result,omitempty"`
+	AuthorizationURL     string         `json:"authorization_url,omitempty"`
+	TicketURL            string         `json:"ticket_url,omitempty"`
 	ApprovalURL          string         `json:"approval_url,omitempty"`
 	CancelRequested      bool           `json:"cancel_requested,omitempty"`
 	AuditStatus          string         `json:"audit_status,omitempty"`
@@ -121,8 +125,13 @@ func NewCoreClient(base string, key model.AccessKey) (*CoreClient, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || key.ID == "" || key.Secret == "" {
 		return nil, errors.New("valid Core address and registered component credentials are required")
 	}
+	transport := httplib.NewTransport(false)
+	if tr, ok := transport.(*http.Transport); ok {
+		// Retire idle connections before Core's 2s keep-alive races the next approval poll.
+		tr.IdleConnTimeout = time.Second
+	}
 	return &CoreClient{base: strings.TrimRight(base, "/"), sign: httplib.SigAuth{KeyID: key.ID, SecretID: key.Secret},
-		client: &http.Client{Timeout: 10 * time.Second, Transport: httplib.NewTransport(false), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		client: &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *CoreClient) Call(ctx context.Context, path string, body, result any) error {
@@ -141,6 +150,7 @@ func (c *CoreClient) Call(ctx context.Context, path string, body, result any) er
 	}
 	response, err := c.client.Do(req)
 	if err != nil {
+		logger.Debugf("Agent Core transport error for %s: %v", path, err)
 		return &CoreError{Status: http.StatusServiceUnavailable, Operation: path}
 	}
 	defer response.Body.Close()
