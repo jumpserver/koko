@@ -165,10 +165,14 @@ func (p *Provider) Record(_ context.Context, g *core.Grant, record core.AuditRec
 	if record.StartedAt.IsZero() {
 		record.StartedAt = time.Now()
 	}
-	if record.FinishedAt.IsZero() {
+	if record.FinishedAt.IsZero() && record.CommandID == uuid.Nil {
 		record.FinishedAt = time.Now()
 	}
-	return p.write(g, ls, AuditEntry{Type: "query", ExecutionID: record.ID, SQL: record.SQL, Output: record.Output, Error: record.Error, StartedAt: record.StartedAt, FinishedAt: record.FinishedAt, RiskLevel: record.RiskLevel})
+	entry := AuditEntry{Type: "query", ExecutionID: record.ID, SQL: record.SQL, Output: record.Output, Error: record.Error, StartedAt: record.StartedAt, FinishedAt: record.FinishedAt, RiskLevel: record.RiskLevel}
+	if record.CommandID != uuid.Nil {
+		entry.ID, entry.Timestamp = "audit_"+record.CommandID.String(), record.StartedAt.UTC()
+	}
+	return p.write(g, ls, entry)
 }
 
 func (p *Provider) Close(_ context.Context, g *core.Grant) error {
@@ -205,14 +209,17 @@ func (p *Provider) Mask(_ *core.Grant, _, _ string, value any) (any, bool) { ret
 func (p *Provider) write(g *core.Grant, ls *localSession, entry AuditEntry) error {
 	p.auditMu.Lock()
 	defer p.auditMu.Unlock()
-	id, err := uuid.NewRandom()
-	if err != nil {
-		return errors.New("secure_random_unavailable")
+	if entry.ID == "" {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return errors.New("secure_random_unavailable")
+		}
+		entry.ID, entry.Timestamp = "audit_"+id.String(), time.Now().UTC()
 	}
 	entry.Version = 1
-	entry.ID, entry.SessionID = "audit_"+id.String(), g.ID
+	entry.SessionID = g.ID
 	entry.Selector, entry.Name, entry.Protocol = g.AssetID, g.AssetName, g.Config.Dialect
-	entry.RemoteAddr, entry.Timestamp = ls.remote, time.Now().UTC()
+	entry.RemoteAddr = ls.remote
 	entry.SQL = g.RedactCredentials(entry.SQL)
 	entry.Output = core.BoundedAuditOutput(g.RedactCredentials(entry.Output))
 	entry.Error = core.BoundedAuditOutput(g.RedactCredentials(entry.Error))

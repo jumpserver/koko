@@ -113,6 +113,7 @@ type outbox struct {
 	owner            *bolt.DB
 	dir              string
 	mu               sync.Mutex
+	activeCommands   sync.Map // filenames being finalized, released on process exit
 	visibilityChecks sync.Map // session IDs with an outstanding Core visibility request
 }
 
@@ -332,6 +333,9 @@ func (p *CoreProvider) flush(ctx context.Context) {
 			return
 		}
 		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			continue
+		}
+		if _, active := p.spool.activeCommands.Load(file.Name()); active {
 			continue
 		}
 		path := filepath.Join(p.spool.dir, file.Name())

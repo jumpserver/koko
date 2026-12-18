@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
@@ -259,6 +260,10 @@ type AuditRecord struct {
 	// The execution owner has classified this record, including normal risk.
 	// Do not infer a warning again from SQL that may never have been sent.
 	RiskClassified bool
+
+	// A nonzero CommandID reserves one file until Record is called with a
+	// FinishedAt, even on preflight failure. Other records are append-only.
+	CommandID uuid.UUID
 }
 
 type Control struct {
