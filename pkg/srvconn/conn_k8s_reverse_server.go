@@ -110,11 +110,11 @@ func (k *K8sReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	proxy := httputil.ReverseProxy{
 		Transport: transport,
-		Director: func(req *http.Request) {
-			req.URL.Scheme = targetUrl.Scheme
-			req.URL.Host = targetUrl.Host
-			req.Header.Set("Host", targetUrl.Host)
-			req.Header.Del("Authorization")
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.SetURL(targetUrl)
+			req.Out.Host = req.In.Host
+			req.SetXForwarded()
+			req.Out.Header.Del("Authorization")
 		},
 	}
 	logger.Debugf("k8s reverse proxy request start: %s", r.URL.Path)
