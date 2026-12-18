@@ -91,8 +91,14 @@ func TestPublicKeyCompletionAfterSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go server.Serve(ln)
-	defer server.Close()
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		if err := <-done; !errors.Is(err, ssh.ErrServerClosed) {
+			t.Errorf("SSH server stopped: %v", err)
+		}
+	})
 	dial := func(methods ...gossh.AuthMethod) error {
 		client, err := gossh.Dial("tcp", ln.Addr().String(), &gossh.ClientConfig{User: "user@sftp@asset@host", Auth: methods, HostKeyCallback: gossh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
 		if err == nil {

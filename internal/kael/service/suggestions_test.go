@@ -25,7 +25,9 @@ func TestCommandSuggestions(t *testing.T) {
 		if r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer test" || body["model"] != "fast" || body["max_output_tokens"] != float64(512) || body["tools"] != nil {
 			t.Error("unexpected provider request")
 		}
-		w.Write([]byte(`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"[{\"command\":\"pwd\",\"description\":\"Current directory\",\"risk\":\"low\"}]"}]}]}`))
+		if _, err := w.Write([]byte(`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"[{\"command\":\"pwd\",\"description\":\"Current directory\",\"risk\":\"low\"}]"}]}]}`)); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer server.Close()
 	svc := Service{store: store.NewMemory(), suggestionModel: "fast",
