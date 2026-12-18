@@ -343,7 +343,10 @@ func TestUSQLCloseUnblocksPTYWrite(t *testing.T) {
 		t.Fatal("USQL close blocked behind the pending PTY write")
 	}
 	select {
-	case <-written:
+	case err := <-written:
+		if err == nil {
+			t.Fatal("blocked PTY write succeeded after USQL close")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("USQL close did not unblock the PTY write")
 	}

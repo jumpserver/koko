@@ -25,7 +25,7 @@ linters:
       - linters:
           - staticcheck
         path: '^internal/usqltls/mongo\.go$'
-        text: 'SA1019: x509\.(IsEncryptedPEMBlock|DecryptPEMBlock) has been deprecated'
+        text: 'SA1019: (crypto/)?x509\.(IsEncryptedPEMBlock|DecryptPEMBlock) has been deprecated'
     paths:
       - cmd/demo
       - cmd/i18ntool

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -131,7 +132,10 @@ func TestBridgeCancelsBlockedUSQLInput(t *testing.T) {
 		t.Fatal("cancelled bridge did not close the blocked USQL connection")
 	}
 	select {
-	case <-written:
+	case err := <-written:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("write after bridge cancellation: got %v, want %v", err, io.ErrClosedPipe)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge cancellation left user input blocked")
 	}
