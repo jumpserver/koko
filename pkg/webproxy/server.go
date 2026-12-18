@@ -7,12 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 
+	"github.com/jumpserver/koko/internal/proxytrust"
 	"github.com/jumpserver/koko/pkg/logger"
 )
 
@@ -32,7 +32,7 @@ type Server struct {
 }
 
 func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
-	policy, err := webProxyPolicy(os.Getenv("TRUSTED_PROXY_CIDRS"))
+	policy, err := proxytrust.FromEnv(nil)
 	if err != nil {
 		return nil, err
 	}

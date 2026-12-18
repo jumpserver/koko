@@ -32,8 +32,14 @@ func TestTerminalSFTPChannelLifetime(t *testing.T) {
 			_ = files.Serve()
 		}},
 	}
-	go server.Serve(listener)
-	defer server.Close()
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		if err := <-done; !errors.Is(err, ssh.ErrServerClosed) {
+			t.Errorf("SSH server stopped: %v", err)
+		}
+	})
 
 	challenges := 0
 	client, err := NewSSHClient(SSHClientHost("127.0.0.1"), SSHClientPort(listener.Addr().(*net.TCPAddr).Port),

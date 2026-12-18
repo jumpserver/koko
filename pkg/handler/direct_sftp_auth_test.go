@@ -25,17 +25,24 @@ import (
 // Exercise both SSH handshakes and the SFTP subsystem. Core is the only
 // external service replaced here.
 func TestDirectSFTPInteractive(t *testing.T) {
-	listen := func() net.Listener {
+	listen := func(srv *ssh.Server) net.Listener {
 		t.Helper()
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ln) }()
+		t.Cleanup(func() {
+			_ = srv.Close()
+			if err := <-done; !errors.Is(err, ssh.ErrServerClosed) {
+				t.Errorf("SSH server stopped: %v", err)
+			}
+		})
 		return ln
 	}
 	var attempts atomic.Int32
 	var passwordOnly, revoked, platformMFA, slowOTP atomic.Bool
-	target := listen()
 	asset := &ssh.Server{
 		PasswordHandler: func(_ ssh.Context, pwd string) error {
 			if passwordOnly.Load() && pwd == "stored" {
@@ -64,8 +71,7 @@ func TestDirectSFTPInteractive(t *testing.T) {
 			_ = server.Serve()
 		}},
 	}
-	go asset.Serve(target)
-	defer asset.Close()
+	target := listen(asset)
 
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -121,10 +127,8 @@ func TestDirectSFTPInteractive(t *testing.T) {
 	}
 	koko := &Server{jmsService: jms}
 	koko.UpdateTerminalConfig(model.TerminalConfig{PasswordAuth: true})
-	entry := listen()
 	server := &ssh.Server{PasswordHandler: koko.PasswordAuth, SubsystemHandlers: map[string]ssh.SubsystemHandler{"sftp": koko.SFTPHandler}}
-	go server.Serve(entry)
-	defer server.Close()
+	entry := listen(server)
 	dial := func(user, ticket, otp string) (*gossh.Client, error) {
 		return gossh.Dial("tcp", entry.Addr().String(), &gossh.ClientConfig{
 			User: user, HostKeyCallback: gossh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second,
