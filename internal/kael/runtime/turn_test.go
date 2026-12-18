@@ -144,6 +144,24 @@ func TestCrossThreadEventsAndPartialStreamFailClosed(t *testing.T) {
 		}
 	}
 }
+func TestTurnOutputLimit(t *testing.T) {
+	first := strings.Repeat("a", domain.MaxMessageBytes-5)
+	session, _ := testSession([]rpcMessage{
+		event("item/agentMessage/delta", map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "first", "delta": first}),
+		event("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "id": "second", "text": "中文"}}),
+	})
+	var emitted strings.Builder
+	cb := Callbacks{MessageDelta: func(delta string) error { emitted.WriteString(delta); return nil }}
+	result, err := runTurn(t.Context(), session, "turn", Input{}, nil, cb)
+	var failure *model.ProviderError
+	if !errors.As(err, &failure) || failure.Kind != model.ErrorOutputLimitExceeded || failure.Retryable || failure.OutputBytes != domain.MaxMessageBytes+3 {
+		t.Fatalf("unexpected output limit error: %+v", failure)
+	}
+	if result.Answer != first+"\n\n中" || emitted.String() != result.Answer {
+		t.Fatalf("unexpected partial output: %d bytes", emitted.Len())
+	}
+}
+
 func TestFailedTurnDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		info, message, details, want string

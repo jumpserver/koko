@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/kael/domain"
@@ -256,8 +256,8 @@ func (s *Service) persistMessageDelta(ctx context.Context, run *domain.Run, outp
 		if err != nil {
 			return err
 		}
-		if len(message.Content)+len(text) > domain.MaxMessageBytes {
-			return fmt.Errorf("assistant message exceeds configured limit")
+		if _, err = model.LimitOutput(len(message.Content), text); err != nil {
+			return err
 		}
 		message.Content += text
 		parts, _ := json.Marshal([]domain.MessagePart{{Type: "text", Text: message.Content}})
@@ -269,12 +269,21 @@ func (s *Service) persistMessageDelta(ctx context.Context, run *domain.Run, outp
 		if err != nil {
 			return err
 		}
-		_, deliveries, err := event.Project(tx, "message.delta", "message", message.ID, "run", event.References{ConversationID: run.ConversationID, RunID: run.ID, MessageID: message.ID}, map[string]any{"delta": text, "role": "assistant"}, []domain.PanelSession{*panel}, now)
-		if err != nil {
-			return err
-		}
-		for _, delivery := range deliveries {
-			notify = append(notify, delivery.PanelSessionID)
+		// One byte can expand to six in JSON. Leave room for the event fields.
+		refs := event.References{ConversationID: run.ConversationID, RunID: run.ID, MessageID: message.ID}
+		for rest := text; rest != ""; {
+			end := min(len(rest), domain.MaxEventPayloadBytes/8)
+			for end > 1 && end < len(rest) && !utf8.RuneStart(rest[end]) {
+				end--
+			}
+			_, deliveries, err := event.Project(tx, "message.delta", "message", message.ID, "run", refs, map[string]any{"delta": rest[:end], "role": "assistant"}, []domain.PanelSession{*panel}, now)
+			if err != nil {
+				return err
+			}
+			for _, delivery := range deliveries {
+				notify = append(notify, delivery.PanelSessionID)
+			}
+			rest = rest[end:]
 		}
 		return nil
 	})
@@ -682,6 +691,9 @@ func (s *Service) finishFailed(run *domain.Run, output *domain.Message, failure 
 	}
 	var providerErr *model.ProviderError
 	if errors.As(failure, &providerErr) {
+		if providerErr.Kind == model.ErrorOutputLimitExceeded {
+			fields = append(fields, zap.Int("output_bytes", providerErr.OutputBytes), zap.Int("limit_bytes", domain.MaxMessageBytes))
+		}
 		if providerErr.Status != 0 {
 			fields = append(fields, zap.Int("http_status", providerErr.Status))
 		}

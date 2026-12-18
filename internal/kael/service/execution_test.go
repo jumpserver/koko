@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,40 @@ func TestRunFailureLogging(t *testing.T) {
 		if len(entries) != 1 || entries[0].Level != tc.level || (entries[0].Stack != "") != wantStack {
 			t.Fatalf("expected one %s log, got %+v", tc.level, entries)
 		}
+	}
+}
+
+func TestOutputLimitRetainsPartialMessage(t *testing.T) {
+	s, principal, run, _, _ := approvalFixture(t)
+	core, logs := observer.New(zap.WarnLevel)
+	s.logger = zap.New(core, zap.AddStacktrace(zap.ErrorLevel))
+	ctx := t.Context()
+	output := &domain.Message{ID: "reply", ConversationID: run.ConversationID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, Role: "assistant"}
+	if err := s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.CreateMessage(output) }); err != nil {
+		t.Fatal(err)
+	}
+	// HTML escaping makes this 64 KiB answer larger than one JSON event.
+	text := strings.Repeat("<", domain.MaxMessageBytes)
+	if err := s.persistMessageDelta(ctx, run, output, text, false); err != nil {
+		t.Fatal(err)
+	}
+	err := s.persistMessageDelta(ctx, run, output, "x", false)
+	if err == nil {
+		t.Fatal("accepted oversized answer")
+	}
+	s.finishFailed(run, output, err)
+	stored, err := s.Run(ctx, principal, run.ID)
+	if err != nil || !stored.Partial || stored.ErrorCode != model.OutputLimitCode || stored.State != "failed" {
+		t.Fatalf("unexpected terminal state: %+v, %v", stored, err)
+	}
+	messages, err := s.ListMessages(ctx, principal, run.ConversationID, 0, 1)
+	if err != nil || len(messages.Results) != 1 || messages.Results[0].Content != text {
+		t.Fatalf("partial message lost: %v", err)
+	}
+	entries := logs.All()
+	if len(entries) != 1 || entries[0].Level != zap.WarnLevel || entries[0].Stack != "" ||
+		entries[0].ContextMap()["output_bytes"] != int64(domain.MaxMessageBytes+1) || entries[0].ContextMap()["limit_bytes"] != int64(domain.MaxMessageBytes) {
+		t.Fatalf("unexpected output limit diagnostics: %+v", entries)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/internal/kael/domain"
+	"github.com/jumpserver/koko/internal/kael/model"
 )
 
 var errChatResponse = errors.New("invalid chat completion response")
@@ -46,9 +47,12 @@ type chatOutput struct {
 	finish   string
 }
 
-func chatResponse(w http.ResponseWriter, r io.Reader, stream bool) error {
-	out := chatOutput{w: w, stream: stream, calls: make(map[int]*chatCallParts)}
-	if !stream {
+func newChatOutput(w http.ResponseWriter, stream bool) *chatOutput {
+	return &chatOutput{w: w, stream: stream, calls: make(map[int]*chatCallParts)}
+}
+
+func (out *chatOutput) read(r io.Reader) error {
+	if !out.stream {
 		data, err := io.ReadAll(io.LimitReader(r, domain.MaxContextBytes+1))
 		if err != nil || len(data) > domain.MaxContextBytes {
 			return errChatResponse
@@ -79,6 +83,12 @@ func chatResponse(w http.ResponseWriter, r io.Reader, stream bool) error {
 		return err
 	}
 	return io.ErrUnexpectedEOF
+}
+
+func (o *chatOutput) fail(code, message string) {
+	o.response["status"] = "failed"
+	o.response["error"] = map[string]string{"code": code, "message": message}
+	o.event("response.failed", map[string]any{"response": o.response})
 }
 
 func (o *chatOutput) event(kind string, fields map[string]any) {
@@ -165,8 +175,9 @@ func chatTextPart(text string) map[string]any {
 
 func (o *chatOutput) appendDelta(delta chatOutputDelta) error {
 	if text := delta.Content + delta.Refusal; text != "" {
-		if o.text.Len()+len(text) > domain.MaxMessageBytes {
-			return errChatResponse
+		text, limitErr := model.LimitOutput(o.text.Len(), text)
+		if text == "" {
+			return limitErr
 		}
 		if o.message == nil {
 			o.message = map[string]any{"type": "message", "role": "assistant", "id": "msg_" + rand.Text(), "status": "in_progress", "content": []any{}}
@@ -175,6 +186,9 @@ func (o *chatOutput) appendDelta(delta chatOutputDelta) error {
 		}
 		o.text.WriteString(text)
 		o.event("response.output_text.delta", map[string]any{"output_index": 0, "item_id": o.message["id"], "content_index": 0, "delta": text})
+		if limitErr != nil {
+			return limitErr
+		}
 	}
 	for position, part := range delta.Calls {
 		i := position

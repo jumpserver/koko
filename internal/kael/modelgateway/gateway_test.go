@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -160,6 +161,39 @@ func TestGatewayCancelRetry(t *testing.T) {
 	}
 }
 
+func TestGatewayChatOutputLimit(t *testing.T) {
+	oversized := strings.Repeat("a", domain.MaxMessageBytes+1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", oversized)
+			return
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q},"finish_reason":"stop"}]}`, oversized)
+	}))
+	defer upstream.Close()
+	s := gatewaySession(t, nil, model.Config{BaseURL: upstream.URL, APIType: ChatCompletions})
+	for _, stream := range []bool{true, false} {
+		release, err := s.ActivateWithRetries(t.Context(), 5, func(int, int, int) error {
+			t.Fatal("output limit triggered a retry")
+			return nil
+		})
+		if err != nil || s.OutputLimitError() != nil {
+			t.Fatalf("unexpected new turn error: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, s.BaseURL()+"/responses", strings.NewReader(fmt.Sprintf(`{"model":"m","input":"hello","stream":%t}`, stream)))
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		w := httptest.NewRecorder()
+		s.gateway.ServeHTTP(w, req)
+		body := w.Body.String()
+		if s.OutputLimitError() == nil || !strings.Contains(body, model.OutputLimitCode) ||
+			stream && (w.Code != http.StatusOK || !strings.Contains(body, "event: response.failed")) ||
+			!stream && w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("missing output limit failure: stream=%t status=%d", stream, w.Code)
+		}
+		release()
+	}
+}
+
 func TestGatewayRejectedRequest(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
@@ -265,7 +299,7 @@ func TestAutoChatReplyOnResponsesEndpoint(t *testing.T) {
 		if r.URL.Path != "/responses" {
 			t.Error("unexpected second endpoint")
 		}
-		io.WriteString(w, ": ping\n\ndata: "+`{"object":"chat.completion.chunk","choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+		_, _ = io.WriteString(w, ": ping\n\ndata: "+`{"object":"chat.completion.chunk","choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
 	s := gatewaySession(t, nil, model.Config{BaseURL: upstream.URL})

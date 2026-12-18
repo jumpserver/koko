@@ -15,11 +15,11 @@ data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3,"prompt_tok
 
 `
 	w := httptest.NewRecorder()
-	if err := chatResponse(w, strings.NewReader(stream), true); err == nil || strings.Contains(w.Body.String(), "response.output_item.done") {
+	if err := newChatOutput(w, true).read(strings.NewReader(stream)); err == nil || strings.Contains(w.Body.String(), "response.output_item.done") {
 		t.Fatal("dispatched a truncated tool stream")
 	}
 	w = httptest.NewRecorder()
-	if err := chatResponse(w, strings.NewReader(stream+"data: [DONE]\n\n"), true); err != nil {
+	if err := newChatOutput(w, true).read(strings.NewReader(stream + "data: [DONE]\n\n")); err != nil {
 		t.Fatal(err)
 	}
 	_, final, _ := strings.Cut(w.Body.String(), "event: response.completed")
@@ -34,7 +34,7 @@ func TestChatResponseStatus(t *testing.T) {
 	for reason, status := range map[string]string{"stop": "completed", "length": "incomplete", "content_filter": "incomplete"} {
 		w := httptest.NewRecorder()
 		body := `{"choices":[{"message":{"content":"OK"},"finish_reason":"` + reason + `"}]}`
-		if err := chatResponse(w, strings.NewReader(body), false); err != nil || !strings.Contains(w.Body.String(), `"status":"`+status+`"`) || !strings.Contains(w.Body.String(), `"text":"OK"`) {
+		if err := newChatOutput(w, false).read(strings.NewReader(body)); err != nil || !strings.Contains(w.Body.String(), `"status":"`+status+`"`) || !strings.Contains(w.Body.String(), `"text":"OK"`) {
 			t.Fatalf("%s: %v, %s", reason, err, w.Body.String())
 		}
 	}

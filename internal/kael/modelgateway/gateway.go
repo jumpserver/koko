@@ -57,12 +57,13 @@ type Session struct {
 }
 
 type binding struct {
-	session *Session
-	ctx     context.Context
-	cancel  context.CancelFunc
-	logger  *zap.Logger
-	retries int
-	onRetry func(attempt, maxRetries, status int) error
+	session     *Session
+	ctx         context.Context
+	cancel      context.CancelFunc
+	logger      *zap.Logger
+	retries     int
+	onRetry     func(attempt, maxRetries, status int) error
+	outputLimit error // guarded by gateway.mu
 }
 
 func New(logger *zap.Logger) (*Gateway, error) {
@@ -168,6 +169,17 @@ func (g *Gateway) NewSession(cfg model.Config) (*Session, error) {
 func (s *Session) BaseURL() string { return s.gateway.baseURL }
 func (s *Session) Token() string   { return s.token }
 
+// Codex may report a failed SSE stream without its original error code.
+// Keep the local cause on this turn only, even when the process is reused.
+func (s *Session) OutputLimitError() error {
+	s.gateway.mu.Lock()
+	defer s.gateway.mu.Unlock()
+	if b := s.gateway.active[s.token]; b != nil {
+		return b.outputLimit
+	}
+	return nil
+}
+
 // Activate binds the process credential to the current run. A reused process
 // has at most one active turn. Release also cancels requests still in flight.
 func (s *Session) Activate(ctx context.Context, fields ...zap.Field) (release func(), err error) {
@@ -255,8 +267,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			converted = true
 		}
-		fallback := b.session.forward(ctx, out, body, r.Header, protocol)
-		if out.errorCode == "" {
+		fallback := b.forward(ctx, out, body, r.Header, protocol)
+		if out.errorCode == "" || out.errorCode == model.OutputLimitCode {
 			return // The response has already been delivered. Never replay it.
 		}
 		elapsed := time.Since(start)
@@ -299,7 +311,8 @@ func (b *binding) waitRetry(ctx context.Context, attempt, status int) bool {
 }
 
 // forward returns true only when auto detection should try Chat Completions.
-func (s *Session) forward(ctx context.Context, w *responseWriter, body []byte, headers http.Header, protocol string) bool {
+func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, headers http.Header, protocol string) bool {
+	s := b.session
 	path := "/responses"
 	if protocol == ChatCompletions {
 		path = "/chat/completions"
@@ -404,7 +417,21 @@ func (s *Session) forward(ctx context.Context, w *responseWriter, body []byte, h
 	}
 	if chat {
 		w.converted = true
-		err = chatResponse(w, input, w.stream)
+		out := newChatOutput(w, w.stream)
+		err = out.read(input)
+		var providerErr *model.ProviderError
+		if errors.As(err, &providerErr) && providerErr.Kind == model.ErrorOutputLimitExceeded {
+			s.gateway.mu.Lock()
+			b.outputLimit = err
+			s.gateway.mu.Unlock()
+			w.failed, w.errorCode = true, model.OutputLimitCode
+			if w.stream {
+				out.fail(w.errorCode, providerErr.Message)
+			} else {
+				w.writeError(http.StatusUnprocessableEntity, w.errorCode)
+			}
+			return false
+		}
 		if err == nil && protocol == ChatCompletions {
 			s.chat.Store(true)
 		}

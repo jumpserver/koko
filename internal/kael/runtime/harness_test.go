@@ -288,6 +288,30 @@ func TestCodexAutoChatCompletions(t *testing.T) {
 	}
 }
 
+func TestCodexChatOutputLimit(t *testing.T) {
+	binary := codexBinary(t)
+	var requests atomic.Int32
+	prefix := strings.Repeat("a", domain.MaxMessageBytes-1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", prefix+"中")
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.ChatCompletions)
+	input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
+	result, err := harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
+		t.Fatal("unexpected tool execution")
+		return ToolObservation{}, nil
+	}))
+	var providerErr *model.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.Kind != model.ErrorOutputLimitExceeded || requests.Load() != 1 || result.Answer != prefix {
+		t.Fatalf("requests=%d answer bytes=%d error=%v", requests.Load(), len(result.Answer), err)
+	}
+}
+
 func TestCodexModelFailureRetries(t *testing.T) {
 	binary := codexBinary(t)
 	for _, tc := range []struct {

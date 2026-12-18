@@ -4,6 +4,9 @@ package model
 import (
 	"context"
 	"time"
+	"unicode/utf8"
+
+	"github.com/jumpserver/koko/internal/kael/domain"
 )
 
 type Capabilities struct {
@@ -57,25 +60,43 @@ type Result struct {
 type ErrorKind string
 
 const (
-	ErrorAuthentication  ErrorKind = "authentication"
-	ErrorRateLimit       ErrorKind = "rate_limit"
-	ErrorTimeout         ErrorKind = "timeout"
-	ErrorUnavailable     ErrorKind = "unavailable"
-	ErrorInvalidRequest  ErrorKind = "invalid_request"
-	ErrorContextExceeded ErrorKind = "context_exceeded"
-	ErrorInvalidOutput   ErrorKind = "invalid_output"
+	ErrorAuthentication      ErrorKind = "authentication"
+	ErrorRateLimit           ErrorKind = "rate_limit"
+	ErrorTimeout             ErrorKind = "timeout"
+	ErrorUnavailable         ErrorKind = "unavailable"
+	ErrorInvalidRequest      ErrorKind = "invalid_request"
+	ErrorContextExceeded     ErrorKind = "context_exceeded"
+	ErrorOutputLimitExceeded ErrorKind = "output_limit_exceeded"
+	ErrorInvalidOutput       ErrorKind = "invalid_output"
 )
 
+const OutputLimitCode = "model_output_limit_exceeded"
+
 type ProviderError struct {
-	Kind      ErrorKind
-	Retryable bool
-	Status    int
-	Message   string
-	cause     error
+	Kind        ErrorKind
+	Retryable   bool
+	Status      int
+	OutputBytes int
+	Message     string
+	cause       error
 }
 
 func (e *ProviderError) Error() string { return e.Message }
 func (e *ProviderError) Unwrap() error { return e.cause }
+
+// LimitOutput keeps the UTF-8 prefix that fits, including when a single
+// delta crosses the limit. Callers must still end the turn on overflow.
+func LimitOutput(current int, delta string) (string, error) {
+	size := current + len(delta)
+	if size <= domain.MaxMessageBytes {
+		return delta, nil
+	}
+	end := max(0, domain.MaxMessageBytes-current)
+	for end > 0 && !utf8.RuneStart(delta[end]) {
+		end--
+	}
+	return delta[:end], &ProviderError{Kind: ErrorOutputLimitExceeded, OutputBytes: size, Message: "model output exceeds the configured byte limit"}
+}
 
 type Config struct {
 	Provider          string

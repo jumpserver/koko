@@ -72,15 +72,16 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 		if lastItem != "" && lastItem != id {
 			text = "\n\n" + text
 		}
-		if len(completion.Answer)+len(text) > domain.MaxMessageBytes {
-			return fmt.Errorf("Codex answer exceeds message limit")
+		text, limitErr := model.LimitOutput(len(completion.Answer), text)
+		if text == "" {
+			return limitErr
 		}
 		if err := callbacks.MessageDelta(text); err != nil {
 			return err
 		}
 		completion.Answer += text
 		lastItem = id
-		return nil
+		return limitErr
 	}
 	for {
 		if ctx.Err() != nil {
@@ -201,10 +202,10 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 			if e.ThreadID != session.thread || e.TurnID != turnID || e.ItemID == "" {
 				return completion, fmt.Errorf("Codex text binding is invalid")
 			}
-			texts[e.ItemID] += e.Delta
 			if err = emit(e.ItemID, e.Delta); err != nil {
 				return completion, err
 			}
+			texts[e.ItemID] += e.Delta
 		case "item/completed":
 			if e.Item.Type == "agentMessage" {
 				previous := texts[e.Item.ID]
@@ -225,6 +226,11 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 			}
 			if e.Turn.Status == "interrupted" {
 				return completion, context.Canceled
+			}
+			if session.upstream != nil {
+				if limitErr := session.upstream.OutputLimitError(); limitErr != nil {
+					return completion, limitErr
+				}
 			}
 			if e.Turn.Status != "completed" {
 				return completion, codexFailure(e.Turn.Error)
