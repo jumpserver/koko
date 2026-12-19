@@ -19,6 +19,7 @@ import (
 	"github.com/jumpserver/koko/internal/kael/event"
 	"github.com/jumpserver/koko/internal/kael/identity"
 	kaellogger "github.com/jumpserver/koko/internal/kael/logger"
+	"github.com/jumpserver/koko/internal/kael/modelgateway"
 	"github.com/jumpserver/koko/internal/kael/platformgateway"
 	"github.com/jumpserver/koko/internal/kael/ports"
 	agentruntime "github.com/jumpserver/koko/internal/kael/runtime"
@@ -59,12 +60,17 @@ func main() {
 }
 
 func run(settings config.Config, logger *zap.Logger) error {
+	gateway, err := modelgateway.New(logger)
+	if err != nil {
+		return err
+	}
+	defer gateway.Close()
 	tlsVerify := !settings.IgnoreVerifyCerts
 	componentClient, err := component.Connect(component.Options{CoreURL: settings.CoreHost, TLSVerify: tlsVerify, Timeout: settings.HTTPRequestTimeout, Name: settings.Name, BootstrapToken: settings.BootstrapToken, AccessKeyFile: settings.AccessKeyFilePath, Logger: logger})
 	if err != nil {
 		return err
 	}
-	engine, err := agentruntime.NewHarness(context.Background(), settings.CodexBinary, filepath.Join(settings.RuntimeDataFolderPath, "harness"), componentClient.ModelConfig)
+	engine, err := agentruntime.NewHarness(context.Background(), settings.CodexBinary, filepath.Join(settings.RuntimeDataFolderPath, "harness"), componentClient.ModelConfig, gateway)
 	if err != nil {
 		return err
 	}
@@ -84,7 +90,7 @@ func run(settings config.Config, logger *zap.Logger) error {
 			return err
 		}
 	}
-	runtimeService, err := service.New(service.Options{CommandRisks: authenticator.CommandRisks, ModelConfig: componentClient.ModelConfig, SuggestionModel: settings.CommandSuggestionModel, Store: runtimeStore, Engine: engine, Bus: bus, Logger: logger, InstanceID: settings.Name, Workers: 4, ToolResultTimeout: settings.ToolResultTimeout, ArtifactDir: settings.ArtifactFolderPath, Capability: capability, StorageKind: "core", StorageDurable: true})
+	runtimeService, err := service.New(service.Options{CommandRisks: authenticator.CommandRisks, ModelConfig: componentClient.ModelConfig, ModelGateway: gateway, SuggestionModel: settings.CommandSuggestionModel, Store: runtimeStore, Engine: engine, Bus: bus, Logger: logger, InstanceID: settings.Name, Workers: 4, ToolResultTimeout: settings.ToolResultTimeout, ArtifactDir: settings.ArtifactFolderPath, Capability: capability, StorageKind: "core", StorageDurable: true})
 	if err != nil {
 		return err
 	}

@@ -1,7 +1,8 @@
 # Codex harness is the sole Agent runtime; install CLI version 0.153.2 or newer.
 # Set CODEX_BINARY to the CLI provided by the deployment.
 CODEX_BINARY: codex
-# CHAT_AI_BASE_URL in Core must support Responses API. Chat Completions is not supported.
+# 模型协议、证书校验及代理由 Core 的 Chat AI 设置下发，每次执行前读取。
+# 下方的 IGNORE_VERIFY_CERTS 只控制 Kael 连接 Core 时的证书校验。
 # 与 Koko 一致，Kael 只使用平铺配置。
 # 默认名称为 [Kael]-主机名-7位随机大小写字母；设置 SERVER_HOSTNAME 环境变量时会拼在主机名前。
 # 超过 128 个字符时保留前 64 和后 64 个字符；手动指定 NAME 时需保证名称唯一。

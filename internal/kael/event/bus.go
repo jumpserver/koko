@@ -66,6 +66,11 @@ func (b *Bus) Notify(panelIDs ...string) {
 
 func Project(tx ports.Tx, eventType, aggregateType, aggregateID, audience string, references References, payload any, panels []domain.PanelSession, now time.Time) (*domain.DomainEvent, []domain.PanelDelivery, error) {
 	raw, err := json.Marshal(payload)
+	// The full answer is already persisted and streamed as deltas. Escaped
+	// text repeated in content and parts must not roll back the terminal state.
+	if message, ok := payload.(*domain.Message); ok && eventType == "message.completed" && len(raw) > domain.MaxEventPayloadBytes {
+		raw, err = json.Marshal(map[string]any{"id": message.ID, "role": message.Role, "status": message.Status, "error_code": message.ErrorCode})
+	}
 	if err != nil || len(raw) > domain.MaxEventPayloadBytes {
 		return nil, nil, fmt.Errorf("event payload is invalid")
 	}

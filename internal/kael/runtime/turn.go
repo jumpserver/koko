@@ -72,15 +72,16 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 		if lastItem != "" && lastItem != id {
 			text = "\n\n" + text
 		}
-		if len(completion.Answer)+len(text) > domain.MaxMessageBytes {
-			return fmt.Errorf("Codex answer exceeds message limit")
+		text, limitErr := model.LimitOutput(len(completion.Answer), text)
+		if text == "" {
+			return limitErr
 		}
 		if err := callbacks.MessageDelta(text); err != nil {
 			return err
 		}
 		completion.Answer += text
 		lastItem = id
-		return nil
+		return limitErr
 	}
 	for {
 		if ctx.Err() != nil {
@@ -201,10 +202,10 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 			if e.ThreadID != session.thread || e.TurnID != turnID || e.ItemID == "" {
 				return completion, fmt.Errorf("Codex text binding is invalid")
 			}
-			texts[e.ItemID] += e.Delta
 			if err = emit(e.ItemID, e.Delta); err != nil {
 				return completion, err
 			}
+			texts[e.ItemID] += e.Delta
 		case "item/completed":
 			if e.Item.Type == "agentMessage" {
 				previous := texts[e.Item.ID]
@@ -225,6 +226,11 @@ func runTurn(ctx context.Context, session *harnessSession, turnID string, input 
 			}
 			if e.Turn.Status == "interrupted" {
 				return completion, context.Canceled
+			}
+			if session.upstream != nil {
+				if limitErr := session.upstream.OutputLimitError(); limitErr != nil {
+					return completion, limitErr
+				}
 			}
 			if e.Turn.Status != "completed" {
 				return completion, codexFailure(e.Turn.Error)
@@ -262,16 +268,22 @@ func codexFailure(failure turnError) error {
 	if !codexErrorName.MatchString(name) {
 		name = "unknown"
 	}
-	// Some Codex versions put the provider's HTTP 400 JSON body in Message.
-	// Read only the error code; never expose the body in logs or UI.
+	// Codex may report an HTTP 400 as "other" with just the gateway JSON
+	// in Message. Recover the status without logging free-form text.
 	if name == "other" || name == "unknown" {
 		var response struct {
 			Error struct {
-				Code string `json:"code"`
+				Code   string `json:"code"`
+				Status int    `json:"http_status"`
 			} `json:"error"`
 		}
-		if json.Unmarshal([]byte(failure.Message), &response) == nil && response.Error.Code == "context_length_exceeded" {
-			name = "contextWindowExceeded"
+		if json.Unmarshal([]byte(failure.Message), &response) == nil {
+			if status == 0 && response.Error.Status >= 400 && response.Error.Status <= 599 {
+				status = response.Error.Status
+			}
+			if response.Error.Code == "context_length_exceeded" {
+				name = "contextWindowExceeded"
+			}
 		}
 	}
 	// Older runtimes report "other" and only include the HTTP status in the message.
@@ -279,6 +291,9 @@ func codexFailure(failure turnError) error {
 		if match := codexHTTPStatus.FindStringSubmatch(failure.Message); match != nil {
 			status, _ = strconv.Atoi(match[1])
 		}
+	}
+	if (name == "other" || name == "unknown") && (status == 400 || status == 422) {
+		name = "invalidRequest"
 	}
 	message := "Codex agent turn failed: " + name
 	if status >= 100 && status <= 599 {
@@ -295,12 +310,16 @@ func codexFailure(failure turnError) error {
 	}
 	kind := model.ErrorUnavailable
 	switch {
-	case name == "usageLimitExceeded":
+	case name == "usageLimitExceeded" || status == 429:
 		kind = model.ErrorRateLimit
 	case name == "contextWindowExceeded":
 		kind = model.ErrorContextExceeded
 	case status == 401 || status == 403:
 		kind = model.ErrorAuthentication
+	case status == 400 || status == 422 || name == "invalidRequest":
+		kind = model.ErrorInvalidRequest
+	case status == 408 || status == 504:
+		kind = model.ErrorTimeout
 	}
 	return &model.ProviderError{Kind: kind, Status: status, Message: message}
 }

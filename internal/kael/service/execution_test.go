@@ -3,16 +3,111 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/event"
+	"github.com/jumpserver/koko/internal/kael/model"
 	"github.com/jumpserver/koko/internal/kael/ports"
 	"github.com/jumpserver/koko/internal/kael/store"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestRunFailureLogging(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		level zapcore.Level
+	}{
+		{&model.ProviderError{Kind: model.ErrorInvalidRequest, Status: 400}, zap.WarnLevel},
+		{&model.ProviderError{Kind: model.ErrorRateLimit, Status: 429}, zap.WarnLevel},
+		{&model.ProviderError{Kind: model.ErrorTimeout}, zap.WarnLevel},
+		{ports.ErrCapacity, zap.ErrorLevel},
+	} {
+		s, _, run, _, _ := approvalFixture(t)
+		core, logs := observer.New(zap.InfoLevel)
+		s.logger = zap.New(core, zap.AddStacktrace(zap.ErrorLevel))
+		s.finishFailed(run, nil, tc.err)
+		entries := logs.All()
+		wantStack := tc.level == zap.ErrorLevel
+		if len(entries) != 1 || entries[0].Level != tc.level || (entries[0].Stack != "") != wantStack {
+			t.Fatalf("expected one %s log, got %+v", tc.level, entries)
+		}
+	}
+}
+
+func TestOutputLimitRetainsPartialMessage(t *testing.T) {
+	s, principal, run, _, _ := approvalFixture(t)
+	core, logs := observer.New(zap.WarnLevel)
+	s.logger = zap.New(core, zap.AddStacktrace(zap.ErrorLevel))
+	ctx := t.Context()
+	output := &domain.Message{ID: "reply", ConversationID: run.ConversationID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, Role: "assistant"}
+	if err := s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.CreateMessage(output) }); err != nil {
+		t.Fatal(err)
+	}
+	// HTML escaping makes this 64 KiB answer larger than one JSON event.
+	text := strings.Repeat("<", domain.MaxMessageBytes)
+	if err := s.persistMessageDelta(ctx, run, output, text, false); err != nil {
+		t.Fatal(err)
+	}
+	err := s.persistMessageDelta(ctx, run, output, "x", false)
+	if err == nil {
+		t.Fatal("accepted oversized answer")
+	}
+	s.finishFailed(run, output, err)
+	stored, err := s.Run(ctx, principal, run.ID)
+	if err != nil || !stored.Partial || stored.ErrorCode != model.OutputLimitCode || stored.State != "failed" {
+		t.Fatalf("unexpected terminal state: %+v, %v", stored, err)
+	}
+	messages, err := s.ListMessages(ctx, principal, run.ConversationID, 0, 1)
+	if err != nil || len(messages.Results) != 1 || messages.Results[0].Content != text {
+		t.Fatalf("partial message lost: %v", err)
+	}
+	entries := logs.All()
+	if len(entries) != 1 || entries[0].Level != zap.WarnLevel || entries[0].Stack != "" ||
+		entries[0].ContextMap()["output_bytes"] != int64(domain.MaxMessageBytes+1) || entries[0].ContextMap()["limit_bytes"] != int64(domain.MaxMessageBytes) {
+		t.Fatalf("unexpected output limit diagnostics: %+v", entries)
+	}
+}
+
+func TestModelRetryProgress(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{store: store.NewMemory(), bus: event.NewBus(), eventRetention: time.Minute}
+	run := &domain.Run{ID: "run", PanelSessionID: "panel", ConversationID: "conversation", OutputMessageID: "reply", State: "running"}
+	if err := s.store.Transaction(ctx, func(tx ports.Tx) error {
+		if err := tx.CreatePanel(&domain.PanelSession{ID: run.PanelSessionID}); err != nil {
+			return err
+		}
+		return tx.CreateRun(run)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.modelStarted(ctx, run, 1, model.Info{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.modelRetrying(ctx, run, 1, 5, 504); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.modelCompleted(ctx, run, 1, model.Result{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.modelRetrying(ctx, run, 2, 5, 503); err != context.Canceled {
+		t.Fatal("completed model call accepted a late retry")
+	}
+	items, _, err := s.Deliveries(ctx, domain.Principal{}, run.PanelSessionID, 1, 10)
+	if err != nil || len(items) != 2 || items[0].Type != "model.retrying" || items[1].Type != "model.completed" {
+		t.Fatalf("unexpected deliveries: %+v, %v", items, err)
+	}
+	retry := items[0]
+	var data map[string]any
+	if retry.RunID != run.ID || retry.MessageID != run.OutputMessageID || json.Unmarshal(retry.Payload, &data) != nil ||
+		data["attempt"] != 1.0 || data["max_retries"] != 5.0 || data["http_status"] != 504.0 || data["error_code"] != "model_timeout" {
+		t.Fatalf("unexpected retry: %+v %s", retry, retry.Payload)
+	}
+}
 
 func approvalFixture(t *testing.T) (*Service, domain.Principal, *domain.Run, *domain.ToolCall, *domain.Approval) {
 	t.Helper()

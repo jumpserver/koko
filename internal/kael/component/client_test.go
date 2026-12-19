@@ -31,7 +31,7 @@ func TestComponentRegistrationModelConfigAndHeartbeat(t *testing.T) {
 			_, _ = response.Write([]byte(`{"service_account":{"access_key":{"id":"access-id","secret":"access-secret"}}}`))
 		case terminalConfigPath:
 			assertSigned(t, request)
-			_, _ = response.Write([]byte(`{"CHAT_AI_ENABLED":true,"CHAT_AI_PROVIDER":"openai_compatible","CHAT_AI_BASE_URL":"https://model.example.test/v1","CHAT_AI_API_KEY":"model-secret","CHAT_AI_MODEL":"model-1"}`))
+			_, _ = response.Write([]byte(`{"CHAT_AI_ENABLED":true,"CHAT_AI_PROVIDER":"openai_compatible","CHAT_AI_BASE_URL":"https://model.example.test/v1","CHAT_AI_API_KEY":"model-secret","CHAT_AI_MODEL":"model-1","CHAT_AI_API_TYPE":"chat_completions","CHAT_AI_IGNORE_VERIFY_CERTS":true,"CHAT_AI_PROXY":"http://proxy:3128"}`))
 		case heartbeatPath:
 			assertSigned(t, request)
 			_, _ = response.Write([]byte(`[]`))
@@ -57,7 +57,10 @@ func TestComponentRegistrationModelConfigAndHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	if config.Provider != "openai_compatible" || config.BaseURL != "https://model.example.test/v1" || config.Model != "model-1" || config.APIKey != "model-secret" {
-		t.Fatalf("unexpected model config: %#v", config)
+		t.Fatal("unexpected model config")
+	}
+	if config.APIType != "chat_completions" || !config.IgnoreVerifyCerts || config.Proxy != "http://proxy:3128" {
+		t.Fatal("missing model gateway settings")
 	}
 	if err = client.Heartbeat(context.Background()); err != nil {
 		t.Fatal(err)

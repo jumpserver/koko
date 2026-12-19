@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -16,6 +15,7 @@ import (
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/policy"
 	"github.com/jumpserver/koko/internal/kael/ports"
+	"go.uber.org/zap"
 )
 
 type suggestionMessage struct {
@@ -63,7 +63,7 @@ func (s *Service) CommandSuggestions(ctx context.Context, principal domain.Princ
 	}); err != nil {
 		return nil, translateStore(err)
 	}
-	suggestions, err := s.requestSuggestions(ctx, input)
+	suggestions, err := s.requestSuggestions(ctx, principal, input)
 	if err != nil || len(suggestions) == 0 || input.SessionID == "" {
 		return suggestions, err
 	}
@@ -94,8 +94,8 @@ func (s *Service) CommandSuggestions(ctx context.Context, principal domain.Princ
 	return suggestions, nil
 }
 
-func (s *Service) requestSuggestions(ctx context.Context, input SuggestionRequest) ([]CommandSuggestion, error) {
-	if s.modelConfig == nil {
+func (s *Service) requestSuggestions(ctx context.Context, principal domain.Principal, input SuggestionRequest) ([]CommandSuggestion, error) {
+	if s.modelConfig == nil || s.modelGateway == nil {
 		return nil, suggestionsUnavailable()
 	}
 	cfg, err := s.modelConfig(ctx)
@@ -113,27 +113,25 @@ func (s *Service) requestSuggestions(ctx context.Context, input SuggestionReques
 		"instructions": "Suggest up to three relevant single-line terminal commands for the specified environment. Return only a JSON array of objects with command, description (brief, in the user's language), and risk (low, medium or high). Prefer diagnostic commands. Return [] if uncertain or asked to exploit, intrude, evade security controls or harm others.",
 		"input":        messages,
 	})
-	endpoint, err := url.Parse(cfg.BaseURL)
-	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-		return nil, suggestionsUnavailable()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.JoinPath("responses").String(), bytes.NewReader(payload))
+	cfg.Model = modelName
+	session, err := s.modelGateway.NewSession(cfg)
 	if err != nil {
 		return nil, suggestionsUnavailable()
 	}
-	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	release, err := session.Activate(ctx, zap.String("scope", "command_suggestions"),
+		zap.String("subject_id", principal.SubjectID), zap.String("org_id", principal.OrganizationID),
+		zap.String("resource_session_id", input.SessionID))
+	if err != nil {
+		return nil, suggestionsUnavailable()
+	}
+	defer release()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, session.BaseURL()+"/responses", bytes.NewReader(payload))
+	if err != nil {
+		return nil, suggestionsUnavailable()
+	}
+	req.Header.Set("Authorization", "Bearer "+session.Token())
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if cfg.Proxy != "" {
-		proxy, err := url.Parse(cfg.Proxy)
-		if err != nil || proxy.Host == "" {
-			return nil, suggestionsUnavailable()
-		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = http.ProxyURL(proxy)
-		defer transport.CloseIdleConnections()
-		client.Transport = transport
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, suggestionsUnavailable()

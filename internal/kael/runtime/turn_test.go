@@ -144,6 +144,24 @@ func TestCrossThreadEventsAndPartialStreamFailClosed(t *testing.T) {
 		}
 	}
 }
+func TestTurnOutputLimit(t *testing.T) {
+	first := strings.Repeat("a", domain.MaxMessageBytes-5)
+	session, _ := testSession([]rpcMessage{
+		event("item/agentMessage/delta", map[string]any{"threadId": "thread", "turnId": "turn", "itemId": "first", "delta": first}),
+		event("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "id": "second", "text": "中文"}}),
+	})
+	var emitted strings.Builder
+	cb := Callbacks{MessageDelta: func(delta string) error { emitted.WriteString(delta); return nil }}
+	result, err := runTurn(t.Context(), session, "turn", Input{}, nil, cb)
+	var failure *model.ProviderError
+	if !errors.As(err, &failure) || failure.Kind != model.ErrorOutputLimitExceeded || failure.Retryable || failure.OutputBytes != domain.MaxMessageBytes+3 {
+		t.Fatalf("unexpected output limit error: %+v", failure)
+	}
+	if result.Answer != first+"\n\n中" || emitted.String() != result.Answer {
+		t.Fatalf("unexpected partial output: %d bytes", emitted.Len())
+	}
+}
+
 func TestFailedTurnDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		info, message, details, want string
@@ -151,6 +169,10 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 	}{
 		{`{"responseTooManyFailedAttempts":{"httpStatusCode":503}}`, "upstream body with private data", "", "responseTooManyFailedAttempts (HTTP 503)", model.ErrorUnavailable},
 		{`"other"`, "unexpected status 502 Bad Gateway: private response, url: private URL", "", "other (HTTP 502)", model.ErrorUnavailable},
+		{`"other"`, `{"error":{"code":"upstream_error","http_status":400,"message":"private data"}}`, "", "invalidRequest (HTTP 400)", model.ErrorInvalidRequest},
+		{`"other"`, "unexpected status 422 Unprocessable Entity", "", "invalidRequest (HTTP 422)", model.ErrorInvalidRequest},
+		{`{"httpConnectionFailed":{"httpStatusCode":429}}`, "", "", "httpConnectionFailed (HTTP 429)", model.ErrorRateLimit},
+		{`"other"`, "unexpected status 504 Gateway Timeout", "", "other (HTTP 504): timeout", model.ErrorTimeout},
 		{`{"httpConnectionFailed":{"httpStatusCode":401}}`, "Bearer secret", "", "httpConnectionFailed (HTTP 401)", model.ErrorAuthentication},
 		{`{"responseStreamDisconnected":{"httpStatusCode":null}}`, "provider URL", "connection reset by peer: private URL", "responseStreamDisconnected: connection reset by peer", model.ErrorUnavailable},
 		{`"contextWindowExceeded"`, "", "", "contextWindowExceeded", model.ErrorContextExceeded},
@@ -168,7 +190,7 @@ func TestFailedTurnDiagnostics(t *testing.T) {
 	}
 }
 
-func TestHistoryAndConfigurationBoundaries(t *testing.T) {
+func TestHistoryBoundaries(t *testing.T) {
 	before := []historyEntry{{ID: "a", Role: "user", Content: "question"}, {ID: "b", Role: "assistant", Content: "answer"}}
 	after := append(append([]historyEntry{}, before...), historyEntry{ID: "c", Role: "user", Content: "continue"})
 	if !matchesHistory(before, after) {
@@ -177,18 +199,6 @@ func TestHistoryAndConfigurationBoundaries(t *testing.T) {
 	after[0].Content = "edited"
 	if matchesHistory(before, after) {
 		t.Fatal("edited history reused")
-	}
-	cfg := model.Config{Provider: "deepseek", Model: "test", APIKey: "key", BaseURL: "https://example.test/v1"}
-	if validateConfig(cfg) == nil {
-		t.Fatal("Chat Completions provider accepted")
-	}
-	cfg.Provider = "compatible"
-	if err := validateConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg.BaseURL = "https://key@example.test/v1"
-	if validateConfig(cfg) == nil {
-		t.Fatal("URL credential accepted")
 	}
 }
 

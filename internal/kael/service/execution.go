@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/kael/domain"
@@ -156,6 +156,47 @@ func (s *Service) modelStarted(ctx context.Context, run *domain.Run, sequence in
 	return err
 }
 
+// A retry is progress on the same model call, not a new turn or usage record.
+func (s *Service) modelRetrying(ctx context.Context, run *domain.Run, attempt, maxRetries, status int) error {
+	kind := model.ErrorUnavailable
+	switch status {
+	case 408, 504:
+		kind = model.ErrorTimeout
+	case 429:
+		kind = model.ErrorRateLimit
+	case 400, 422:
+		kind = model.ErrorInvalidRequest
+	}
+	code, _, _, _ := publicFailure(&model.ProviderError{Kind: kind})
+	payload := map[string]any{"attempt": attempt, "max_retries": maxRetries, "error_code": code}
+	if status != 0 {
+		payload["http_status"] = status
+	}
+	err := s.store.Transaction(ctx, func(tx ports.Tx) error {
+		current, err := tx.RunInternal(run.ID, true)
+		if err != nil {
+			return err
+		}
+		if current.State != "running" {
+			return context.Canceled
+		}
+		call, err := tx.ModelCall(current.ID, current.ModelRequestCount, false)
+		if err != nil {
+			return err
+		}
+		if call.State != "running" {
+			return context.Canceled
+		}
+		refs := event.References{ConversationID: current.ConversationID, RunID: current.ID, MessageID: current.OutputMessageID}
+		_, _, err = event.Project(tx, "model.retrying", "model_call", call.ID, "run", refs, payload, []domain.PanelSession{{ID: current.PanelSessionID}}, time.Now().UTC())
+		return err
+	})
+	if err == nil {
+		s.bus.Notify(run.PanelSessionID)
+	}
+	return err
+}
+
 func (s *Service) modelCompleted(ctx context.Context, run *domain.Run, sequence int, result model.Result, duration time.Duration) error {
 	now := time.Now().UTC()
 	var notify []string
@@ -215,8 +256,8 @@ func (s *Service) persistMessageDelta(ctx context.Context, run *domain.Run, outp
 		if err != nil {
 			return err
 		}
-		if len(message.Content)+len(text) > domain.MaxMessageBytes {
-			return fmt.Errorf("assistant message exceeds configured limit")
+		if _, err = model.LimitOutput(len(message.Content), text); err != nil {
+			return err
 		}
 		message.Content += text
 		parts, _ := json.Marshal([]domain.MessagePart{{Type: "text", Text: message.Content}})
@@ -228,12 +269,21 @@ func (s *Service) persistMessageDelta(ctx context.Context, run *domain.Run, outp
 		if err != nil {
 			return err
 		}
-		_, deliveries, err := event.Project(tx, "message.delta", "message", message.ID, "run", event.References{ConversationID: run.ConversationID, RunID: run.ID, MessageID: message.ID}, map[string]any{"delta": text, "role": "assistant"}, []domain.PanelSession{*panel}, now)
-		if err != nil {
-			return err
-		}
-		for _, delivery := range deliveries {
-			notify = append(notify, delivery.PanelSessionID)
+		// One byte can expand to six in JSON. Leave room for the event fields.
+		refs := event.References{ConversationID: run.ConversationID, RunID: run.ID, MessageID: message.ID}
+		for rest := text; rest != ""; {
+			end := min(len(rest), domain.MaxEventPayloadBytes/8)
+			for end > 1 && end < len(rest) && !utf8.RuneStart(rest[end]) {
+				end--
+			}
+			_, deliveries, err := event.Project(tx, "message.delta", "message", message.ID, "run", refs, map[string]any{"delta": rest[:end], "role": "assistant"}, []domain.PanelSession{*panel}, now)
+			if err != nil {
+				return err
+			}
+			for _, delivery := range deliveries {
+				notify = append(notify, delivery.PanelSessionID)
+			}
+			rest = rest[end:]
 		}
 		return nil
 	})
@@ -633,9 +683,24 @@ func (s *Service) finishCompleted(run *domain.Run, output *domain.Message, compl
 	s.finishRun(run, output, "completed", "", "", "", "", completion.Partial, completion.FinishReason, completion.Usage)
 }
 func (s *Service) finishFailed(run *domain.Run, output *domain.Message, failure error) {
-	internalDetail := bounded(sanitizeAuditText(failure.Error()), 1024)
-	s.logger.Error("run failed", zap.String("run_id", run.ID), zap.String("error", internalDetail))
 	code, detail, stage, next := publicFailure(failure)
+	fields := []zap.Field{
+		zap.String("run_id", run.ID),
+		zap.String("error_code", code),
+		zap.String("error", bounded(sanitizeAuditText(failure.Error()), 1024)),
+	}
+	var providerErr *model.ProviderError
+	if errors.As(failure, &providerErr) {
+		if providerErr.Kind == model.ErrorOutputLimitExceeded {
+			fields = append(fields, zap.Int("output_bytes", providerErr.OutputBytes), zap.Int("limit_bytes", domain.MaxMessageBytes))
+		}
+		if providerErr.Status != 0 {
+			fields = append(fields, zap.Int("http_status", providerErr.Status))
+		}
+		s.logger.Warn("run failed", fields...)
+	} else {
+		s.logger.Error("run failed", fields...)
+	}
 	s.finishRun(run, output, "failed", code, detail, stage, next, false, "error", model.Usage{})
 }
 func (s *Service) finishCancelled(run *domain.Run, output *domain.Message, failure error) {

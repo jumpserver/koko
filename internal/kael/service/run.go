@@ -443,17 +443,28 @@ func (s *Service) execute(run *domain.Run) {
 		return
 	}
 	deltas := newMessageDeltaCoalescer(ctx, s, run, outputMessage)
-	completion, err := s.engine.Execute(ctx, input, agentruntime.Callbacks{ModelStarted: func(sequence int, info model.Info) error { return s.modelStarted(ctx, run, sequence, info) }, ModelCompleted: func(sequence int, result model.Result, duration time.Duration) error {
-		if flushErr := deltas.Flush(ctx, false); flushErr != nil {
-			return flushErr
-		}
-		return s.modelCompleted(ctx, run, sequence, result, duration)
-	}, MessageDelta: func(text string) error { return deltas.Add(ctx, text) }, CallTool: func(toolCtx context.Context, registration domain.Registration, arguments json.RawMessage, modelDurationMS int64) (agentruntime.ToolObservation, error) {
-		if flushErr := deltas.Flush(toolCtx, false); flushErr != nil {
-			return agentruntime.ToolObservation{}, flushErr
-		}
-		return s.callTool(toolCtx, run, registration, arguments, modelDurationMS)
-	}})
+	completion, err := s.engine.Execute(ctx, input, agentruntime.Callbacks{
+		ModelStarted: func(sequence int, info model.Info) error { return s.modelStarted(ctx, run, sequence, info) },
+		ModelRetrying: func(attempt, maxRetries, status int) error {
+			if err := deltas.Flush(ctx, false); err != nil {
+				return err
+			}
+			return s.modelRetrying(ctx, run, attempt, maxRetries, status)
+		},
+		ModelCompleted: func(sequence int, result model.Result, duration time.Duration) error {
+			if flushErr := deltas.Flush(ctx, false); flushErr != nil {
+				return flushErr
+			}
+			return s.modelCompleted(ctx, run, sequence, result, duration)
+		},
+		MessageDelta: func(text string) error { return deltas.Add(ctx, text) },
+		CallTool: func(toolCtx context.Context, registration domain.Registration, arguments json.RawMessage, modelDurationMS int64) (agentruntime.ToolObservation, error) {
+			if flushErr := deltas.Flush(toolCtx, false); flushErr != nil {
+				return agentruntime.ToolObservation{}, flushErr
+			}
+			return s.callTool(toolCtx, run, registration, arguments, modelDurationMS)
+		},
+	})
 	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 10*time.Second)
 	flushErr := deltas.Close(flushCtx, true)
 	cancelFlush()
