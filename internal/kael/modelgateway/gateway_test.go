@@ -84,6 +84,38 @@ func TestGatewayResponses(t *testing.T) {
 	}
 }
 
+func TestGatewayConcurrentStreams(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	s := gatewaySession(t, nil, model.Config{BaseURL: upstream.URL})
+	release, err := s.Activate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	client := http.Client{Timeout: 5 * time.Second}
+	// Keep the first eight responses open while starting the ninth.
+	for i := range 9 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.BaseURL()+"/responses", strings.NewReader(gatewayInput))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream %d: status %d", i+1, resp.StatusCode)
+		}
+	}
+}
+
 func TestGatewayReleaseAfterFlush(t *testing.T) {
 	for event, success := range map[string]bool{"response.completed": true, "response.output_item.added": false} {
 		t.Run(event, func(t *testing.T) {

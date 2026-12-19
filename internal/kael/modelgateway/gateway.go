@@ -39,7 +39,6 @@ type Gateway struct {
 	baseURL string
 	mu      sync.Mutex
 	active  map[string]*binding
-	slots   chan struct{}
 }
 
 // A session belongs to a single Codex process. Its token is usable only
@@ -76,7 +75,7 @@ func New(logger *zap.Logger) (*Gateway, error) {
 	}
 	g := &Gateway{
 		logger: logger, baseURL: "http://" + listener.Addr().String() + "/v1",
-		active: make(map[string]*binding), slots: make(chan struct{}, 8),
+		active: make(map[string]*binding),
 	}
 	g.server = &http.Server{
 		Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
@@ -220,13 +219,6 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Unlock()
 	if !ok || b == nil || b.ctx.Err() != nil {
 		http.Error(w, "invalid model session", http.StatusUnauthorized)
-		return
-	}
-	select {
-	case g.slots <- struct{}{}:
-		defer func() { <-g.slots }()
-	default:
-		http.Error(w, "model gateway busy", http.StatusTooManyRequests)
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
