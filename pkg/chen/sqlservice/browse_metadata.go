@@ -399,7 +399,20 @@ func browseUniqueKeySQL(d dialect.ID, schema, table string) (string, []any) {
 	case d.UsesMySQLSyntax():
 		// MySQL 5.7 has no window functions. A correlated count preserves complete
 		// key size without relying on the visibility of any individual column.
-		q = `SELECT x.INDEX_NAME,x.COLUMN_NAME,x.SEQ_IN_INDEX,(SELECT COUNT(*) FROM information_schema.STATISTICS y WHERE BINARY y.TABLE_SCHEMA=BINARY x.TABLE_SCHEMA AND BINARY y.TABLE_NAME=BINARY x.TABLE_NAME AND BINARY y.INDEX_NAME=BINARY x.INDEX_NAME) FROM information_schema.STATISTICS x WHERE BINARY x.TABLE_SCHEMA=BINARY ` + s + ` AND BINARY x.TABLE_NAME=BINARY ` + t + ` AND x.NON_UNIQUE=0 AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS z WHERE BINARY z.TABLE_SCHEMA=BINARY x.TABLE_SCHEMA AND BINARY z.TABLE_NAME=BINARY x.TABLE_NAME AND BINARY z.INDEX_NAME=BINARY x.INDEX_NAME AND (z.SUB_PART IS NOT NULL OR z.COLUMN_NAME IS NULL)) ORDER BY BINARY x.INDEX_NAME,x.SEQ_IN_INDEX`
+		// Every STATISTICS reference filters by the literal schema and table with
+		// ordinary equality, which permits dictionary lookups. Correlated or
+		// binary-only filters make MariaDB open every table in the server: with
+		// ~100k tables this took over 5 s and exceeded the catalog timeout. The
+		// binary comparisons keep names exact on case-insensitive collations.
+		b = catalogBinder{dialect: d}
+		exact := func(alias string) string {
+			return alias + ".TABLE_SCHEMA=" + b.bind(schema) + " AND " + alias + ".TABLE_NAME=" + b.bind(table) +
+				" AND BINARY " + alias + ".TABLE_SCHEMA=BINARY " + b.bind(schema) + " AND BINARY " + alias + ".TABLE_NAME=BINARY " + b.bind(table)
+		}
+		count := `(SELECT COUNT(*) FROM information_schema.STATISTICS y WHERE ` + exact("y") + ` AND BINARY y.INDEX_NAME=BINARY x.INDEX_NAME)`
+		where := exact("x")
+		partial := `NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS z WHERE ` + exact("z") + ` AND BINARY z.INDEX_NAME=BINARY x.INDEX_NAME AND (z.SUB_PART IS NOT NULL OR z.COLUMN_NAME IS NULL))`
+		q = `SELECT x.INDEX_NAME,x.COLUMN_NAME,x.SEQ_IN_INDEX,` + count + ` FROM information_schema.STATISTICS x WHERE ` + where + ` AND x.NON_UNIQUE=0 AND ` + partial + ` ORDER BY BINARY x.INDEX_NAME,x.SEQ_IN_INDEX`
 	case d == dialect.PostgreSQL:
 		q = `SELECT ix.relname,a.attname,u.ord,COALESCE((to_jsonb(i)->>'indnkeyatts')::int,i.indnatts) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace JOIN pg_catalog.pg_class ix ON ix.oid=i.indexrelid CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY u(attnum,ord) LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=u.attnum JOIN pg_catalog.pg_opclass op ON op.oid=i.indclass[(u.ord-1)::int] WHERE n.nspname=` + s + ` AND t.relname=` + t + ` AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL AND op.opcdefault AND i.indcollation[(u.ord-1)::int]=a.attcollation AND u.ord<=COALESCE((to_jsonb(i)->>'indnkeyatts')::int,i.indnatts) ORDER BY ix.relname,u.ord`
 	case d == dialect.SQLServer:
