@@ -55,8 +55,10 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 		if change.Op != "insert" && change.Op != "update" && change.Op != "delete" {
 			return nil, errors.New("Unknown row operation")
 		}
-		if change.Op != "update" && x.view.Mode != "table" {
-			return nil, errors.New("Only table browse results support adding or deleting rows")
+		// Deleting needs only the proven primary key, like an update; adding a
+		// row needs every table column, which only a table browse result has.
+		if change.Op == "insert" && x.view.Mode != "table" {
+			return nil, errors.New("Only table browse results support adding rows")
 		}
 		if req.Source == "csv" && change.Op != "insert" {
 			return nil, errors.New("CSV import only appends new rows")
