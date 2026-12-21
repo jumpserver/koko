@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,9 +16,39 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+// CommandObserver tracks the individual database calls in compound reads.
+// A recorder failure must never be mistaken for an optional database diagnostic.
+type CommandObserver interface {
+	BeginCommand(context.Context, string) error
+	EndCommand(name, output string, failure error) error
+}
+
+type observerError struct{ error }
+
+func (r Request) command(ctx context.Context, name string, run func() (string, error)) error {
+	if r.Observer == nil {
+		_, err := run()
+		return err
+	}
+	if err := r.Observer.BeginCommand(ctx, name); err != nil {
+		return observerError{err}
+	}
+	output, err := run()
+	var failure error
+	if err != nil {
+		failure = serviceError(err, r.RedactDiagnostic)
+	}
+	if auditErr := r.Observer.EndCommand(name, output, failure); auditErr != nil {
+		return observerError{auditErr}
+	}
+	// Keep the original driver error for the caller's partial-result policy.
+	return err
+}
+
 // Request contains typed workbench operations. BSON operands are Extended JSON so that
 // object key order, ObjectID, Decimal128, dates and 64-bit integers survive transport.
 type Request struct {
+	Observer         CommandObserver     `json:"-"`
 	AllowDiskUse     bool                `json:"allowDiskUse,omitempty"`
 	RequirePhysical  bool                `json:"-"`
 	RedactDiagnostic func(string) string `json:"-"`
@@ -96,6 +127,9 @@ func Run(ctx context.Context, client *mongo.Client, r Request) (*Result, error) 
 	defer cancel()
 	result, err := dispatch(ctx, client, r)
 	if err != nil {
+		if failure, ok := err.(observerError); ok {
+			return nil, failure.error
+		}
 		// Driver errors (including server-side invalid_id) are mapped below.
 		// The catalog size check runs only after the server has answered.
 		var local *ServiceError
@@ -187,23 +221,33 @@ func dispatch(ctx context.Context, client *mongo.Client, r Request) (*Result, er
 		return &Result{Names: names}, nil
 	}
 	coll := db.Collection(r.Collection)
+	if r.RequirePhysical && (len(r.Pipeline) > 0 || !slices.Contains([]string{"find", "sample", "metadata", "explain"}, r.Operation)) {
+		return nil, &ServiceError{"forbidden", "", "A UUID-bound read is required."}
+	}
 	var uuid *bson.Binary
-	if r.RequirePhysical {
-		if r.Operation != "find" && r.Operation != "sample" {
-			return nil, &ServiceError{"forbidden", "", "A UUID-bound read is required."}
-		}
-		specs, err := db.ListCollectionSpecifications(ctx, bson.D{{Key: "name", Value: r.Collection}})
-		if err != nil {
+	if r.RequirePhysical || r.Operation == "metadata" {
+		specs, err := r.collectionInfo(ctx, coll)
+		if err != nil && (r.RequirePhysical || !unauthorized(err)) {
 			return nil, err
 		}
-		if len(specs) != 1 || specs[0].Type != "collection" || specs[0].UUID == nil || specs[0].UUID.Subtype != 4 || len(specs[0].UUID.Data) != 16 {
-			return nil, &ServiceError{"forbidden", "", "Cannot verify a physical collection for this operation."}
+		if r.RequirePhysical {
+			if len(specs) != 1 || specs[0].Type != "collection" || specs[0].UUID == nil || specs[0].UUID.Subtype != 4 || len(specs[0].UUID.Data) != 16 {
+				return nil, &ServiceError{"forbidden", "", "Cannot verify a physical collection for this operation."}
+			}
+			uuid = specs[0].UUID
 		}
-		uuid = specs[0].UUID
+		if r.Operation == "metadata" {
+			var spec *mongo.CollectionSpecification
+			if err == nil {
+				if len(specs) == 0 {
+					return nil, &ServiceError{"not_found", "", "Collection not found."}
+				}
+				spec = &specs[0]
+			}
+			return r.collectionMetadata(ctx, coll, spec, uuid)
+		}
 	}
 	switch r.Operation {
-	case "metadata":
-		return collectionMetadata(ctx, coll)
 	case "find", "sample", "explain", "aggregate", "preview":
 		return readOperation(ctx, coll, r, uuid)
 	default:

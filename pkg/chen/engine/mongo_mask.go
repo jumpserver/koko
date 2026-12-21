@@ -13,11 +13,16 @@ func restrictedMongo(field string) error {
 	return &mongoservice.ServiceError{Code: "masking_restricted", Field: field, Message: "The data masking policy cannot establish the source of these values."}
 }
 
-func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error {
+// MongoDB filters and sorts on the original values. Projections must
+// preserve the field names that maskMongoDocuments uses to mask results.
+func checkMongoMask(req *mongoservice.Request) error {
 	switch req.Operation {
-	case "databases", "collections":
+	case "databases", "collections", "insert", "replace", "update", "delete":
 		return nil
-	case "find", "sample":
+	case "find", "sample", "metadata", "explain":
+		if len(req.Pipeline) != 0 {
+			return restrictedMongo("pipeline")
+		}
 		req.RequirePhysical = true
 	default:
 		return restrictedMongo("")
@@ -27,24 +32,6 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 	if len(req.Hint) > 0 {
 		return restrictedMongo("hint")
 	}
-	// With masked fields, arbitrary expressions or filters on a protected
-	// source can reconstruct its values using counts or repeated comparisons.
-	allowedPath := func(path string) bool {
-		var prefix string
-		for _, component := range strings.Split(path, ".") {
-			if component == "" || component[0] == '$' || component[0] >= '0' && component[0] <= '9' {
-				return false
-			}
-			if prefix != "" {
-				prefix += "."
-			}
-			prefix += component
-			if _, masked := v.provider.Mask(g, prefix, component, nil); masked {
-				return false
-			}
-		}
-		return true
-	}
 	for _, opt := range []struct {
 		field string
 		value json.RawMessage
@@ -53,18 +40,22 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 			continue
 		}
 		var doc bson.D
-		if err := bson.UnmarshalExtJSON(opt.value, false, &doc); err != nil {
+		var err error
+		if opt.field == "sort" {
+			doc, err = mongoservice.SortDocument(opt.value)
+		} else {
+			err = bson.UnmarshalExtJSON(opt.value, false, &doc)
+		}
+		if err != nil {
 			return restrictedMongo(opt.field)
 		}
 		if opt.field == "filter" {
-			if !safeMongoFilter(doc, allowedPath, 0) {
+			if !safeMongoFilter(doc, 0) {
 				return restrictedMongo(opt.field)
 			}
 			continue
 		}
 		for _, elem := range doc {
-			// Simple projections preserve field names; exposure is checked again
-			// on the actual BSON rows. Sorting is observable even without projection.
 			switch opt.field {
 			case "projection":
 				switch elem.Value {
@@ -76,7 +67,7 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 					return restrictedMongo(opt.field)
 				}
 			case "sort":
-				if !allowedPath(elem.Key) {
+				if !validMongoFieldPath(elem.Key, false) {
 					return restrictedMongo(opt.field)
 				}
 				switch elem.Value {
@@ -90,7 +81,16 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 	return nil
 }
 
-func safeMongoFilter(doc bson.D, allowedPath func(string) bool, depth int) bool {
+func validMongoFieldPath(path string, allowIndex bool) bool {
+	for component := range strings.SplitSeq(path, ".") {
+		if component == "" || component[0] == '$' || !allowIndex && component[0] >= '0' && component[0] <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func safeMongoFilter(doc bson.D, depth int) bool {
 	if depth > 50 {
 		return false
 	}
@@ -103,41 +103,62 @@ func safeMongoFilter(doc bson.D, allowedPath func(string) bool, depth int) bool 
 			}
 			for _, child := range list {
 				group, ok := child.(bson.D)
-				if !ok || !safeMongoFilter(group, allowedPath, depth+1) {
+				if !ok || !safeMongoFilter(group, depth+1) {
 					return false
 				}
 			}
 		default:
-			if !allowedPath(elem.Key) {
+			if !validMongoFieldPath(elem.Key, true) {
 				return false
 			}
-			if scalarMongoFilter(elem.Value) {
-				continue
-			}
-			ops, ok := elem.Value.(bson.D)
-			if !ok || len(ops) == 0 {
+			if !safeMongoCondition(elem.Value, depth) {
 				return false
 			}
-			for _, op := range ops {
-				switch op.Key {
-				case "$eq", "$ne", "$lt", "$lte", "$gt", "$gte":
-					if !scalarMongoFilter(op.Value) {
-						return false
-					}
-				case "$in", "$nin":
-					values, ok := op.Value.(bson.A)
-					if !ok {
-						return false
-					}
-					for _, value := range values {
-						if !scalarMongoFilter(value) {
-							return false
-						}
-					}
-				default:
+		}
+	}
+	return true
+}
+
+// Keep field predicates separate from expressions and pipelines. MongoDB
+// validates the exact operator arguments after the workspace checks their shape.
+func safeMongoCondition(value any, depth int) bool {
+	if depth > 50 {
+		return false
+	}
+	if scalarMongoFilter(value) {
+		return true
+	}
+	ops, ok := value.(bson.D)
+	if !ok || len(ops) == 0 {
+		return false
+	}
+	for _, op := range ops {
+		switch op.Key {
+		case "$eq", "$ne", "$lt", "$lte", "$gt", "$gte", "$exists", "$regex", "$options", "$size", "$type":
+			if !scalarMongoFilter(op.Value) {
+				return false
+			}
+		case "$in", "$nin", "$all", "$mod":
+			values, ok := op.Value.(bson.A)
+			if !ok {
+				return false
+			}
+			for _, item := range values {
+				if !scalarMongoFilter(item) {
 					return false
 				}
 			}
+		case "$not":
+			if !safeMongoCondition(op.Value, depth+1) {
+				return false
+			}
+		case "$elemMatch":
+			doc, ok := op.Value.(bson.D)
+			if !ok || !(safeMongoFilter(doc, depth+1) || safeMongoCondition(doc, depth+1)) {
+				return false
+			}
+		default:
+			return false
 		}
 	}
 	return true
@@ -145,7 +166,7 @@ func safeMongoFilter(doc bson.D, allowedPath func(string) bool, depth int) bool 
 
 func scalarMongoFilter(value any) bool {
 	switch value.(type) {
-	case nil, string, bool, int32, int64, float64, bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Binary:
+	case nil, string, bool, int32, int64, float64, bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Binary, bson.Regex:
 		return true
 	}
 	return false
@@ -203,4 +224,21 @@ func (v *Server) maskMongoDocuments(g *core.Grant, documents []json.RawMessage) 
 		documents[i] = out
 	}
 	return nil
+}
+
+// A write receipt can include a scalar or a composite _id. Apply the same
+// rules as a returned document before the receipt is cached for retries.
+func (v *Server) maskMongoWriteID(g *core.Grant, id json.RawMessage) json.RawMessage {
+	docs := []json.RawMessage{json.RawMessage(`{"_id":` + string(id) + `}`)}
+	// Omit an unreadable ID without reporting a committed write as failed.
+	if err := v.maskMongoDocuments(g, docs); err != nil {
+		return nil
+	}
+	var doc struct {
+		ID json.RawMessage `json:"_id"`
+	}
+	if err := json.Unmarshal(docs[0], &doc); err != nil {
+		return nil
+	}
+	return doc.ID
 }

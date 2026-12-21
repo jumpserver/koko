@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -62,11 +63,7 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 		if r.PageSize == 0 {
 			size = 20
 		}
-		cur, err := findPage(ctx, coll, queryOptions{filter: bson.D{}}, 0, int64(size), int32(size), physical)
-		if err != nil {
-			return nil, err
-		}
-		res, err := collectPage(ctx, cur, 0, size)
+		res, err := r.find(ctx, coll, queryOptions{filter: bson.D{}}, 0, int64(size), size, physical)
 		if err == nil {
 			res.Sampled = len(res.Documents)
 			res.NextOffset = nil
@@ -84,7 +81,7 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 			return nil, err
 		}
 		if r.Operation == "explain" {
-			return explainQuery(ctx, coll, r, q, pipeline)
+			return explainQuery(ctx, coll, r, q, pipeline, nil)
 		}
 		if r.Operation == "preview" {
 			// The stage preview runs on a bounded input sample. Full execution uses the whole collection.
@@ -114,7 +111,7 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 		return collectPage(ctx, cur, r.Offset, size)
 	}
 	if r.Operation == "explain" {
-		return explainQuery(ctx, coll, r, q, nil)
+		return explainQuery(ctx, coll, r, q, nil, physical)
 	}
 
 	// Give the default and custom sort orders a stable tie-breaker between pages.
@@ -127,18 +124,16 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 			remaining = min(remaining, r.Limit-r.Offset)
 		}
 	}
-	cur, err := findPage(ctx, coll, q, r.Skip+r.Offset, max(1, remaining), int32(size+1), physical)
+	res, err := r.find(ctx, coll, q, r.Skip+r.Offset, remaining, size, physical)
 	if err != nil {
 		return nil, err
 	}
-	res, err := collectPage(ctx, cur, r.Offset, size)
-	if err != nil {
-		return nil, err
-	}
-	if remaining == 0 {
-		res = &Result{Documents: []json.RawMessage{}}
-	}
-	matched, err := countMatches(ctx, coll, q, physical)
+	var matched int64
+	err = r.command(ctx, "countDocuments", func() (string, error) {
+		var countErr error
+		matched, countErr = countMatches(ctx, coll, q, physical)
+		return fmt.Sprintf("matched=%d", matched), countErr
+	})
 	if err != nil {
 		// CountDocuments uses aggregation. A valid find (e.g. $near) may not
 		// have a valid equivalent count; leave its total unknown.
@@ -155,6 +150,29 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 	res.Total = &total
 	res.MatchedTotal = &matched
 	return res, nil
+}
+
+func (r Request) find(ctx context.Context, coll *mongo.Collection, q queryOptions, skip, remaining int64, size int, physical *bson.Binary) (*Result, error) {
+	var res *Result
+	err := r.command(ctx, "find", func() (string, error) {
+		batch := size + 1
+		if r.Operation == "sample" {
+			batch = size
+		}
+		cur, err := findPage(ctx, coll, q, skip, max(1, remaining), int32(batch), physical)
+		if err != nil {
+			return "", err
+		}
+		res, err = collectPage(ctx, cur, r.Offset, size)
+		if err != nil {
+			return "", err
+		}
+		if remaining == 0 {
+			res = &Result{Documents: []json.RawMessage{}}
+		}
+		return fmt.Sprintf("returned=%d", len(res.Documents)), nil
+	})
+	return res, err
 }
 
 // A masked read must bind the server command to the physical collection UUID.
@@ -244,7 +262,7 @@ func (q queryOptions) findCommand(name string, skip, limit int64) bson.D {
 	return q.commandOptions(cmd)
 }
 
-func explainQuery(ctx context.Context, coll *mongo.Collection, r Request, q queryOptions, pipeline []bson.D) (*Result, error) {
+func explainQuery(ctx context.Context, coll *mongo.Collection, r Request, q queryOptions, pipeline []bson.D, physical *bson.Binary) (*Result, error) {
 	var cmd bson.D
 	if pipeline != nil {
 		cmd = bson.D{{Key: "aggregate", Value: coll.Name()}, {Key: "pipeline", Value: pipeline}, {Key: "cursor", Value: bson.D{}}, {Key: "allowDiskUse", Value: r.AllowDiskUse}}
@@ -253,22 +271,76 @@ func explainQuery(ctx context.Context, coll *mongo.Collection, r Request, q quer
 		q.sort = stableSort(q.sort)
 		cmd = q.findCommand(coll.Name(), r.Skip, r.Limit)
 	}
-	raw, err := coll.Database().RunCommand(ctx, bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "executionStats"}}).Raw()
+	if physical != nil {
+		cmd = append(cmd, bson.E{Key: "collectionUUID", Value: *physical})
+	}
+	result := &Result{}
+	err := r.command(ctx, "explain", func() (string, error) {
+		raw, err := coll.Database().RunCommand(ctx, bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "executionStats"}}).Raw()
+		if err != nil {
+			return "", err
+		}
+		result.Plan, err = r.boundedJSON(raw, planSummary)
+		return "plan returned", err
+	})
 	if err != nil {
 		return nil, err
 	}
-	plan, err := boundedJSON(raw)
-	if err != nil {
-		return nil, err
-	}
-	return &Result{Plan: plan}, nil
+	return result, nil
 }
 
-func boundedJSON(raw bson.Raw) (json.RawMessage, error) {
+// Plans can repeat operands in filters, index bounds and engine-specific
+// text. Keep only the stage structure, index information and counters.
+func planSummary(doc bson.D) bson.D {
+	out := doc[:0]
+	for _, field := range doc {
+		switch field.Key {
+		case "queryPlanner", "winningPlan", "queryPlan", "rejectedPlans", "executionStats", "executionStages",
+			"inputStage", "inputStages", "outerStage", "innerStage", "thenStage", "elseStage", "shards":
+			switch child := field.Value.(type) {
+			case bson.D:
+				field.Value = planSummary(child)
+			case bson.A:
+				children := child[:0]
+				for _, item := range child {
+					if node, ok := item.(bson.D); ok {
+						children = append(children, planSummary(node))
+					}
+				}
+				field.Value = children
+			default:
+				continue
+			}
+		case "explainVersion", "namespace", "stage", "planNodeId", "indexName", "keyPattern", "direction",
+			"isMultiKey", "isUnique", "isSparse", "isPartial", "executionSuccess", "nReturned", "executionTimeMillis",
+			"executionTimeMillisEstimate", "totalKeysExamined", "totalDocsExamined", "keysExamined", "docsExamined",
+			"works", "advanced", "seeks", "usedDisk", "spills", "ok":
+		default:
+			continue
+		}
+		out = append(out, field)
+	}
+	return out
+}
+
+// UUID-bound reads serve masked sessions. Only emit a structural summary
+// for those requests, omitting content without a safe summary.
+func (r Request) boundedJSON(raw bson.Raw, summary func(bson.D) bson.D) (json.RawMessage, error) {
 	if len(raw) > maxResponseBytes {
 		return nil, &ServiceError{"result_too_large", "", "Response exceeds the workspace size budget."}
 	}
-	data, err := bson.MarshalExtJSON(raw, true, false)
+	var doc any = raw
+	if r.RequirePhysical {
+		if summary == nil {
+			return nil, nil
+		}
+		var fields bson.D
+		if err := bson.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		doc = summary(fields)
+	}
+	data, err := bson.MarshalExtJSON(doc, true, false)
 	if len(data) > maxResponseBytes {
 		return nil, &ServiceError{"result_too_large", "", "Response exceeds the workspace size budget."}
 	}

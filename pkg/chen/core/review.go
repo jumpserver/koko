@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/session"
 )
 
@@ -57,11 +58,14 @@ func (p *CoreProvider) AuthorizeCommand(ctx context.Context, g *Grant, request A
 	if batch != shown {
 		command = fmt.Sprintf("Batch SQL:\n%s\n\nReview-triggering SQL:\n%s", batch, shown)
 	}
-	affected := "unknown"
-	if request.AffectedRows != nil {
-		affected = fmt.Sprint(*request.AffectedRows)
+	if g.Dialect() != dialect.MongoDB {
+		affected := "unknown"
+		if request.AffectedRows != nil {
+			affected = fmt.Sprint(*request.AffectedRows)
+		}
+		command = "Affected rows: " + affected + "\n" + command
 	}
-	return p.waitCommandReview(ctx, g, decision, "Affected rows: "+affected+"\n"+command, request.OnReview)
+	return p.waitCommandReview(ctx, g, decision, command, request.OnReview)
 }
 
 func (d AuthorizationDecision) policyError(code string) error {
