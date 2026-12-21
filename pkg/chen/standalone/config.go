@@ -184,7 +184,8 @@ func selectBackends(cfg configFile, selectors []string) (*Config, error) {
 		if strings.ContainsRune(item.Database, 0) || strings.ContainsRune(item.Schema, 0) || strings.ContainsRune(item.Password, 0) {
 			return invalid("database_or_password", "must not contain NUL")
 		}
-		if (item.ClientCert == "") != (item.ClientKey == "") {
+		// MongoDB validates split and legacy combined PEMs in ValidateConfig below.
+		if d != dialect.MongoDB && (item.ClientCert == "") != (item.ClientKey == "") {
 			return invalid("client_cert", "must be configured together with client_key")
 		}
 		item.SSLMode = strings.ToLower(strings.TrimSpace(item.SSLMode))

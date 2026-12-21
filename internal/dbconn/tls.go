@@ -66,7 +66,12 @@ func MakeTLS(c Config, includeSystemRoots bool) (*tls.Config, error) {
 		t.InsecureSkipVerify = true
 	}
 	if c.TLS.ClientCert != "" || c.TLS.ClientKey != "" {
-		cert, err := tls.X509KeyPair([]byte(c.TLS.ClientCert), []byte(c.TLS.ClientKey))
+		certPEM, keyPEM := []byte(c.TLS.ClientCert), []byte(c.TLS.ClientKey)
+		// Legacy MongoDB assets keep both PEM blocks in client_key.
+		if c.Dialect == "mongodb" && len(certPEM) == 0 {
+			certPEM = keyPEM
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
 			return nil, ErrInvalidClientCertificate
 		}
