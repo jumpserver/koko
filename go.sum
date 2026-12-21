@@ -80,8 +80,8 @@ github.com/JohnCGriffin/overflow v0.0.0-20211019200055-46fa312c352c h1:RGWPOewvK
 github.com/JohnCGriffin/overflow v0.0.0-20211019200055-46fa312c352c/go.mod h1:X0CRv0ky0k6m906ixxpzmDRLvX58TFUKS2eePweuyxk=
 github.com/LeeEirc/httpsig v1.2.1 h1:GGmCc2Bug3KeCchlZHwrfyjyAnw+JlzMjKDobPypirs=
 github.com/LeeEirc/httpsig v1.2.1/go.mod h1:aoLZLXCSNDgkzsH2sGLWn3hlVbF+Voe8fCArxLt9nWA=
-github.com/LeeEirc/tclientlib v0.1.2 h1:N57BKuIOM27EeOXRs3W+8K2HmCntGqVEUqOfgobsjcE=
-github.com/LeeEirc/tclientlib v0.1.2/go.mod h1:h+nEDTvSA9xWg5S79Du5Hrwq/ISjVLng65OU5fQOZX8=
+github.com/LeeEirc/tclientlib v0.1.3-0.20261221073145-8b328da02e00 h1:eOTbeytFtjUMuLhYdlcRnhsy7y3TRni0u1TMXtmv0EY=
+github.com/LeeEirc/tclientlib v0.1.3-0.20261221073145-8b328da02e00/go.mod h1:h+nEDTvSA9xWg5S79Du5Hrwq/ISjVLng65OU5fQOZX8=
 github.com/LeeEirc/terminalparser v0.0.0-20260807075323-d7ea2731c61e h1:o7+byeH9M+Xpm9ds/+33J0gAg/+hayi3jVd84M/F7KA=
 github.com/LeeEirc/terminalparser v0.0.0-20260807075323-d7ea2731c61e/go.mod h1:VjncA0Ny7vJLxV7zBC31nMvRqYtI6IbRHCty7QZwbQ8=
 github.com/Masterminds/semver v1.5.0 h1:H65muMkzWKEuNDnfl9d70GUjFniHKHRbFPGBuZ3QEww=

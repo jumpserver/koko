@@ -1,4 +1,4 @@
-FROM jumpserver/koko-base:20261202_083211 AS stage-build
+FROM jumpserver/koko-base:20261221_075836 AS stage-build
 WORKDIR /opt/koko
 ARG TARGETARCH
 
@@ -16,7 +16,7 @@ RUN GOPROXY=off GOMAXPROCS=2 GOFLAGS=-p=2 make build -s VERSION="$VERSION" \
     && ./build/usql --drivers | grep -qx mongodb \
     && ./build/usql --drivers | grep -qx redis
 
-FROM ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-310c1fd49e6b-build-22.1
+FROM ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-310c1fd49e6b-build-24.1
 LABEL io.jumpserver.proxy-protocol.v1="5001"
 ARG TARGETARCH
 ENV LANG=C.UTF-8
