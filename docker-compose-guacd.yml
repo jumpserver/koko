@@ -2,7 +2,7 @@ name: koko-guacd
 
 services:
   guacd:
-    image: ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-310c1fd49e6b-build-22.1
+    image: ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-arm64-310c1fd49e6b-build-23.1
     environment:
       GUACD_LOG_LEVEL: ${GUACD_LOG_LEVEL:-debug}
     restart: always

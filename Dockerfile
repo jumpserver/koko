@@ -16,7 +16,7 @@ RUN GOPROXY=off GOMAXPROCS=2 GOFLAGS=-p=2 make build -s VERSION="$VERSION" \
     && ./build/usql --drivers | grep -qx mongodb \
     && ./build/usql --drivers | grep -qx redis
 
-FROM ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-310c1fd49e6b-build-22.1
+FROM ghcr.io/jumpserver-dev/guacd:1.6.1-main-trixie-arm64-310c1fd49e6b-build-23.1
 LABEL io.jumpserver.proxy-protocol.v1="5001"
 ARG TARGETARCH
 ENV LANG=C.UTF-8
