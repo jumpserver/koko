@@ -27,14 +27,12 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 	if len(req.Hint) > 0 {
 		return restrictedMongo("hint")
 	}
-	// With masked fields, arbitrary expressions or filters on a protected
-	// source can reconstruct its values using counts or repeated comparisons.
-	allowedPath := func(path string) bool {
+	allowedSortPath := func(path string) bool {
+		if !validMongoFieldPath(path) {
+			return false
+		}
 		var prefix string
-		for _, component := range strings.Split(path, ".") {
-			if component == "" || component[0] == '$' || component[0] >= '0' && component[0] <= '9' {
-				return false
-			}
+		for component := range strings.SplitSeq(path, ".") {
 			if prefix != "" {
 				prefix += "."
 			}
@@ -57,7 +55,7 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 			return restrictedMongo(opt.field)
 		}
 		if opt.field == "filter" {
-			if !safeMongoFilter(doc, allowedPath, 0) {
+			if !safeMongoFilter(doc, 0) {
 				return restrictedMongo(opt.field)
 			}
 			continue
@@ -76,7 +74,7 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 					return restrictedMongo(opt.field)
 				}
 			case "sort":
-				if !allowedPath(elem.Key) {
+				if !allowedSortPath(elem.Key) {
 					return restrictedMongo(opt.field)
 				}
 				switch elem.Value {
@@ -90,7 +88,18 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 	return nil
 }
 
-func safeMongoFilter(doc bson.D, allowedPath func(string) bool, depth int) bool {
+func validMongoFieldPath(path string) bool {
+	for component := range strings.SplitSeq(path, ".") {
+		if component == "" || component[0] == '$' || component[0] >= '0' && component[0] <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Like SQL WHERE, supported predicates match the original field values.
+// maskMongoDocuments applies the masking policy to the returned documents.
+func safeMongoFilter(doc bson.D, depth int) bool {
 	if depth > 50 {
 		return false
 	}
@@ -103,12 +112,12 @@ func safeMongoFilter(doc bson.D, allowedPath func(string) bool, depth int) bool 
 			}
 			for _, child := range list {
 				group, ok := child.(bson.D)
-				if !ok || !safeMongoFilter(group, allowedPath, depth+1) {
+				if !ok || !safeMongoFilter(group, depth+1) {
 					return false
 				}
 			}
 		default:
-			if !allowedPath(elem.Key) {
+			if !validMongoFieldPath(elem.Key) {
 				return false
 			}
 			if scalarMongoFilter(elem.Value) {
