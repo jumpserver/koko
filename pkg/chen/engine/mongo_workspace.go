@@ -416,7 +416,7 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 	run := func() error {
 		var maskErr error
 		if masked {
-			maskErr = v.checkMongoMask(s.grant, &req)
+			maskErr = checkMongoMask(&req)
 		}
 		if err := commands.authorize(approval, maskErr); err != nil {
 			return err

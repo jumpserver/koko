@@ -13,7 +13,9 @@ func restrictedMongo(field string) error {
 	return &mongoservice.ServiceError{Code: "masking_restricted", Field: field, Message: "The data masking policy cannot establish the source of these values."}
 }
 
-func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error {
+// MongoDB filters and sorts on the original values. Projections must
+// preserve the field names that maskMongoDocuments uses to mask results.
+func checkMongoMask(req *mongoservice.Request) error {
 	switch req.Operation {
 	case "databases", "collections":
 		return nil
@@ -27,22 +29,6 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 	if len(req.Hint) > 0 {
 		return restrictedMongo("hint")
 	}
-	allowedSortPath := func(path string) bool {
-		if !validMongoFieldPath(path) {
-			return false
-		}
-		var prefix string
-		for component := range strings.SplitSeq(path, ".") {
-			if prefix != "" {
-				prefix += "."
-			}
-			prefix += component
-			if _, masked := v.provider.Mask(g, prefix, component, nil); masked {
-				return false
-			}
-		}
-		return true
-	}
 	for _, opt := range []struct {
 		field string
 		value json.RawMessage
@@ -51,7 +37,13 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 			continue
 		}
 		var doc bson.D
-		if err := bson.UnmarshalExtJSON(opt.value, false, &doc); err != nil {
+		var err error
+		if opt.field == "sort" {
+			doc, err = mongoservice.SortDocument(opt.value)
+		} else {
+			err = bson.UnmarshalExtJSON(opt.value, false, &doc)
+		}
+		if err != nil {
 			return restrictedMongo(opt.field)
 		}
 		if opt.field == "filter" {
@@ -61,8 +53,6 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 			continue
 		}
 		for _, elem := range doc {
-			// Simple projections preserve field names; exposure is checked again
-			// on the actual BSON rows. Sorting is observable even without projection.
 			switch opt.field {
 			case "projection":
 				switch elem.Value {
@@ -74,7 +64,7 @@ func (v *Server) checkMongoMask(g *core.Grant, req *mongoservice.Request) error 
 					return restrictedMongo(opt.field)
 				}
 			case "sort":
-				if !allowedSortPath(elem.Key) {
+				if !validMongoFieldPath(elem.Key) {
 					return restrictedMongo(opt.field)
 				}
 				switch elem.Value {
@@ -97,8 +87,6 @@ func validMongoFieldPath(path string) bool {
 	return true
 }
 
-// Like SQL WHERE, supported predicates match the original field values.
-// maskMongoDocuments applies the masking policy to the returned documents.
 func safeMongoFilter(doc bson.D, depth int) bool {
 	if depth > 50 {
 		return false

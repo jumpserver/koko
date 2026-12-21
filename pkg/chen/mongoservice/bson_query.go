@@ -79,7 +79,9 @@ func document(raw json.RawMessage, field string, optional bool) (bson.D, error) 
 	return d, nil
 }
 
-func sortDocument(raw json.RawMessage) (bson.D, error) {
+// SortDocument preserves sort key order for both documents and field pairs.
+// Masking checks and execution must interpret both formats identically.
+func SortDocument(raw json.RawMessage) (bson.D, error) {
 	if len(raw) == 0 {
 		return bson.D{}, nil
 	}
@@ -171,7 +173,7 @@ func parseQueryOptions(r Request) (q queryOptions, err error) {
 	if q.projection, err = document(r.Projection, "projection", true); err != nil {
 		return
 	}
-	if q.sort, err = sortDocument(r.Sort); err != nil {
+	if q.sort, err = SortDocument(r.Sort); err != nil {
 		return
 	}
 	if q.collation, q.collationOption, err = decodeCollation(r.Collation); err != nil {
