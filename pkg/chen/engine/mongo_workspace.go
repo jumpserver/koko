@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
@@ -166,36 +165,6 @@ func decodeMongo(w http.ResponseWriter, r *http.Request, operation string) (mong
 	}
 	title := target + "." + method
 	return req, approval, title + "(" + strings.Join(args, ",") + ")", title, true
-}
-
-// Compound workspace actions must also pass the filters on the underlying
-// database actions (such as finding documents through the Schema sampler).
-func mongoPolicyCommands(req mongoservice.Request, command, title string, masked bool) []string {
-	target := "db.getSiblingDB(" + strconv.Quote(req.Database) + ")"
-	coll := target + ".getCollection(" + strconv.Quote(req.Collection) + ")"
-	commands := []string{command}
-	filter := "{}"
-	if len(req.Filter) > 0 {
-		filter, _ = mongoPolicyValue(req.Filter) // decodeMongo already validated this operand
-	}
-	switch req.Operation {
-	case "find":
-		commands = append(commands, coll+".countDocuments("+filter+")")
-	case "sample":
-		commands = append(commands, coll+".find({})")
-	case "metadata":
-		commands = append(commands, target+".getCollectionInfos("+strconv.Quote(req.Collection)+")", coll+".getIndexes()", coll+".countDocuments({})", "db.adminCommand({connectionStatus:1,showPrivileges:true})")
-	case "explain":
-		method := ".find"
-		if len(req.Pipeline) > 0 {
-			method = ".aggregate"
-		}
-		commands = append(commands, coll+method+strings.TrimPrefix(command, title))
-	}
-	if masked && (req.Operation == "find" || req.Operation == "sample") {
-		commands = append(commands, target+".getCollectionInfos("+strconv.Quote(req.Collection)+")")
-	}
-	return commands
 }
 
 func (v *Server) beginMongo(w http.ResponseWriter, r *http.Request, s *session) (context.Context, func(), bool) {
@@ -354,16 +323,20 @@ func mongoContainsCredential(g *core.Grant, text string) bool {
 func mongoAuditInput(g *core.Grant, req mongoservice.Request, command, title string) string {
 	text := mongoAuditCommand(req, command, title)
 	if mongoContainsCredential(g, text) || text != command && mongoContainsCredential(g, command) {
-		return "[command contains a session credential]"
+		return "[command contains a session credential] · " + req.Operation
 	}
 	display, safe := dbconn.MongoAuditInput(text)
 	if !safe {
-		return display
+		// Keep only the fixed operation name to distinguish redacted steps.
+		return display + " · " + req.Operation
 	}
 	// Core keeps just the first and last 62 characters of long inputs.
 	// Preserve the operation and namespace when the method would disappear.
 	if utf8.RuneCountInString(title) > 62 && utf8.RuneCountInString(display) >= 128 {
 		method, _ := mongoArguments(req.Operation, len(req.Pipeline) != 0)
+		if method == "" {
+			method = req.Operation
+		}
 		if req.Operation == "preview" {
 			method = "preview"
 		}
@@ -418,76 +391,41 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Keep approval display and its immutable request fingerprint unchanged.
-	digest := sha256.Sum256([]byte(command))
-	auditTitle := s.grant.RedactCredentials(title)
-	if auditTitle == title && mongoContainsCredential(s.grant, title) {
-		auditTitle = "[command contains a session credential]"
+	if cap := v.opts.MaxRows; cap > 0 {
+		pageSize := req.PageSize
+		if pageSize == 0 {
+			switch operation {
+			case "find", "aggregate":
+				pageSize = 25
+			case "sample":
+				pageSize = 20
+			case "preview":
+				pageSize = 5
+			}
+		}
+		if pageSize > cap {
+			req.PageSize = cap
+		}
 	}
-	if operation == "preview" {
-		auditTitle += " (preview)"
-	}
-	summary := fmt.Sprintf("%s [%x]", auditTitle, digest[:12])
-	started := time.Now()
-	event := &core.ReplayEvent{Kind: "operation", Title: auditTitle}
-	id, err := uuid.NewRandom()
-	if err != nil {
-		fail(w, 503, "audit_persistence_failed", "MongoDB operation could not be audited")
-		return
-	}
-	audit := core.AuditRecord{ID: "mongo_" + id.String(), CommandID: id, SQL: summary, StartedAt: started, RiskClassified: true, Replay: event}
-	persist := func(rec core.AuditRecord) error {
-		auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		return v.provider.Record(auditCtx, s.grant, rec)
-	}
+	commands := mongoCommands{ctx: ctx, provider: v.provider, session: s, req: req}
+	commands.prepare(command, title)
 	masked := s.grant.HasDataMasking()
 	var result *mongoservice.Result
-	var dispatched, reviewApproved, retry, reserved bool
+	var dispatched, retry, reserved bool
 	var writeErr error
 	run := func() error {
-		for _, candidate := range mongoPolicyCommands(req, command, title, masked) {
-			decision, err := v.provider.AuthorizeCommand(ctx, s.grant, core.AuthorizationRequest{
-				SQL: candidate, BatchSQL: summary, ReviewSQL: summary, SubmitReview: approval.SubmitReview, ConfirmWarnings: approval.ConfirmWarnings,
-				OnReview: func(status core.ReviewStatus) {
-					if status.State == "approved" {
-						reviewApproved = true
-					}
-				},
-			})
-			if err != nil || decision.ACLID != "" && decision.RiskLevel >= audit.RiskLevel {
-				audit.RiskLevel, audit.ACLID, audit.GroupID = decision.RiskLevel, decision.ACLID, decision.GroupID
-			}
-			if err != nil {
-				return err
-			}
+		var maskErr error
+		if masked {
+			maskErr = v.checkMongoMask(s.grant, &req)
+		}
+		if err := commands.authorize(approval, maskErr); err != nil {
+			return err
 		}
 		if err := s.mongoAccess(ctx); err != nil {
 			return err
 		}
-		if masked {
-			if err := v.checkMongoMask(s.grant, &req); err != nil {
-				return err
-			}
-		}
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if cap := v.opts.MaxRows; cap > 0 {
-			pageSize := req.PageSize
-			if pageSize == 0 {
-				switch operation {
-				case "find", "aggregate":
-					pageSize = 25
-				case "sample":
-					pageSize = 20
-				case "preview":
-					pageSize = 5
-				}
-			}
-			if pageSize > cap {
-				req.PageSize = cap
-			}
 		}
 		limit := v.opts.QueryTimeout
 		if limit <= 0 || limit > time.Minute {
@@ -496,7 +434,7 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		dbCtx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		if approval.RequestID != "" {
-			receipt, err := s.reserveMongoWrite(dbCtx, approval.RequestID, digest)
+			receipt, err := s.reserveMongoWrite(dbCtx, approval.RequestID, sha256.Sum256([]byte(command)))
 			retry = receipt != nil
 			if err != nil {
 				return err
@@ -514,17 +452,13 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		if masked {
 			req.RedactDiagnostic = func(string) string { return hiddenDatabaseDiagnostic }
 		}
-		intent := audit
-		intent.Output = "outcome unknown"
-		intent.Replay = &core.ReplayEvent{Suppress: true}
-		if err := persist(intent); err != nil {
-			return errors.Join(core.ErrAuditDisk, err)
-		}
-		if err := core.StartReplay(v.provider, s.grant, &audit); err != nil {
-			return errors.Join(core.ErrAuditDisk, err)
-		}
-		if err := s.mongoAccess(dbCtx); err != nil {
-			return err
+		switch req.Operation {
+		case "find", "sample", "metadata":
+			req.Observer = &commands
+		default:
+			if err := commands.BeginCommand(dbCtx, req.Operation); err != nil {
+				return err
+			}
 		}
 		dispatched = true
 		var err error
@@ -552,8 +486,8 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	err = run()
-	notExecuted := !dispatched || errors.Is(err, mongoservice.ErrNotExecuted)
+	err := run()
+	notExecuted := !dispatched || errors.Is(err, mongoservice.ErrNotExecuted) || req.Observer != nil && commands.current != nil
 	var status int
 	var api mongoHTTPError
 	var payload []byte
@@ -567,38 +501,24 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var output string
 	if err != nil {
 		status, api = mongoFailure(s.grant, err, masked)
-		// Server diagnostics can include document values, e.g. the conflicting unique key.
-		event.Failure, audit.Error = api.Code, api.Code
-		if notExecuted {
-			audit.Error = "not executed: " + api.Code
-		}
-	} else {
+	} else if req.Observer == nil {
 		switch {
 		case result.Plan != nil:
-			audit.Output = "plan returned"
+			output = "plan returned"
 		case result.Affected != nil && (req.Operation == "update" || req.Operation == "replace"):
-			audit.Output = fmt.Sprintf("matched=%d", *result.Affected)
+			output = fmt.Sprintf("matched=%d", *result.Affected)
 		case result.Affected != nil:
-			audit.Output = fmt.Sprintf("affected=%d", *result.Affected)
+			output = fmt.Sprintf("affected=%d", *result.Affected)
 		default:
-			audit.Output = fmt.Sprintf("returned=%d names=%d indexes=%d", len(result.Documents), len(result.Names), len(result.Indexes))
-		}
-		event.Detail = audit.Output
-		if reviewApproved {
-			event.Detail = "Review approved · " + event.Detail
+			output = fmt.Sprintf("returned=%d names=%d indexes=%d", len(result.Documents), len(result.Names), len(result.Indexes))
 		}
 	}
-	audit.FinishedAt = time.Now()
 	var auditErr error
 	if !retry && !mongoPrompt(err) {
-		// Never expose operands when a masking rule denied the operation.
-		blocked := notExecuted || api.Code == "masking_restricted" || api.Code == "forbidden"
-		if !masked || !blocked {
-			audit.SQL = mongoAuditInput(s.grant, req, command, title)
-		}
-		auditErr = persist(audit)
+		auditErr = commands.finalize(output, api.Code, notExecuted)
 	}
 	if reserved {
 		receipt := result
@@ -625,7 +545,7 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 			err = unknownMongoWrite()
 		}
 		status, api = mongoFailure(s.grant, err, masked)
-		failure := core.AuditRecord{Replay: &core.ReplayEvent{Kind: "operation", Title: event.Title, Failure: api.Code}, FinishedAt: time.Now()}
+		failure := core.AuditRecord{Replay: &core.ReplayEvent{Kind: "operation", Title: commands.steps[0].audit.Replay.Title, Failure: api.Code}, FinishedAt: time.Now()}
 		if core.FinishReplay(v.provider, s.grant, failure) != nil && !req.IsWrite() {
 			fail(w, 503, "audit_persistence_failed", "MongoDB result could not be audited")
 			return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -62,11 +63,7 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 		if r.PageSize == 0 {
 			size = 20
 		}
-		cur, err := findPage(ctx, coll, queryOptions{filter: bson.D{}}, 0, int64(size), int32(size), physical)
-		if err != nil {
-			return nil, err
-		}
-		res, err := collectPage(ctx, cur, 0, size)
+		res, err := r.find(ctx, coll, queryOptions{filter: bson.D{}}, 0, int64(size), size, physical)
 		if err == nil {
 			res.Sampled = len(res.Documents)
 			res.NextOffset = nil
@@ -127,18 +124,16 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 			remaining = min(remaining, r.Limit-r.Offset)
 		}
 	}
-	cur, err := findPage(ctx, coll, q, r.Skip+r.Offset, max(1, remaining), int32(size+1), physical)
+	res, err := r.find(ctx, coll, q, r.Skip+r.Offset, remaining, size, physical)
 	if err != nil {
 		return nil, err
 	}
-	res, err := collectPage(ctx, cur, r.Offset, size)
-	if err != nil {
-		return nil, err
-	}
-	if remaining == 0 {
-		res = &Result{Documents: []json.RawMessage{}}
-	}
-	matched, err := countMatches(ctx, coll, q, physical)
+	var matched int64
+	err = r.command(ctx, "countDocuments", func() (string, error) {
+		var countErr error
+		matched, countErr = countMatches(ctx, coll, q, physical)
+		return fmt.Sprintf("matched=%d", matched), countErr
+	})
 	if err != nil {
 		// CountDocuments uses aggregation. A valid find (e.g. $near) may not
 		// have a valid equivalent count; leave its total unknown.
@@ -155,6 +150,29 @@ func readOperation(ctx context.Context, coll *mongo.Collection, r Request, physi
 	res.Total = &total
 	res.MatchedTotal = &matched
 	return res, nil
+}
+
+func (r Request) find(ctx context.Context, coll *mongo.Collection, q queryOptions, skip, remaining int64, size int, physical *bson.Binary) (*Result, error) {
+	var res *Result
+	err := r.command(ctx, "find", func() (string, error) {
+		batch := size + 1
+		if r.Operation == "sample" {
+			batch = size
+		}
+		cur, err := findPage(ctx, coll, q, skip, max(1, remaining), int32(batch), physical)
+		if err != nil {
+			return "", err
+		}
+		res, err = collectPage(ctx, cur, r.Offset, size)
+		if err != nil {
+			return "", err
+		}
+		if remaining == 0 {
+			res = &Result{Documents: []json.RawMessage{}}
+		}
+		return fmt.Sprintf("returned=%d", len(res.Documents)), nil
+	})
+	return res, err
 }
 
 // A masked read must bind the server command to the physical collection UUID.
