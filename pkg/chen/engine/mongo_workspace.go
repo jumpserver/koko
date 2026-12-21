@@ -24,9 +24,8 @@ var mongoRoutes = []string{"databases", "collections", "metadata", "find", "samp
 
 func mongoOperations(masked bool) []string {
 	if masked {
-		// Calculated projections, pipelines, planner/validator literals and updates
-		// lack a field-to-source mapping suitable for a masking policy.
-		return []string{"databases", "collections", "find", "sample"}
+		// Only find plans are available. Pipelines can change field provenance.
+		return []string{"databases", "collections", "metadata", "find", "sample", "explain", "insert", "replace", "update", "delete"}
 	}
 	return slices.Clone(mongoRoutes)
 }
@@ -407,17 +406,17 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 			req.PageSize = cap
 		}
 	}
+	masked := s.grant.HasDataMasking()
+	var maskErr error
+	if masked {
+		maskErr = checkMongoMask(&req)
+	}
 	commands := mongoCommands{ctx: ctx, provider: v.provider, session: s, req: req}
 	commands.prepare(command, title)
-	masked := s.grant.HasDataMasking()
 	var result *mongoservice.Result
 	var dispatched, retry, reserved bool
 	var writeErr error
 	run := func() error {
-		var maskErr error
-		if masked {
-			maskErr = checkMongoMask(&req)
-		}
 		if err := commands.authorize(approval, maskErr); err != nil {
 			return err
 		}
@@ -453,7 +452,7 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 			req.RedactDiagnostic = func(string) string { return hiddenDatabaseDiagnostic }
 		}
 		switch req.Operation {
-		case "find", "sample", "metadata":
+		case "find", "sample", "metadata", "explain":
 			req.Observer = &commands
 		default:
 			if err := commands.BeginCommand(dbCtx, req.Operation); err != nil {
@@ -474,6 +473,9 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if masked {
+			if len(result.ID) != 0 {
+				result.ID = v.maskMongoWriteID(s.grant, result.ID)
+			}
 			if err := v.maskMongoDocuments(s.grant, result.Documents); err != nil {
 				return err
 			}
@@ -506,8 +508,6 @@ func (v *Server) mongoWorkspace(w http.ResponseWriter, r *http.Request) {
 		status, api = mongoFailure(s.grant, err, masked)
 	} else if req.Observer == nil {
 		switch {
-		case result.Plan != nil:
-			output = "plan returned"
 		case result.Affected != nil && (req.Operation == "update" || req.Operation == "replace"):
 			output = fmt.Sprintf("matched=%d", *result.Affected)
 		case result.Affected != nil:

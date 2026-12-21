@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -220,23 +221,33 @@ func dispatch(ctx context.Context, client *mongo.Client, r Request) (*Result, er
 		return &Result{Names: names}, nil
 	}
 	coll := db.Collection(r.Collection)
+	if r.RequirePhysical && (len(r.Pipeline) > 0 || !slices.Contains([]string{"find", "sample", "metadata", "explain"}, r.Operation)) {
+		return nil, &ServiceError{"forbidden", "", "A UUID-bound read is required."}
+	}
 	var uuid *bson.Binary
-	if r.RequirePhysical {
-		if r.Operation != "find" && r.Operation != "sample" {
-			return nil, &ServiceError{"forbidden", "", "A UUID-bound read is required."}
-		}
+	if r.RequirePhysical || r.Operation == "metadata" {
 		specs, err := r.collectionInfo(ctx, coll)
-		if err != nil {
+		if err != nil && (r.RequirePhysical || !unauthorized(err)) {
 			return nil, err
 		}
-		if len(specs) != 1 || specs[0].Type != "collection" || specs[0].UUID == nil || specs[0].UUID.Subtype != 4 || len(specs[0].UUID.Data) != 16 {
-			return nil, &ServiceError{"forbidden", "", "Cannot verify a physical collection for this operation."}
+		if r.RequirePhysical {
+			if len(specs) != 1 || specs[0].Type != "collection" || specs[0].UUID == nil || specs[0].UUID.Subtype != 4 || len(specs[0].UUID.Data) != 16 {
+				return nil, &ServiceError{"forbidden", "", "Cannot verify a physical collection for this operation."}
+			}
+			uuid = specs[0].UUID
 		}
-		uuid = specs[0].UUID
+		if r.Operation == "metadata" {
+			var spec *mongo.CollectionSpecification
+			if err == nil {
+				if len(specs) == 0 {
+					return nil, &ServiceError{"not_found", "", "Collection not found."}
+				}
+				spec = &specs[0]
+			}
+			return r.collectionMetadata(ctx, coll, spec, uuid)
+		}
 	}
 	switch r.Operation {
-	case "metadata":
-		return r.collectionMetadata(ctx, coll)
 	case "find", "sample", "explain", "aggregate", "preview":
 		return readOperation(ctx, coll, r, uuid)
 	default:

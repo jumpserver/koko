@@ -23,32 +23,27 @@ func (r Request) collectionInfo(ctx context.Context, c *mongo.Collection) ([]mon
 
 // Partial metadata is useful to a user who can find documents but cannot
 // list indexes or read collection options. Unknown fields stay absent.
-func (r Request) collectionMetadata(ctx context.Context, c *mongo.Collection) (*Result, error) {
+func (r Request) collectionMetadata(ctx context.Context, c *mongo.Collection, spec *mongo.CollectionSpecification, physical *bson.Binary) (*Result, error) {
 	res := &Result{}
-	specs, err := r.collectionInfo(ctx, c)
-	if err != nil && !unauthorized(err) {
-		return nil, err
-	}
 	var readOnly bool
-	if err == nil {
-		if len(specs) == 0 {
-			return nil, &ServiceError{"not_found", "", "Collection not found."}
-		}
-		readOnly = specs[0].ReadOnly || specs[0].Type == "view"
+	if spec != nil {
+		readOnly = spec.ReadOnly || spec.Type == "view"
 		res.Validator = json.RawMessage("null")
-		if validator, ok := specs[0].Options.Lookup("validator").DocumentOK(); ok {
-			res.ValidationLevel, _ = specs[0].Options.Lookup("validationLevel").StringValueOK()
-			res.ValidationAction, _ = specs[0].Options.Lookup("validationAction").StringValueOK()
-			res.Validator, err = boundedJSON(validator)
+		if validator, ok := spec.Options.Lookup("validator").DocumentOK(); ok {
+			res.ValidationLevel, _ = spec.Options.Lookup("validationLevel").StringValueOK()
+			res.ValidationAction, _ = spec.Options.Lookup("validationAction").StringValueOK()
+			// A validator can contain arbitrary expressions and literal values.
+			var err error
+			res.Validator, err = r.boundedJSON(validator, nil)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
 	var n int64
-	err = r.command(ctx, "countDocuments", func() (string, error) {
+	err := r.command(ctx, "countDocuments", func() (string, error) {
 		var countErr error
-		n, countErr = c.CountDocuments(ctx, bson.D{})
+		n, countErr = countMatches(ctx, c, queryOptions{filter: bson.D{}}, physical)
 		return fmt.Sprintf("matched=%d", n), countErr
 	})
 	if err == nil {
@@ -66,7 +61,7 @@ func (r Request) collectionMetadata(ctx context.Context, c *mongo.Collection) (*
 			indexes := []json.RawMessage{}
 			totalBytes := 0
 			for cur.Next(ctx) {
-				d, err := boundedJSON(cur.Current)
+				d, err := r.boundedJSON(cur.Current, indexSummary)
 				if err != nil {
 					return "", err
 				}
@@ -153,4 +148,16 @@ func writePrivileges(ctx context.Context, c *mongo.Collection) (*[]string, error
 		}
 	}
 	return &out, nil
+}
+
+// Keep ordered index keys and options, excluding partial filter literals.
+func indexSummary(index bson.D) bson.D {
+	fields := index[:0]
+	for _, field := range index {
+		switch field.Key {
+		case "name", "key", "v", "unique", "sparse", "hidden", "expireAfterSeconds":
+			fields = append(fields, field)
+		}
+	}
+	return fields
 }

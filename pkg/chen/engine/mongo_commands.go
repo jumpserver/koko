@@ -119,7 +119,7 @@ func (p *mongoCommands) prepare(command, title string) {
 	default:
 		p.add(req.Operation, command, title)
 	}
-	if p.session.grant.HasDataMasking() && (req.Operation == "find" || req.Operation == "sample") {
+	if req.RequirePhysical && req.Operation != "metadata" {
 		p.add("getCollectionInfos", infoSQL, infoSQL)
 	}
 	p.current = p.steps[0]
@@ -268,7 +268,7 @@ func (p *mongoCommands) EndCommand(name, output string, failure error) error {
 	}
 	// Do not publish a masked read's operands before the result itself
 	// passes the workspace masking checks. Its durable intent is still held.
-	if p.session.grant.HasDataMasking() && (name == "find" || name == "countDocuments") {
+	if p.req.RequirePhysical && p.req.Operation != "metadata" && (name == "find" || name == "countDocuments") {
 		cmd.audit.Output, cmd.audit.Error = output, code
 		p.maskedResults = append(p.maskedResults, cmd)
 		return nil
