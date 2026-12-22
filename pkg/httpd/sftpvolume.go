@@ -377,25 +377,18 @@ func (u *UserVolume) MakeFile(dir, newFilename string) (elfinder.FileDir, error)
 	path := filepath.Join(dir, newFilename)
 	var rest elfinder.FileDir
 	fd, err := u.UserSftp.Create(filepath.Join(u.basePath, path))
-
 	if err != nil {
 		return rest, err
 	}
-
-	fileInfo, err := fd.Stat()
-	if err != nil {
+	if err = fd.Close(); err != nil {
 		return rest, err
 	}
 
-	if err1 := u.recorder.ChunkedRecord(fd.FTPLog, fd, 0, fileInfo.Size()); err1 != nil {
+	// The new file is empty and its handle may be write-only.
+	if err1 := u.recorder.Record(fd.FTPLog, strings.NewReader("")); err1 != nil {
 		logger.Errorf("Record file err: %s", err1)
 	}
-
-	_, _ = fd.Seek(0, io.SeekStart)
-	_ = fd.Close()
-	res, err := u.UserSftp.Stat(filepath.Join(u.basePath, path))
-
-	return NewElfinderFileInfo(u.Uuid, dir, res), err
+	return u.Info(path)
 }
 
 func (u *UserVolume) Rename(oldNamePath, newName string) (elfinder.FileDir, error) {

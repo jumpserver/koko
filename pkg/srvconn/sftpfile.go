@@ -222,8 +222,27 @@ type SftpConn struct {
 
 	nextExpiredTime time.Time
 	refs            atomic.Int32
+	writeOnlyUpload atomic.Bool
 	lock            sync.Mutex
 	maxIdleTime     time.Duration
+}
+
+// Some servers reject READ and WRITE in one OPEN. Native SFTP needs
+// a readable handle for recording, so only Web SFTP can retry write-only.
+func (s *SftpConn) createUploadFile(path string, from model.LabelField) (*sftp.File, error) {
+	web := from == model.LoginFromWeb
+	if !web || !s.writeOnlyUpload.Load() {
+		file, err := s.client.Create(path)
+		var status *sftp.StatusError
+		if err == nil || !web || !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+			return file, err
+		}
+	}
+	file, err := s.client.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err == nil {
+		s.writeOnlyUpload.Store(true)
+	}
+	return file, err
 }
 
 func (s *SftpConn) IsExpired() bool {
