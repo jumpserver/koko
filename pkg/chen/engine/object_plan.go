@@ -99,6 +99,8 @@ func objectPlanAPIError(err error) *APIError {
 		return &APIError{"mysql_procedure_edit_requires_auto", err.Error()}
 	case errors.Is(err, sqlservice.ErrCatalogForbidden):
 		return &APIError{"catalog_forbidden", "The object or its definition is unavailable for this account"}
+	case errors.Is(err, sqlservice.ErrObjectAlreadyExists):
+		return &APIError{"object_already_exists", "The object already exists."}
 	case errors.Is(err, sqlservice.ErrCatalogNotFound), errors.Is(err, sqlservice.ErrObjectChanged):
 		return &APIError{"object_changed", "The object changed or is no longer visible. Reload it and preview again."}
 	case errors.Is(err, sqlservice.ErrCatalogUnsupported):
