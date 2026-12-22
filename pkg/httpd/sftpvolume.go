@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
@@ -104,13 +106,31 @@ func newSFTPVolume(conn sftpFileSystem, recorder *proxy.FTPFileRecorder) *sftpVo
 func (u *sftpVolume) Close() {
 	u.closeOnce.Do(func() {
 		u.closed.Store(true)
-		// Closing the transport releases operations blocked in remote I/O.
-		u.conn.Close()
+		// Flush acknowledged chunks before disconnecting. Still interrupt the
+		// transport if a remote operation or CLOSE is stuck.
+		closeConn := sync.OnceFunc(u.conn.Close)
+		var timedOut bool
+		timer := time.AfterFunc(2*time.Second, func() {
+			closeConn()
+			u.lock.Lock()
+			timedOut = true
+			u.writeIdle.Broadcast()
+			u.lock.Unlock()
+		})
+		u.lock.Lock()
+		u.writeIdle.Broadcast()
+		for !timedOut && u.transferWrite != nil && u.transferWrite.inUse > 0 {
+			u.writeIdle.Wait()
+		}
+		if err := u.closeTransferWriteLocked(); err != nil {
+			logger.Errorf("Close staged upload on disconnect: %s", err)
+		}
+		u.lock.Unlock()
+		timer.Stop()
+		closeConn()
 		u.lock.Lock()
 		defer u.lock.Unlock()
 		u.closeTransferReadLocked()
-		u.closeTransferWriteLocked()
-		u.writeIdle.Broadcast()
 		for id, upload := range u.uploads {
 			_ = upload.file.Close()
 			u.discardFileRecord(upload.file)
