@@ -25,13 +25,13 @@ func TestWebSFTPUploadFallback(t *testing.T) {
 	handlers := sftp.InMemHandler()
 	handlers.FilePut = splitUploadServer{handlers.FilePut}
 	server := sftp.NewRequestServer(remote, handlers)
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 	go func() { _ = server.Serve() }()
 	client, err := sftp.NewClientPipe(local, local)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	conn := &SftpConn{client: client}
 	if _, err := conn.createUploadFile("/denied", model.LoginFromWeb); !errors.Is(err, os.ErrPermission) {
