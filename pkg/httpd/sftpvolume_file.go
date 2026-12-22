@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -81,53 +82,73 @@ func (u *sftpVolume) List(path string) ([]FileInfo, string, error) {
 	return files, currentPath, nil
 }
 
-func (u *sftpVolume) Download(path string, isDir bool) (io.ReadCloser, string, error) {
+func (u *sftpVolume) Download(path string) (io.ReadCloser, string, error) {
 	if u.closed.Load() {
 		return nil, "", os.ErrClosed
 	}
 	logger.Debug("WebVolume Download: ", path)
 	fileName := filepath.Base(path)
-	if !isDir {
-		file, err := u.GetFile(path)
-		if err != nil {
-			logger.Errorf("Download file failed: %s", err)
-			return nil, fileName, err
-		}
-		return file, fileName, nil
-	}
-
-	filename := fmt.Sprintf("%s-%s.zip",
-		filepath.Base(path), time.Now().UTC().Format("20060102150405"))
-	file, err := os.CreateTemp("", "koko-download-*.zip")
+	file, err := u.GetFile(path)
 	if err != nil {
+		logger.Errorf("Download file failed: %s", err)
 		return nil, fileName, err
 	}
-	archive := &temporaryDownload{File: file}
-	complete := false
-	defer func() {
-		if !complete {
-			_ = archive.Close()
-		}
-	}()
-	writer := zip.NewWriter(file)
-	if err := u.zipFolder(writer, path, ""); err != nil {
-		return nil, fileName, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, fileName, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, fileName, err
-	}
-	complete = true
-	return archive, filename, nil
+	return file, fileName, nil
 }
 
-// The returned download owns the archive, including deletion on Close.
-type temporaryDownload struct{ *os.File }
+const maxWebSftpArchivePaths = 1000
 
-func (f *temporaryDownload) Close() error {
-	return errors.Join(f.File.Close(), os.Remove(f.Name()))
+// WriteArchive zips paths into w while walking SFTP, so no archive is staged
+// on Koko. Every file goes through GetFile, which applies the same download
+// permission, size limit, FTP log and file recording as a single download.
+// flat keeps the legacy single-folder layout (entries relative to the folder);
+// otherwise each selected item sits at the archive's top level.
+func (u *sftpVolume) WriteArchive(w io.Writer, paths []string, flat bool) (string, error) {
+	if len(paths) == 0 || len(paths) > maxWebSftpArchivePaths || (flat && len(paths) != 1) {
+		return "", fmt.Errorf("invalid download paths")
+	}
+	archiveName := filepath.Base(paths[0])
+	if len(paths) > 1 {
+		archiveName = filepath.Base(filepath.Dir(paths[0]))
+	}
+	if !validArchiveName(archiveName) {
+		archiveName = "files"
+	}
+	archiveName = fmt.Sprintf("%s-%s.zip", archiveName, time.Now().UTC().Format("20060102150405"))
+	logger.Debug("WebVolume Download archive: ", paths)
+
+	writer := zip.NewWriter(w)
+	if flat {
+		if err := u.zipFolder(writer, paths[0], ""); err != nil {
+			return archiveName, err
+		}
+		return archiveName, writer.Close()
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, remotePath := range paths {
+		name := filepath.Base(remotePath)
+		if _, duplicate := seen[name]; duplicate || !validArchiveName(name) {
+			return archiveName, fmt.Errorf("invalid download path: %s", remotePath)
+		}
+		seen[name] = struct{}{}
+		info, err := u.conn.Stat(remotePath)
+		if err != nil {
+			return archiveName, err
+		}
+		if info.IsDir() {
+			err = u.zipFolder(writer, remotePath, name)
+		} else {
+			err = u.zipFile(writer, remotePath, name, info)
+		}
+		if err != nil {
+			return archiveName, err
+		}
+	}
+	return archiveName, writer.Close()
+}
+
+func validArchiveName(name string) bool {
+	return name != "" && name != "." && name != ".." && name != "/" && !strings.ContainsAny(name, "/\x00")
 }
 
 func (u *sftpVolume) zipFolder(zipWriter *zip.Writer, remotePath, basePath string) error {
@@ -138,62 +159,61 @@ func (u *sftpVolume) zipFolder(zipWriter *zip.Writer, remotePath, basePath strin
 	if err != nil {
 		return fmt.Errorf("failed to read remote directory: %v", err)
 	}
-
-	if len(entries) == 0 {
-		header := &zip.FileHeader{
-			Name:   basePath + "/",
-			Method: zip.Store,
+	// The legacy flat layout has no root entry; every other folder gets one so
+	// empty folders survive extraction.
+	if basePath != "" {
+		header := &zip.FileHeader{Name: basePath + "/", Method: zip.Store, Modified: time.Now().UTC()}
+		if _, err := zipWriter.CreateHeader(header); err != nil {
+			return fmt.Errorf("failed to create zip header for folder: %v", err)
 		}
-		header.Modified = time.Now().UTC()
-
-		_, err := zipWriter.CreateHeader(header)
-		if err != nil {
-			return fmt.Errorf("failed to create zip header for empty folder: %v", err)
-		}
-		return nil
 	}
-
 	for _, entry := range entries {
 		remoteFilePath := filepath.Join(remotePath, entry.Name())
-		localRelativePath := filepath.Join(basePath, entry.Name())
-
+		zipPath := path.Join(basePath, entry.Name())
 		if entry.IsDir() {
-			if err := u.zipFolder(zipWriter, remoteFilePath, localRelativePath); err != nil {
-				return err
-			}
+			err = u.zipFolder(zipWriter, remoteFilePath, zipPath)
 		} else {
-			if err := u.zipFile(zipWriter, remoteFilePath, localRelativePath); err != nil {
-				return err
-			}
+			err = u.zipFile(zipWriter, remoteFilePath, zipPath, entry)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (u *sftpVolume) zipFile(zipWriter *zip.Writer, remotePath, zipPath string) error {
+func (u *sftpVolume) zipFile(zipWriter *zip.Writer, remotePath, zipPath string, info os.FileInfo) error {
+	if u.closed.Load() {
+		return os.ErrClosed
+	}
+	// Directory symlinks are never followed (no loops); file symlinks keep the
+	// old behavior of archiving the target's content. Devices, FIFOs and
+	// sockets are skipped so a read can't block or run forever.
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := u.conn.Stat(remotePath)
+		if err != nil || !target.Mode().IsRegular() {
+			logger.Debugf("Skip archive entry %s: not a regular file", remotePath)
+			return nil
+		}
+		info = target
+	} else if !info.Mode().IsRegular() {
+		logger.Debugf("Skip archive entry %s: not a regular file", remotePath)
+		return nil
+	}
 	remoteFile, err := u.GetFile(remotePath)
 	if err != nil {
 		return fmt.Errorf("failed to open remote file: %v", err)
 	}
 	defer remoteFile.Close()
 
-	header := &zip.FileHeader{
-		Name:   zipPath,
-		Method: zip.Deflate,
-	}
-
-	header.Modified = time.Now().UTC()
-
+	header := &zip.FileHeader{Name: zipPath, Method: zip.Deflate, Modified: info.ModTime().UTC()}
 	writer, err := zipWriter.CreateHeader(header)
 	if err != nil {
 		return fmt.Errorf("failed to create zip header: %v", err)
 	}
-
-	_, err = io.Copy(writer, remoteFile)
-	if err != nil {
+	if _, err = io.Copy(writer, remoteFile); err != nil {
 		return fmt.Errorf("failed to copy file content to zip: %v", err)
 	}
-
 	return nil
 }
 
