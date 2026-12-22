@@ -1549,28 +1549,27 @@ func ParseUrlHostAndPort(clusterAddr string) (host string, port int, err error) 
 	if err != nil {
 		return "", 0, err
 	}
-	// URL host 是包含port的结果
-	hostAndPort := strings.Split(clusterUrl.Host, ":")
-	var (
-		dstHost string
-		dstPort int
-	)
-	dstHost = hostAndPort[0]
-	switch len(hostAndPort) {
-	case 2:
-		dstPort, err = strconv.Atoi(hostAndPort[1])
-		if err != nil {
-			return "", 0, fmt.Errorf("%w: %s", ErrInvalidPort, err)
-		}
-	default:
-		switch clusterUrl.Scheme {
-		case "https":
-			dstPort = 443
-		default:
-			dstPort = 80
-		}
+	if clusterUrl.Scheme == "" {
+		return "", 0, fmt.Errorf("invalid cluster address %q: empty scheme", clusterAddr)
 	}
-	return dstHost, dstPort, nil
+	dstHost := clusterUrl.Hostname()
+	if dstHost == "" {
+		return "", 0, fmt.Errorf("invalid cluster address %q: empty host", clusterAddr)
+	}
+	if strings.HasSuffix(clusterUrl.Host, ":") {
+		return "", 0, fmt.Errorf("%w: empty port", ErrInvalidPort)
+	}
+	if rawPort := clusterUrl.Port(); rawPort != "" {
+		dstPort, err := strconv.Atoi(rawPort)
+		if err != nil || dstPort <= 0 || dstPort > 65535 {
+			return "", 0, fmt.Errorf("%w: %s", ErrInvalidPort, rawPort)
+		}
+		return dstHost, dstPort, nil
+	}
+	if strings.EqualFold(clusterUrl.Scheme, "https") {
+		return dstHost, 443, nil
+	}
+	return dstHost, 80, nil
 }
 
 var ErrInvalidPort = errors.New("invalid port")
