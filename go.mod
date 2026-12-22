@@ -7,7 +7,7 @@ require (
 	github.com/Azure/azure-storage-blob-go v0.15.0
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/ClickHouse/clickhouse-go/v2 v2.49.0
-	github.com/LeeEirc/tclientlib v0.1.2
+	github.com/LeeEirc/tclientlib v0.1.3-0.20261221073145-8b328da02e00
 	github.com/LeeEirc/terminalparser v0.0.0-20260807075323-d7ea2731c61e
 	github.com/alecthomas/chroma/v2 v2.27.0
 	github.com/aliyun/aliyun-oss-go-sdk v3.0.2+incompatible
