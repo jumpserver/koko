@@ -1,30 +1,56 @@
 package srvconn
 
 import (
+	"errors"
+	"net"
 	"os"
 	"testing"
 
 	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/pkg/sftp"
 )
 
-func TestWebSFTPUploadMode(t *testing.T) {
-	const azure = "SSH-2.0-AzureSSH_1.0.0"
-	for _, tc := range []struct {
-		from          model.LabelField
-		host, version string
-		write, read   int
-	}{
-		{model.LoginFromWeb, "myaccount.blob.core.windows.net", "", os.O_WRONLY, os.O_RDONLY},
-		{model.LoginFromWeb, "A.privatelink.blob.core.chinacloudapi.cn.", "", os.O_WRONLY, os.O_RDONLY},
-		{model.LoginFromWeb, "files.example.org", azure, os.O_WRONLY, os.O_RDONLY},
-		{model.LoginFromWeb, "host.example.org", "SSH-2.0-OpenSSH_9.6", os.O_RDWR, os.O_RDWR},
-		{model.LoginFromWeb, "a.blob.core.windows.net.example.org", "", os.O_RDWR, os.O_RDWR},
-		{model.LoginFromSSH, "myaccount.blob.core.windows.net", azure, os.O_RDWR, os.O_RDWR},
-	} {
-		conn := SftpConn{azureBlob: isAzureBlobWebSFTP(tc.from, tc.host, tc.version)}
-		write, read := conn.uploadMode(os.O_WRONLY), conn.uploadMode(os.O_RDONLY)
-		if write != tc.write || read != tc.read {
-			t.Errorf("%s %s %s: write mode %d, read mode %d", tc.from, tc.host, tc.version, write, read)
+type splitUploadServer struct{ sftp.FileWriter }
+
+// Only combined READ and WRITE requests go through OpenFile.
+func (splitUploadServer) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	if r.Filepath == "/denied" || r.Filepath == "/cached" {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
+	return nil, sftp.ErrSSHFxOpUnsupported
+}
+
+func TestWebSFTPUploadFallback(t *testing.T) {
+	local, remote := net.Pipe()
+	handlers := sftp.InMemHandler()
+	handlers.FilePut = splitUploadServer{handlers.FilePut}
+	server := sftp.NewRequestServer(remote, handlers)
+	defer server.Close()
+	go server.Serve()
+	client, err := sftp.NewClientPipe(local, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ad := &AssetDir{opts: folderOptions{fromType: model.LoginFromWeb}}
+	conn := &SftpConn{client: client}
+	const create = os.O_CREATE | os.O_EXCL
+	if _, _, err := ad.openUploadFile(conn, "/denied", os.O_WRONLY, create); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("permission error was not preserved: %v", err)
+	}
+	if _, _, err := ad.openUploadFile(conn, "/missing", os.O_WRONLY, 0); !errors.Is(err, os.ErrNotExist) || conn.splitUploadAccess.Load() {
+		t.Fatalf("failed fallback must not be cached: %v", err)
+	}
+	for _, path := range []string{"/first", "/cached"} {
+		file, writeOnly, err := ad.openUploadFile(conn, path, os.O_WRONLY, create)
+		if err != nil || !writeOnly {
+			t.Fatalf("%s: writeOnly = %v, err = %v", path, writeOnly, err)
 		}
+		file.Close()
+	}
+	ad.opts.fromType = model.LoginFromSSH
+	if _, _, err := ad.openUploadFile(conn, "/native", os.O_WRONLY, create); err == nil {
+		t.Fatal("native SFTP requires a readable upload handle")
 	}
 }

@@ -675,7 +675,7 @@ func (u *sftpVolume) prepareTransferWrite(transferID, targetPath string, totalSi
 		if duplicate {
 			defer u.finishWrite(cached, false, nil)
 			reader := file
-			if stage, ok := file.(*srvconn.SftpFile); ok && stage.AzureBlob {
+			if stage, ok := file.(*srvconn.SftpFile); ok && stage.WriteOnly {
 				reader, err = u.conn.OpenUploadReader(stagePath)
 				if err != nil {
 					return sftpTransferResult{}, err

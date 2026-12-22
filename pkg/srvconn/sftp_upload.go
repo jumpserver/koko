@@ -1,6 +1,7 @@
 package srvconn
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -27,12 +28,22 @@ func (u *UserSftpConn) CheckUploadSize(path string, size int64) error {
 	return con.checkFileSize(size, true)
 }
 
-// Azure Blob rejects a single OPEN requesting both READ and WRITE.
-func (s *SftpConn) uploadMode(access int) int {
-	if s.azureBlob {
-		return access
+// Some servers reject READ and WRITE in one OPEN. Only Web SFTP can use
+// separate handles, as native SFTP records uploads through the original handle.
+func (ad *AssetDir) openUploadFile(con *SftpConn, path string, access, flags int) (*sftp.File, bool, error) {
+	web := ad.opts.fromType == model.LoginFromWeb
+	if !web || !con.splitUploadAccess.Load() {
+		file, err := con.client.OpenFile(path, os.O_RDWR|flags)
+		var status *sftp.StatusError
+		if err == nil || !web || !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+			return file, false, err
+		}
 	}
-	return os.O_RDWR
+	file, err := con.client.OpenFile(path, access|flags)
+	if err == nil {
+		con.splitUploadAccess.Store(true)
+	}
+	return file, access == os.O_WRONLY, err
 }
 
 // OpenUploadTemp accesses upload staging data under upload permission. Internal
@@ -62,12 +73,12 @@ func (ad *AssetDir) openUpload(path string, create bool, access int) (*SftpFile,
 		return nil, err
 	}
 	con.IncreaseRef()
-	flags := con.uploadMode(access)
+	var flags int
 	if create {
 		// A concurrent prepare must never truncate an existing resumable upload.
-		flags |= os.O_CREATE | os.O_EXCL
+		flags = os.O_CREATE | os.O_EXCL
 	}
-	file, err := con.client.OpenFile(realPath, flags)
+	file, writeOnly, err := ad.openUploadFile(con, realPath, access, flags)
 	if err == nil && !create && con.fileSizeLimit(true) > 0 {
 		var info os.FileInfo
 		info, err = file.Stat()
@@ -82,7 +93,7 @@ func (ad *AssetDir) openUpload(path string, create bool, access int) (*SftpFile,
 		con.DecreaseRef()
 		return nil, err
 	}
-	return &SftpFile{File: file, AzureBlob: con.azureBlob, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}, nil
+	return &SftpFile{File: file, WriteOnly: writeOnly, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}, nil
 }
 
 func (u *UserSftpConn) CommitUploadTemp(sourcePath, targetPath string, overwrite bool) (*model.FTPLog, error) {
