@@ -171,16 +171,13 @@ func (ad *AssetDir) Create(path string) (*SftpFile, error) {
 			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
 		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
 	}
-	sf, err := con.client.Create(realPath)
-	filename := realPath
-	isSuccess := false
-	operate := model.OperateUpload
-	if err == nil {
-		isSuccess = true
+	sf, err := con.createUploadFile(realPath, ad.opts.fromType)
+	ftpLog := ad.CreateFTPLog(su, model.OperateUpload, realPath, err == nil)
+	if err != nil {
+		con.DecreaseRef()
+		return nil, err
 	}
-	ftpLog := ad.CreateFTPLog(su, operate, filename, isSuccess)
-	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef}
-	return f, err
+	return &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef}, nil
 }
 
 func (ad *AssetDir) MkdirAll(path string) (err error) {
