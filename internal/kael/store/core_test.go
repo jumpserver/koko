@@ -20,6 +20,22 @@ func (runtimeStoreClientStub) LoadRuntimeStoreContext(context.Context, uint64, i
 	return component.RuntimeStorePage{}, nil
 }
 
+func TestTerminalSessionAudit(t *testing.T) {
+	const id = "6173ff44-ea89-420f-af44-2a150ca13aef"
+	const metadata = `{"resource_session_id":"` + id + `"}`
+	for _, tc := range []struct{ profile, metadata, want string }{
+		{"terminal", metadata, id},
+		{"file", metadata, ""},
+		{"terminal", "{}", ""},
+		{"terminal", `{"resource_session_id":"invalid"}`, "invalid"},
+	} {
+		row := conversationAudit(domain.Conversation{Profile: tc.profile, Metadata: []byte(tc.metadata)})
+		if row.SessionID != tc.want {
+			t.Errorf("%s %s: got session %q, want %q", tc.profile, tc.metadata, row.SessionID, tc.want)
+		}
+	}
+}
+
 func TestCoreStoreCommitRecovery(t *testing.T) {
 	for _, test := range []struct {
 		name     string
