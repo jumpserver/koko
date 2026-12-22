@@ -273,19 +273,9 @@ func (u *UserSftpConn) Symlink(oldNamePath, newNamePath string) (err error) {
 	return sftp.ErrSshFxPermissionDenied
 }
 
-// Create keeps the native SFTP handle readable for recording after upload.
 func (u *UserSftpConn) Create(path string) (*SftpFile, error) {
-	return u.create(path, os.O_RDWR)
-}
-
-// CreateWriteOnly avoids a combined READ and WRITE request on services such as Azure Blob.
-func (u *UserSftpConn) CreateWriteOnly(path string) (*SftpFile, error) {
-	return u.create(path, os.O_WRONLY)
-}
-
-func (u *UserSftpConn) create(path string, mode int) (*SftpFile, error) {
 	if u.assetDir != nil {
-		return u.assetDir.create(path, mode, false, path)
+		return u.assetDir.Create(path)
 	}
 
 	fi, restPath := u.ParsePath(path)
@@ -297,7 +287,7 @@ func (u *UserSftpConn) create(path string, mode int) (*SftpFile, error) {
 		return nil, errNoSelectAsset
 	}
 	if assetDir, ok := fi.(*AssetDir); ok {
-		return assetDir.create(restPath, mode, false, restPath)
+		return assetDir.Create(restPath)
 	}
 
 	return nil, errNoSelectAsset

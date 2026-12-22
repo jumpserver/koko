@@ -27,38 +27,48 @@ func (u *UserSftpConn) CheckUploadSize(path string, size int64) error {
 	return con.checkFileSize(size, true)
 }
 
-// OpenUploadTemp opens a staging file for writing without truncating a resumed upload.
+// Azure Blob rejects a single OPEN requesting both READ and WRITE.
+func (s *SftpConn) uploadMode(access int) int {
+	if s.azureBlob {
+		return access
+	}
+	return os.O_RDWR
+}
+
+// OpenUploadTemp accesses upload staging data under upload permission. Internal
+// reads and writes are audited once by CommitUploadTemp, against the final path.
 func (u *UserSftpConn) OpenUploadTemp(path string, create bool) (*SftpFile, error) {
-	flags := os.O_WRONLY
-	if create {
-		flags |= os.O_CREATE | os.O_EXCL
-	}
-	return u.openUpload(path, flags)
+	return u.openUpload(path, create, os.O_WRONLY)
 }
 
-// OpenUploadReader lets the transfer verify and record an upload without
-// requiring download permission or emitting a separate download audit event.
 func (u *UserSftpConn) OpenUploadReader(path string) (*SftpFile, error) {
-	return u.openUpload(path, os.O_RDONLY)
+	return u.openUpload(path, false, os.O_RDONLY)
 }
 
-func (u *UserSftpConn) openUpload(path string, flags int) (*SftpFile, error) {
-	assetDir := u.assetDir
-	if assetDir == nil {
-		fi, restPath := u.ParsePath(path)
-		assetDir, _ = fi.(*AssetDir)
-		if assetDir == nil {
-			return nil, sftp.ErrSshFxPermissionDenied
-		}
-		path = restPath
+func (u *UserSftpConn) openUpload(path string, create bool, access int) (*SftpFile, error) {
+	if u.assetDir != nil {
+		return u.assetDir.openUpload(path, create, access)
 	}
-	_, con, realPath, err := assetDir.resolveUploadPath(path)
+	fi, restPath := u.ParsePath(path)
+	if assetDir, ok := fi.(*AssetDir); ok {
+		return assetDir.openUpload(restPath, create, access)
+	}
+	return nil, sftp.ErrSshFxPermissionDenied
+}
+
+func (ad *AssetDir) openUpload(path string, create bool, access int) (*SftpFile, error) {
+	_, con, realPath, err := ad.resolveUploadPath(path)
 	if err != nil {
 		return nil, err
 	}
 	con.IncreaseRef()
+	flags := con.uploadMode(access)
+	if create {
+		// A concurrent prepare must never truncate an existing resumable upload.
+		flags |= os.O_CREATE | os.O_EXCL
+	}
 	file, err := con.client.OpenFile(realPath, flags)
-	if err == nil && flags&os.O_CREATE == 0 && con.fileSizeLimit(true) > 0 {
+	if err == nil && !create && con.fileSizeLimit(true) > 0 {
 		var info os.FileInfo
 		info, err = file.Stat()
 		if err == nil {
@@ -72,7 +82,7 @@ func (u *UserSftpConn) openUpload(path string, flags int) (*SftpFile, error) {
 		con.DecreaseRef()
 		return nil, err
 	}
-	return &SftpFile{File: file, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}, nil
+	return &SftpFile{File: file, AzureBlob: con.azureBlob, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}, nil
 }
 
 func (u *UserSftpConn) CommitUploadTemp(sourcePath, targetPath string, overwrite bool) (*model.FTPLog, error) {

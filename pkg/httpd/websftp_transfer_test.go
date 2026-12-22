@@ -59,7 +59,7 @@ func TestWebSFTPRetryDuringWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 		volume := newSFTPVolume(exclusiveUploadFS{client: client, writer: file}, nil)
-		volume.transferWrite = newCachedTransferFile("retry", stage, file, 0)
+		volume.cacheWriteLocked("retry", stage, &srvconn.SftpFile{File: file, AzureBlob: true}, 0)
 		prepare := func(data []byte) sftpTransferWrite {
 			write, err := volume.prepareTransferWrite("retry", "/upload", 2, 0, sha256Hex(data), data)
 			if err != nil {
@@ -111,6 +111,7 @@ func TestWebSFTPDisconnectFlushesStage(t *testing.T) {
 	volume := newSFTPVolume(fs, nil)
 	stage, _ := transferStagePath("/upload", "resume")
 	volume.transferWrite = newCachedTransferFile("resume", stage, file, 1)
+	volume.azureWrite.Store(true)
 	status, err := volume.transferStatus("resume", "/upload", 2)
 	if err != nil || status.CommittedBytes != 1 {
 		t.Fatalf("status = %+v, err = %v", status, err)
@@ -132,6 +133,7 @@ func TestWebSFTPTransferCloseError(t *testing.T) {
 			file.Close() // Force the pending CLOSE to fail.
 			volume := newSFTPVolume(transferWriteTestFS{}, nil)
 			volume.transferWrite = newCachedTransferFile("fail", stage, file, 0)
+			volume.azureWrite.Store(true)
 			if command == "commit" {
 				_, err = volume.commitTransfer("fail", "/upload", 0, 1, "", "ask")
 			} else {
@@ -153,6 +155,7 @@ func TestWebSFTPDisconnectBeforeWorkerStarts(t *testing.T) {
 		volume := newSFTPVolume(&disconnectTestFS{file: file}, nil)
 		stage, _ := transferStagePath("/upload", "late")
 		volume.transferWrite = newCachedTransferFile("late", stage, file, 0)
+		volume.azureWrite.Store(true)
 		data := []byte("a")
 		write, err := volume.prepareTransferWrite("late", "/upload", 1, 0, sha256Hex(data), data)
 		if err != nil {
@@ -163,6 +166,31 @@ func TestWebSFTPDisconnectBeforeWorkerStarts(t *testing.T) {
 			t.Fatal("late write succeeded after disconnect")
 		}
 	})
+}
+
+func TestWebSFTPSwitchToAzure(t *testing.T) {
+	volume := newSFTPVolume(transferWriteTestFS{}, nil)
+	old, err := os.CreateTemp(t.TempDir(), "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, _ := transferStagePath("/plain", "first")
+	volume.cacheWriteLocked("first", stage, old, 0)
+	data := []byte("a")
+	write, err := volume.prepareTransferWrite("first", "/plain", 1, 0, sha256Hex(data), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := os.CreateTemp(t.TempDir(), "azure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	volume.cacheWriteLocked("next", "/azure", next, 0)
+	volume.azureWrite.Store(true)
+	if _, err := write(); err == nil || !volume.azureWrite.Load() {
+		t.Fatal("a late write from the previous upload affected the Azure writer")
+	}
 }
 
 func TestWebSFTPTransferWriteOrder(t *testing.T) {

@@ -145,7 +145,8 @@ func NewAssetDir(jmsService *service.JMService, user *model.User, opts ...Folder
 
 type SftpFile struct {
 	*sftp.File
-	FTPLog *model.FTPLog
+	FTPLog    *model.FTPLog
+	AzureBlob bool
 
 	cleanupFunc func()
 	uploadLimit int64
@@ -166,6 +167,7 @@ func (s *SftpFile) Close() error {
 }
 
 type SftpConn struct {
+	azureBlob         bool
 	permAccount       *model.PermAccount
 	HomeDirPath       string
 	client            *sftp.Client

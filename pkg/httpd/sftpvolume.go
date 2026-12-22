@@ -26,7 +26,7 @@ type sftpFileSystem interface {
 	Remove(string) error
 	RemoveDirectory(string) error
 	CheckUploadSize(string, int64) error
-	CreateWriteOnly(string) (*srvconn.SftpFile, error)
+	Create(string) (*srvconn.SftpFile, error)
 	CreateEditorTemp(string, string) (*srvconn.SftpFile, error)
 	Open(string) (*srvconn.SftpFile, error)
 	OpenUploadTemp(string, bool) (*srvconn.SftpFile, error)
@@ -55,6 +55,7 @@ type sftpVolume struct {
 
 	transferRead  *cachedTransferFile
 	transferWrite *cachedTransferFile
+	azureWrite    atomic.Bool // Close must decide whether to interrupt I/O before taking lock.
 
 	openRead  func(string) (transferIO, error)
 	openWrite func(string, bool) (transferIO, error)
@@ -106,37 +107,48 @@ func newSFTPVolume(conn sftpFileSystem, recorder *proxy.FTPFileRecorder) *sftpVo
 func (u *sftpVolume) Close() {
 	u.closeOnce.Do(func() {
 		u.closed.Store(true)
-		// Flush acknowledged chunks before disconnecting. Still interrupt the
-		// transport if a remote operation or CLOSE is stuck.
-		closeConn := sync.OnceFunc(u.conn.Close)
-		var timedOut bool
-		timer := time.AfterFunc(2*time.Second, func() {
-			closeConn()
-			u.lock.Lock()
-			timedOut = true
-			u.writeIdle.Broadcast()
-			u.lock.Unlock()
-		})
-		u.lock.Lock()
-		u.writeIdle.Broadcast()
-		for !timedOut && u.transferWrite != nil && u.transferWrite.inUse > 0 {
-			u.writeIdle.Wait()
+		if u.azureWrite.Load() {
+			u.closeAzureUpload()
+		} else {
+			// Closing the transport releases operations blocked in remote I/O.
+			u.conn.Close()
 		}
-		if err := u.closeTransferWriteLocked(); err != nil {
-			logger.Errorf("Close staged upload on disconnect: %s", err)
-		}
-		u.lock.Unlock()
-		timer.Stop()
-		closeConn()
 		u.lock.Lock()
 		defer u.lock.Unlock()
 		u.closeTransferReadLocked()
+		u.closeTransferWriteLocked()
+		u.writeIdle.Broadcast()
 		for id, upload := range u.uploads {
 			_ = upload.file.Close()
 			u.discardFileRecord(upload.file)
 			delete(u.uploads, id)
 		}
 	})
+}
+
+// Azure can publish staged bytes only on CLOSE. Bound the wait in case
+// a pending write or the remote CLOSE is stuck.
+func (u *sftpVolume) closeAzureUpload() {
+	closeConn := sync.OnceFunc(u.conn.Close)
+	var timedOut bool
+	timer := time.AfterFunc(2*time.Second, func() {
+		closeConn()
+		u.lock.Lock()
+		timedOut = true
+		u.writeIdle.Broadcast()
+		u.lock.Unlock()
+	})
+	u.lock.Lock()
+	u.writeIdle.Broadcast()
+	for !timedOut && u.transferWrite != nil && u.transferWrite.inUse > 0 {
+		u.writeIdle.Wait()
+	}
+	if err := u.closeTransferWriteLocked(); err != nil {
+		logger.Errorf("Close Azure upload on disconnect: %s", err)
+	}
+	u.lock.Unlock()
+	timer.Stop()
+	closeConn()
 }
 
 func (u *sftpVolume) check(ctx context.Context) error {

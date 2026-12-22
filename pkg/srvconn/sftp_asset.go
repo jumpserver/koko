@@ -144,11 +144,15 @@ func (ad *AssetDir) loadAssetDetail() {
 	ad.detailAsset = permAsset
 }
 
-func (ad *AssetDir) CreateEditorTemp(path, auditPath string) (*SftpFile, error) {
-	return ad.create(path, os.O_WRONLY, true, auditPath)
+func (ad *AssetDir) Create(path string) (*SftpFile, error) {
+	return ad.create(path, false, path)
 }
 
-func (ad *AssetDir) create(path string, mode int, overwrite bool, auditPath string) (*SftpFile, error) {
+func (ad *AssetDir) CreateEditorTemp(path, auditPath string) (*SftpFile, error) {
+	return ad.create(path, true, auditPath)
+}
+
+func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*SftpFile, error) {
 	pathData := ad.parsePath(path)
 	folderName, ok := ad.IsUniqueSu()
 	if !ok {
@@ -204,7 +208,7 @@ func (ad *AssetDir) create(path string, mode int, overwrite bool, auditPath stri
 			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
 		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
 	}
-	sf, err := con.client.OpenFile(realPath, mode|os.O_CREATE|os.O_TRUNC)
+	sf, err := con.client.OpenFile(realPath, con.uploadMode(os.O_WRONLY)|os.O_CREATE|os.O_TRUNC)
 	operate := model.OperateUpload
 	if err != nil {
 		ad.CreateFTPLog(su, operate, auditFilename, false)
@@ -1100,6 +1104,17 @@ func (ad *AssetDir) createConnectToken(su *model.PermAccount) (model.ConnectToke
 	return sshcert.GetConnectTokenInfo(ad.jmsService, tokenInfo.ID, true)
 }
 
+func isAzureBlobWebSFTP(from model.LabelField, host, version string) bool {
+	// The native SFTP recorder reads back through the original upload handle.
+	if from != model.LoginFromWeb {
+		return false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return strings.HasPrefix(version, "SSH-2.0-AzureSSH_") ||
+		strings.HasSuffix(host, ".blob.core.windows.net") ||
+		strings.HasSuffix(host, ".blob.core.chinacloudapi.cn")
+}
+
 func (ad *AssetDir) getNewSftpConn(connectToken *model.ConnectToken,
 	su *model.PermAccount) (conn *SftpConn, err error) {
 	if ad.detailAsset == nil {
@@ -1126,6 +1141,7 @@ func (ad *AssetDir) getNewSftpConn(connectToken *model.ConnectToken,
 		return nil, err
 	}
 	fileConn := &SftpConn{sshClient: sshClient, sshSession: sess}
+	fileConn.azureBlob = isAzureBlobWebSFTP(ad.opts.fromType, connectToken.Asset.Address, string(sshClient.ServerVersion()))
 	if ad.terminalSSHClient != nil {
 		fileConn.stopTerminalClose = context.AfterFunc(ad.connectContext, func() { _ = sess.Close() })
 	}

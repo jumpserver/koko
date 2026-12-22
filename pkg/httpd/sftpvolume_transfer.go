@@ -160,21 +160,25 @@ func (u *sftpVolume) closeTransferWriteLocked() error {
 	if u.transferWrite == nil {
 		return nil
 	}
-	file := u.transferWrite.file
+	err := u.transferWrite.file.Close()
 	u.transferWrite = nil
-	return file.Close()
+	u.writeIdle.Broadcast()
+	if u.azureWrite.Swap(false) {
+		return err
+	}
+	return nil
 }
 
-// Flush before opening a reader or switching uploads. Some servers publish
-// staged data only on CLOSE. An empty path drains the current writer, if any.
+// Azure requires an exclusive writer. Wait for pending chunks before
+// switching files or opening the stage for verification.
 func (u *sftpVolume) flushTransferWriteLocked(path string) (*cachedTransferFile, error) {
 	for !u.closed.Load() {
-		current := u.transferWrite
-		if current == nil || (path != "" && current.path != path) {
+		writer := u.transferWrite
+		if writer == nil || (path != "" && path != writer.path) {
 			return nil, nil
 		}
-		if current.inUse == 0 {
-			return current, u.closeTransferWriteLocked()
+		if !u.azureWrite.Load() || writer.inUse == 0 {
+			return writer, u.closeTransferWriteLocked()
 		}
 		u.writeIdle.Wait()
 	}
@@ -184,6 +188,12 @@ func (u *sftpVolume) flushTransferWriteLocked(path string) (*cachedTransferFile,
 func (u *sftpVolume) retainReadLocked() {
 	if u.transferRead != nil {
 		u.transferRead.inUse++
+	}
+}
+
+func (u *sftpVolume) retainWriteLocked() {
+	if u.transferWrite != nil {
+		u.transferWrite.inUse++
 	}
 }
 
@@ -203,9 +213,12 @@ func (u *sftpVolume) releaseReadLocked(closeAfter bool) {
 	u.writeIdle.Broadcast()
 }
 
-func (u *sftpVolume) releaseWriteLocked(closeAfter bool) {
+func (u *sftpVolume) releaseWriteLocked(closeAfter bool, committed *int64) {
 	if u.transferWrite == nil {
 		return
+	}
+	if committed != nil {
+		u.transferWrite.committed = *committed
 	}
 	if u.transferWrite.inUse > 0 {
 		u.transferWrite.inUse--
@@ -225,6 +238,14 @@ func (u *sftpVolume) finishRead(cached, closeAfter bool) {
 	u.lock.Lock()
 	defer u.lock.Unlock()
 	u.releaseReadLocked(closeAfter)
+}
+
+func (u *sftpVolume) finishWrite(writer *cachedTransferFile) {
+	u.lock.Lock()
+	defer u.lock.Unlock()
+	if u.transferWrite == writer {
+		u.releaseWriteLocked(false, nil)
+	}
 }
 
 func (c *cachedTransferFile) nextAccept() int64 {
@@ -260,6 +281,17 @@ func newCachedTransferFile(id, path string, file transferIO, committed int64) *c
 		id: id, path: path, file: file, committed: committed,
 		inFlight: make(map[int64]int64),
 		done:     make(map[int64]doneTransferChunk),
+	}
+}
+
+func (u *sftpVolume) cacheWriteLocked(transferID, path string, file transferIO, committed int64) {
+	u.closeTransferWriteLocked()
+	if transferID == "" {
+		return
+	}
+	u.transferWrite = newCachedTransferFile(transferID, path, file, committed)
+	if f, ok := file.(*srvconn.SftpFile); ok {
+		u.azureWrite.Store(f.AzureBlob)
 	}
 }
 
@@ -358,8 +390,10 @@ func (u *sftpVolume) prepareTransfer(transferID, targetPath string, totalSize in
 	if err != nil {
 		return sftpTransferResult{}, err
 	}
-	if _, err := u.flushTransferWriteLocked(""); err != nil {
-		return sftpTransferResult{}, err
+	if u.azureWrite.Load() {
+		if _, err := u.flushTransferWriteLocked(""); err != nil {
+			return sftpTransferResult{}, err
+		}
 	}
 	if info, statErr := u.conn.Stat(stagePath); statErr == nil {
 		if info.Size() > totalSize {
@@ -369,7 +403,7 @@ func (u *sftpVolume) prepareTransfer(transferID, targetPath string, totalSize in
 		if openErr != nil {
 			return sftpTransferResult{}, openErr
 		}
-		u.transferWrite = newCachedTransferFile(transferID, stagePath, file, info.Size())
+		u.cacheWriteLocked(transferID, stagePath, file, info.Size())
 		return sftpTransferResult{TransferID: transferID, CommittedBytes: info.Size(), TotalBytes: totalSize, State: "ready"}, nil
 	} else if !isSftpNotExist(statErr) {
 		return sftpTransferResult{}, statErr
@@ -393,7 +427,7 @@ func (u *sftpVolume) prepareTransfer(transferID, targetPath string, totalSize in
 	if err != nil {
 		return sftpTransferResult{}, err
 	}
-	u.transferWrite = newCachedTransferFile(transferID, stagePath, file, 0)
+	u.cacheWriteLocked(transferID, stagePath, file, 0)
 	return sftpTransferResult{TransferID: transferID, TotalBytes: totalSize, State: "ready"}, nil
 }
 
@@ -616,42 +650,82 @@ func (u *sftpVolume) prepareTransferWrite(transferID, targetPath string, totalSi
 	length := int64(len(data))
 
 	u.lock.Lock()
-	defer u.lock.Unlock()
 	if u.closed.Load() {
+		u.lock.Unlock()
 		return nil, os.ErrClosed
 	}
 	if err := u.conn.CheckUploadSize(targetPath, totalSize); err != nil {
+		u.lock.Unlock()
 		return nil, err
 	}
-	writer, err := u.writeHandleLocked(transferID, stagePath, offset)
+	file, committedBytes, cached, err := u.writeHandleLocked(transferID, stagePath, offset)
 	if err != nil {
+		u.lock.Unlock()
 		return nil, err
 	}
-	if writer.committed > totalSize {
+	if committedBytes > totalSize {
+		u.lock.Unlock()
 		return nil, fmt.Errorf("file transfer chunk offset is out of order")
 	}
-	// A retry can arrive before the original write has been acknowledged.
-	// Never count it as a writer, or it would wait for itself to drain.
-	if offset+length <= writer.committed || writer.inFlight[offset] == length || writer.done[offset].length == length {
+	duplicate := offset < committedBytes
+	writer := u.transferWrite
+	if u.azureWrite.Load() && (duplicate ||
+		writer.inFlight[offset] == length || writer.done[offset].length == length) {
+		// A retry must not hold a writer reference while waiting for itself.
+		u.lock.Unlock()
 		return func() (sftpTransferResult, error) {
-			return u.verifyDuplicateChunk(writer, totalSize, offset, data)
+			return u.verifyAzureChunk(writer, totalSize, offset, data)
 		}, nil
 	}
-	if len(writer.inFlight) >= 2 {
-		return nil, fmt.Errorf("file transfer write pipeline full")
+	if !duplicate {
+		next := committedBytes
+		if cached && u.transferWrite != nil {
+			next = u.transferWrite.nextAccept()
+			if len(u.transferWrite.inFlight) >= 2 {
+				u.lock.Unlock()
+				return nil, fmt.Errorf("file transfer write pipeline full")
+			}
+		}
+		if offset != next {
+			u.lock.Unlock()
+			return nil, fmt.Errorf("file transfer chunk offset is out of order")
+		}
+		if cached && u.transferWrite != nil {
+			u.transferWrite.inFlight[offset] = length
+		}
 	}
-	if offset != writer.nextAccept() {
-		return nil, fmt.Errorf("file transfer chunk offset is out of order")
+	if cached {
+		u.retainWriteLocked()
 	}
-	writer.inFlight[offset] = length
-	writer.inUse++
+	u.lock.Unlock()
 
-	return func() (sftpTransferResult, error) {
-		n, writeErr := writer.file.WriteAt(data, offset)
+	return func() (result sftpTransferResult, err error) {
+		closeUncached := !cached
+		defer func() {
+			if closeUncached {
+				if closeErr := file.Close(); err == nil && closeErr != nil {
+					result, err = sftpTransferResult{}, closeErr
+				}
+			}
+		}()
+
+		if duplicate {
+			defer u.finishWrite(writer)
+			existing := make([]byte, len(data))
+			n, readErr := file.ReadAt(existing, offset)
+			if readErr != nil && readErr != io.EOF {
+				return sftpTransferResult{}, readErr
+			}
+			if n != len(data) || !strings.EqualFold(sha256Hex(existing), expectedSHA256) {
+				return sftpTransferResult{}, fmt.Errorf("file transfer duplicate chunk does not match")
+			}
+			return sftpTransferResult{TransferID: transferID, CommittedBytes: committedBytes, TotalBytes: totalSize, State: "ready", Duplicate: true}, nil
+		}
+		n, writeErr := file.WriteAt(data, offset)
 		if writeErr == nil && n != len(data) {
 			writeErr = io.ErrShortWrite
 		}
-		committedBytes, err := u.completeWrite(offset, length, chunkSum, writeErr)
+		committedBytes, err = u.completeWrite(writer, offset, length, chunkSum, writeErr)
 		if err != nil {
 			return sftpTransferResult{}, err
 		}
@@ -659,15 +733,13 @@ func (u *sftpVolume) prepareTransferWrite(transferID, targetPath string, totalSi
 	}, nil
 }
 
-func (u *sftpVolume) verifyDuplicateChunk(writer *cachedTransferFile, totalSize, offset int64, data []byte) (sftpTransferResult, error) {
+func (u *sftpVolume) verifyAzureChunk(writer *cachedTransferFile, totalSize, offset int64, data []byte) (sftpTransferResult, error) {
 	u.lock.Lock()
 	defer u.lock.Unlock()
-	// Keep the writer closed until verification finishes. Subsequent chunks
-	// reopen without truncation and use the resume checksum at commit.
 	if _, err := u.flushTransferWriteLocked(writer.path); err != nil {
 		return sftpTransferResult{}, err
 	}
-	if writer.closing || offset+int64(len(data)) > writer.committed {
+	if u.closed.Load() || writer.closing || offset+int64(len(data)) > writer.committed {
 		return sftpTransferResult{}, fmt.Errorf("file transfer write aborted")
 	}
 	reader, err := u.conn.OpenUploadReader(writer.path)
@@ -685,44 +757,52 @@ func (u *sftpVolume) verifyDuplicateChunk(writer *cachedTransferFile, totalSize,
 	return sftpTransferResult{TransferID: writer.id, CommittedBytes: writer.committed, TotalBytes: totalSize, State: "ready", Duplicate: true}, nil
 }
 
-func (u *sftpVolume) completeWrite(offset, length int64, chunkSum [32]byte, writeErr error) (int64, error) {
+func (u *sftpVolume) completeWrite(writer *cachedTransferFile, offset, length int64, chunkSum [32]byte, writeErr error) (int64, error) {
+	if writer == nil {
+		if writeErr != nil {
+			return 0, writeErr
+		}
+		return offset + length, nil
+	}
 	u.lock.Lock()
 	defer u.lock.Unlock()
-	if u.transferWrite != nil {
-		delete(u.transferWrite.inFlight, offset)
-		if writeErr == nil {
-			u.transferWrite.done[offset] = doneTransferChunk{length: length, sum: chunkSum}
-			u.transferWrite.drainCommitted()
-		}
+	// A late completion from another asset must not release the new writer.
+	if u.transferWrite != writer {
+		return 0, fmt.Errorf("file transfer write aborted")
 	}
+	delete(writer.inFlight, offset)
 	if writeErr != nil {
-		u.releaseWriteLocked(true)
+		u.releaseWriteLocked(true, nil)
 		u.writeIdle.Broadcast()
 		return 0, writeErr
 	}
+	writer.done[offset] = doneTransferChunk{length: length, sum: chunkSum}
+	writer.drainCommitted()
 	end := offset + length
-	for u.transferWrite != nil && u.transferWrite.committed < end && !u.closed.Load() && !u.transferWrite.closing {
+	for writer.committed < end && !u.closed.Load() && !writer.closing {
 		u.writeIdle.Wait()
+		if u.transferWrite != writer {
+			return 0, fmt.Errorf("file transfer write aborted")
+		}
 	}
-	if u.transferWrite == nil || u.transferWrite.committed < end {
-		u.releaseWriteLocked(true)
+	if writer.committed < end {
+		u.releaseWriteLocked(true, nil)
 		u.writeIdle.Broadcast()
 		return 0, fmt.Errorf("file transfer write aborted")
 	}
-	u.releaseWriteLocked(false)
+	u.releaseWriteLocked(false, nil)
 	u.writeIdle.Broadcast()
 	return end, nil
 }
 
-func (u *sftpVolume) writeHandleLocked(transferID, path string, offset int64) (*cachedTransferFile, error) {
-	if u.transferWrite != nil && u.transferWrite.id == transferID && u.transferWrite.path == path {
-		return u.transferWrite, nil
+func (u *sftpVolume) writeHandleLocked(transferID, path string, offset int64) (file transferIO, committed int64, cached bool, err error) {
+	if transferID != "" && u.transferWrite != nil && u.transferWrite.id == transferID && u.transferWrite.path == path {
+		return u.transferWrite.file, u.transferWrite.committed, true, nil
 	}
-	if _, err := u.flushTransferWriteLocked(""); err != nil {
-		return nil, err
+	if _, err = u.flushTransferWriteLocked(""); err != nil {
+		return nil, 0, false, err
 	}
-	file, err := u.openTransferWrite(path, false)
-	var committed int64
+	file, err = u.openTransferWrite(path, false)
 	created := false
 	// Some SFTP servers do not retain a just-created zero-byte file between
 	// separate requests. The first chunk can safely recreate it; subsequent
@@ -732,18 +812,21 @@ func (u *sftpVolume) writeHandleLocked(transferID, path string, offset int64) (*
 		created = err == nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	if !created {
 		info, statErr := file.Stat()
 		if statErr != nil {
 			_ = file.Close()
-			return nil, statErr
+			return nil, 0, false, statErr
 		}
 		committed = info.Size()
 	}
-	u.transferWrite = newCachedTransferFile(transferID, path, file, committed)
-	return u.transferWrite, nil
+	if transferID == "" {
+		return file, committed, false, nil
+	}
+	u.cacheWriteLocked(transferID, path, file, committed)
+	return file, committed, true, nil
 }
 
 func (u *sftpVolume) transferStatus(transferID, targetPath string, totalSize int64) (sftpTransferResult, error) {
@@ -759,8 +842,7 @@ func (u *sftpVolume) transferStatus(transferID, targetPath string, totalSize int
 	if err != nil {
 		return sftpTransferResult{}, err
 	}
-	// Some servers only publish staged bytes when the writer closes.
-	if current := u.transferWrite; current != nil && current.path == stagePath {
+	if current := u.transferWrite; u.azureWrite.Load() && current.path == stagePath {
 		if current.committed > totalSize {
 			return sftpTransferResult{}, fmt.Errorf("file transfer stage exceeds expected size")
 		}
@@ -946,9 +1028,15 @@ func (u *sftpVolume) cancelTransfer(transferID, targetPath string, discard bool)
 	if u.closed.Load() {
 		return sftpTransferResult{}, os.ErrClosed
 	}
-	if _, err := u.flushTransferWriteLocked(stagePath); err != nil {
-		return sftpTransferResult{}, err
+	for u.transferWrite != nil && u.transferWrite.id == transferID && u.transferWrite.inUse > 0 {
+		u.writeIdle.Wait()
 	}
+	if u.transferWrite != nil && u.transferWrite.id == transferID {
+		if err := u.closeTransferWriteLocked(); err != nil {
+			return sftpTransferResult{}, err
+		}
+	}
+	u.writeIdle.Broadcast()
 	if discard {
 		if err = u.conn.DiscardUploadTemp(stagePath); err != nil && !isSftpNotExist(err) {
 			return sftpTransferResult{}, err
