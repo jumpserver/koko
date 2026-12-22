@@ -208,7 +208,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
 		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
 	}
-	sf, err := con.client.Create(realPath)
+	sf, writeOnly, err := ad.openUploadFile(con, realPath, os.O_WRONLY, os.O_CREATE|os.O_TRUNC)
 	operate := model.OperateUpload
 	if err != nil {
 		ad.CreateFTPLog(su, operate, auditFilename, false)
@@ -216,7 +216,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 		return nil, err
 	}
 	ftpLog := ad.CreateFTPLog(su, operate, auditFilename, true)
-	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
+	f := &SftpFile{File: sf, FTPLog: ftpLog, WriteOnly: writeOnly, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
 	return f, nil
 }
 

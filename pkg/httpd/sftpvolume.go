@@ -28,6 +28,7 @@ type sftpFileSystem interface {
 	CreateEditorTemp(string, string) (*srvconn.SftpFile, error)
 	Open(string) (*srvconn.SftpFile, error)
 	OpenUploadTemp(string, bool) (*srvconn.SftpFile, error)
+	OpenUploadReader(string) (*srvconn.SftpFile, error)
 	CommitUploadTemp(string, string, bool) (*model.FTPLog, error)
 	OpenForChecksum(string) (*srvconn.SftpFile, error)
 	AtomicCreate(string, string) (*model.FTPLog, error)
