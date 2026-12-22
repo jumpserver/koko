@@ -7,10 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
@@ -55,7 +53,6 @@ type sftpVolume struct {
 
 	transferRead  *cachedTransferFile
 	transferWrite *cachedTransferFile
-	azureWrite    atomic.Bool // Close must decide whether to interrupt I/O before taking lock.
 
 	openRead  func(string) (transferIO, error)
 	openWrite func(string, bool) (transferIO, error)
@@ -107,12 +104,8 @@ func newSFTPVolume(conn sftpFileSystem, recorder *proxy.FTPFileRecorder) *sftpVo
 func (u *sftpVolume) Close() {
 	u.closeOnce.Do(func() {
 		u.closed.Store(true)
-		if u.azureWrite.Load() {
-			u.closeAzureUpload()
-		} else {
-			// Closing the transport releases operations blocked in remote I/O.
-			u.conn.Close()
-		}
+		// Closing the transport releases operations blocked in remote I/O.
+		u.conn.Close()
 		u.lock.Lock()
 		defer u.lock.Unlock()
 		u.closeTransferReadLocked()
@@ -124,31 +117,6 @@ func (u *sftpVolume) Close() {
 			delete(u.uploads, id)
 		}
 	})
-}
-
-// Azure can publish staged bytes only on CLOSE. Bound the wait in case
-// a pending write or the remote CLOSE is stuck.
-func (u *sftpVolume) closeAzureUpload() {
-	closeConn := sync.OnceFunc(u.conn.Close)
-	var timedOut bool
-	timer := time.AfterFunc(2*time.Second, func() {
-		closeConn()
-		u.lock.Lock()
-		timedOut = true
-		u.writeIdle.Broadcast()
-		u.lock.Unlock()
-	})
-	u.lock.Lock()
-	u.writeIdle.Broadcast()
-	for !timedOut && u.transferWrite != nil && u.transferWrite.inUse > 0 {
-		u.writeIdle.Wait()
-	}
-	if err := u.closeTransferWriteLocked(); err != nil {
-		logger.Errorf("Close Azure upload on disconnect: %s", err)
-	}
-	u.lock.Unlock()
-	timer.Stop()
-	closeConn()
 }
 
 func (u *sftpVolume) check(ctx context.Context) error {
