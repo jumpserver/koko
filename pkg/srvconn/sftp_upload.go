@@ -27,32 +27,38 @@ func (u *UserSftpConn) CheckUploadSize(path string, size int64) error {
 	return con.checkFileSize(size, true)
 }
 
-// OpenUploadTemp accesses upload staging data under upload permission. Internal
-// reads and writes are audited once by CommitUploadTemp, against the final path.
+// OpenUploadTemp opens a staging file for writing without truncating a resumed upload.
 func (u *UserSftpConn) OpenUploadTemp(path string, create bool) (*SftpFile, error) {
-	if u.assetDir != nil {
-		return u.assetDir.OpenUploadTemp(path, create)
+	flags := os.O_WRONLY
+	if create {
+		flags |= os.O_CREATE | os.O_EXCL
 	}
-	fi, restPath := u.ParsePath(path)
-	if assetDir, ok := fi.(*AssetDir); ok {
-		return assetDir.OpenUploadTemp(restPath, create)
-	}
-	return nil, sftp.ErrSshFxPermissionDenied
+	return u.openUpload(path, flags)
 }
 
-func (ad *AssetDir) OpenUploadTemp(path string, create bool) (*SftpFile, error) {
-	_, con, realPath, err := ad.resolveUploadPath(path)
+// OpenUploadReader lets the transfer verify and record an upload without
+// requiring download permission or emitting a separate download audit event.
+func (u *UserSftpConn) OpenUploadReader(path string) (*SftpFile, error) {
+	return u.openUpload(path, os.O_RDONLY)
+}
+
+func (u *UserSftpConn) openUpload(path string, flags int) (*SftpFile, error) {
+	assetDir := u.assetDir
+	if assetDir == nil {
+		fi, restPath := u.ParsePath(path)
+		assetDir, _ = fi.(*AssetDir)
+		if assetDir == nil {
+			return nil, sftp.ErrSshFxPermissionDenied
+		}
+		path = restPath
+	}
+	_, con, realPath, err := assetDir.resolveUploadPath(path)
 	if err != nil {
 		return nil, err
 	}
 	con.IncreaseRef()
-	flags := os.O_RDWR
-	if create {
-		// A concurrent prepare must never truncate an existing resumable upload.
-		flags |= os.O_CREATE | os.O_EXCL
-	}
 	file, err := con.client.OpenFile(realPath, flags)
-	if err == nil && !create && con.fileSizeLimit(true) > 0 {
+	if err == nil && flags&os.O_CREATE == 0 && con.fileSizeLimit(true) > 0 {
 		var info os.FileInfo
 		info, err = file.Stat()
 		if err == nil {

@@ -233,7 +233,7 @@ func (u *sftpVolume) UploadFile(path string, reader *bytes.Reader, totalSize int
 	if err := u.conn.CheckUploadSize(path, totalSize); err != nil {
 		return err
 	}
-	file, err := u.conn.Create(path)
+	file, err := u.conn.CreateWriteOnly(path)
 	if err != nil {
 		return err
 	}
@@ -410,7 +410,7 @@ func (u *sftpVolume) UploadChunk(cid int, path string, offset, dataSize int64, r
 		return fmt.Errorf("upload path does not match")
 	}
 	if !ok {
-		file, err := u.conn.Create(path)
+		file, err := u.conn.CreateWriteOnly(path)
 		if err != nil {
 			return err
 		}

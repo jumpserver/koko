@@ -24,10 +24,11 @@ type sftpFileSystem interface {
 	Remove(string) error
 	RemoveDirectory(string) error
 	CheckUploadSize(string, int64) error
-	Create(string) (*srvconn.SftpFile, error)
+	CreateWriteOnly(string) (*srvconn.SftpFile, error)
 	CreateEditorTemp(string, string) (*srvconn.SftpFile, error)
 	Open(string) (*srvconn.SftpFile, error)
 	OpenUploadTemp(string, bool) (*srvconn.SftpFile, error)
+	OpenUploadReader(string) (*srvconn.SftpFile, error)
 	CommitUploadTemp(string, string, bool) (*model.FTPLog, error)
 	OpenForChecksum(string) (*srvconn.SftpFile, error)
 	AtomicCreate(string, string) (*model.FTPLog, error)

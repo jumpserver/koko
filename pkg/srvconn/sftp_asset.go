@@ -144,15 +144,11 @@ func (ad *AssetDir) loadAssetDetail() {
 	ad.detailAsset = permAsset
 }
 
-func (ad *AssetDir) Create(path string) (*SftpFile, error) {
-	return ad.create(path, false, path)
-}
-
 func (ad *AssetDir) CreateEditorTemp(path, auditPath string) (*SftpFile, error) {
-	return ad.create(path, true, auditPath)
+	return ad.create(path, os.O_WRONLY, true, auditPath)
 }
 
-func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*SftpFile, error) {
+func (ad *AssetDir) create(path string, mode int, overwrite bool, auditPath string) (*SftpFile, error) {
 	pathData := ad.parsePath(path)
 	folderName, ok := ad.IsUniqueSu()
 	if !ok {
@@ -208,7 +204,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
 		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
 	}
-	sf, err := con.client.Create(realPath)
+	sf, err := con.client.OpenFile(realPath, mode|os.O_CREATE|os.O_TRUNC)
 	operate := model.OperateUpload
 	if err != nil {
 		ad.CreateFTPLog(su, operate, auditFilename, false)
