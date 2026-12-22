@@ -49,27 +49,23 @@ func (s *Server) ConvertErrorToReadableMsg(e error) string {
 }
 
 func ReplaceURLHostAndPort(originUrl *url.URL, ip string, port int) string {
-	newHost := net.JoinHostPort(ip, strconv.Itoa(port))
-	switch originUrl.Scheme {
-	case "https":
-		if port == 443 {
-			newHost = ip
-		}
-	default:
-		if port == 80 {
-			newHost = ip
-		}
+	if originUrl == nil {
+		return ""
 	}
-	newUrl := url.URL{
-		Scheme:     originUrl.Scheme,
-		Opaque:     originUrl.Opaque,
-		User:       originUrl.User,
-		Host:       newHost,
-		Path:       originUrl.Path,
-		RawPath:    originUrl.RawQuery,
-		ForceQuery: originUrl.ForceQuery,
-		RawQuery:   originUrl.RawQuery,
-		Fragment:   originUrl.Fragment,
+	cleanHost := strings.Trim(ip, "[]")
+	isDefaultPort := (strings.EqualFold(originUrl.Scheme, "https") && port == 443) ||
+		(strings.EqualFold(originUrl.Scheme, "http") && port == 80)
+	var newHost string
+	if isDefaultPort {
+		if strings.Contains(cleanHost, ":") {
+			newHost = "[" + cleanHost + "]"
+		} else {
+			newHost = cleanHost
+		}
+	} else {
+		newHost = net.JoinHostPort(cleanHost, strconv.Itoa(port))
 	}
+	newUrl := *originUrl
+	newUrl.Host = newHost
 	return newUrl.String()
 }
