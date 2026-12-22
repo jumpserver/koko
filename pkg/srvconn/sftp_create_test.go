@@ -26,7 +26,7 @@ func TestWebSFTPUploadFallback(t *testing.T) {
 	handlers.FilePut = splitUploadServer{handlers.FilePut}
 	server := sftp.NewRequestServer(remote, handlers)
 	defer server.Close()
-	go server.Serve()
+	go func() { _ = server.Serve() }()
 	client, err := sftp.NewClientPipe(local, local)
 	if err != nil {
 		t.Fatal(err)
