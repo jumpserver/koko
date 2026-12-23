@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/gliderlabs/ssh"
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/httplib"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/httplib"
+	"github.com/jumpserver/koko/sdk-go/model"
 
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/i18n"

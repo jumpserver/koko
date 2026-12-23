@@ -3,7 +3,7 @@ package session
 import (
 	"testing"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestShellCommandACL(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	db2 "github.com/go-db2/go-db2"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestTokenConfigPreservesAssetIdentity(t *testing.T) {

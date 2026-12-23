@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/mattn/go-runewidth"
 
 	"github.com/jumpserver/koko/pkg/i18n"

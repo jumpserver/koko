@@ -13,9 +13,9 @@ import (
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/config"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 var errNoAccountUser = errors.New("please select one of the account user")
@@ -145,7 +145,8 @@ func NewAssetDir(jmsService *service.JMService, user *model.User, opts ...Folder
 
 type SftpFile struct {
 	*sftp.File
-	FTPLog *model.FTPLog
+	FTPLog    *model.FTPLog
+	WriteOnly bool
 
 	cleanupFunc func()
 	uploadLimit int64
@@ -166,6 +167,7 @@ func (s *SftpFile) Close() error {
 }
 
 type SftpConn struct {
+	splitUploadAccess atomic.Bool
 	permAccount       *model.PermAccount
 	HomeDirPath       string
 	client            *sftp.Client

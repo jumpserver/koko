@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jumpserver-dev/sdk-go/httplib"
 	kaelmodel "github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/sdk-go/httplib"
 	"go.uber.org/zap"
 )
 

@@ -18,6 +18,7 @@ type auditProjection struct {
 
 type auditConversation struct {
 	ID              string    `json:"id"`
+	SessionID       string    `json:"session_id,omitempty"`
 	OrganizationID  string    `json:"org_id"`
 	SubjectID       string    `json:"subject_id"`
 	SubjectName     string    `json:"subject_name"`
@@ -43,7 +44,21 @@ type auditMessage struct {
 }
 
 func conversationAudit(value domain.Conversation) auditConversation {
-	return auditConversation{value.ID, value.OrganizationID, value.SubjectID, value.SubjectName, value.SubjectUsername, value.Title, value.Assistant, value.Profile, value.Status, value.CreatedAt, value.UpdatedAt}
+	row := auditConversation{
+		ID: value.ID, OrganizationID: value.OrganizationID, SubjectID: value.SubjectID,
+		SubjectName: value.SubjectName, SubjectUsername: value.SubjectUsername,
+		Title: value.Title, Assistant: value.Assistant, Profile: value.Profile,
+		Status: value.Status, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
+	}
+	if value.Profile == "terminal" {
+		var metadata struct {
+			SessionID string `json:"resource_session_id"`
+		}
+		if json.Unmarshal(value.Metadata, &metadata) == nil {
+			row.SessionID = metadata.SessionID
+		}
+	}
+	return row
 }
 
 func messageAudit(value domain.Message) auditMessage {

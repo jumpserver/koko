@@ -17,9 +17,9 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
@@ -1107,7 +1107,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 	return sshConn, nil
 }
 
-func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) {
+func (s *Server) getTelnetConn() (srvconn.ServerConnection, error) {
 	loginAccount := s.account.GetBaseAccount()
 	if s.suFromAccount != nil {
 		loginAccount = s.suFromAccount
@@ -1133,8 +1133,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		usernamePattern, err1 := regexp.Compile(usernamePrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet username regex %s compile err: %s",
-				s.UserConn.ID(), usernamePrompt, err)
-			return nil, err
+				s.UserConn.ID(), usernamePrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomUsernamePattern(usernamePattern))
 	}
@@ -1142,8 +1142,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		passwordPattern, err1 := regexp.Compile(passwordPrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet password regex %s compile err: %s",
-				s.UserConn.ID(), passwordPrompt, err)
-			return nil, err
+				s.UserConn.ID(), passwordPrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomPasswordPattern(passwordPattern))
 	}
@@ -1151,8 +1151,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		successPattern, err1 := regexp.Compile(successPrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet success regex %s compile err: %s",
-				s.UserConn.ID(), successPrompt, err)
-			return nil, err
+				s.UserConn.ID(), successPrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomSuccessPattern(successPattern))
 	}
@@ -1193,7 +1193,7 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 	}
 	tcon, err := srvconn.NewTelnetConnection(telnetOpts...)
 	if err != nil {
-		return tcon, err
+		return nil, err
 	}
 	if s.suFromAccount != nil {
 		lang := s.connOpts.getLang()
@@ -1549,28 +1549,27 @@ func ParseUrlHostAndPort(clusterAddr string) (host string, port int, err error) 
 	if err != nil {
 		return "", 0, err
 	}
-	// URL host 是包含port的结果
-	hostAndPort := strings.Split(clusterUrl.Host, ":")
-	var (
-		dstHost string
-		dstPort int
-	)
-	dstHost = hostAndPort[0]
-	switch len(hostAndPort) {
-	case 2:
-		dstPort, err = strconv.Atoi(hostAndPort[1])
-		if err != nil {
-			return "", 0, fmt.Errorf("%w: %s", ErrInvalidPort, err)
-		}
-	default:
-		switch clusterUrl.Scheme {
-		case "https":
-			dstPort = 443
-		default:
-			dstPort = 80
-		}
+	if clusterUrl.Scheme == "" {
+		return "", 0, fmt.Errorf("invalid cluster address %q: empty scheme", clusterAddr)
 	}
-	return dstHost, dstPort, nil
+	dstHost := clusterUrl.Hostname()
+	if dstHost == "" {
+		return "", 0, fmt.Errorf("invalid cluster address %q: empty host", clusterAddr)
+	}
+	if strings.HasSuffix(clusterUrl.Host, ":") {
+		return "", 0, fmt.Errorf("%w: empty port", ErrInvalidPort)
+	}
+	if rawPort := clusterUrl.Port(); rawPort != "" {
+		dstPort, err := strconv.Atoi(rawPort)
+		if err != nil || dstPort <= 0 || dstPort > 65535 {
+			return "", 0, fmt.Errorf("%w: %s", ErrInvalidPort, rawPort)
+		}
+		return dstHost, dstPort, nil
+	}
+	if strings.EqualFold(clusterUrl.Scheme, "https") {
+		return dstHost, 443, nil
+	}
+	return dstHost, 80, nil
 }
 
 var ErrInvalidPort = errors.New("invalid port")

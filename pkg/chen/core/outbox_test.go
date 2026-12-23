@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func TestCommandRetryAfterNotificationFailure(t *testing.T) {

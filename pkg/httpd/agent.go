@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/agentexec"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func (s *Server) initializeAgent(ctx context.Context, enabled bool) error {

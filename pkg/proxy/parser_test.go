@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"github.com/LeeEirc/terminalparser"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/zmodem"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestParserWarningConfirmation(t *testing.T) {

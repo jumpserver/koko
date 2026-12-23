@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 
 	"github.com/jumpserver/koko/internal/usqltls"
 	"github.com/jumpserver/koko/pkg/commandcontrol"

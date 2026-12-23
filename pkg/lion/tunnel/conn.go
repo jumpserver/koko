@@ -18,8 +18,8 @@ import (
 	"github.com/jumpserver/koko/pkg/logger"
 	kokosession "github.com/jumpserver/koko/pkg/session"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 const (

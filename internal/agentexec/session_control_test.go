@@ -9,9 +9,9 @@ import (
 	"testing/synctest"
 
 	"github.com/google/uuid"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/assetexec"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestIdleAuthorityChecksRotateAndCloseOnlyRevokedConnections(t *testing.T) {

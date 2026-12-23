@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/httplib"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/sdk-go/httplib"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 const corePrefix = "/api/v1/terminal/agent/"

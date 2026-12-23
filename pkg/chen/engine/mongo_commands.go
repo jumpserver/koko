@@ -11,9 +11,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/mongoservice"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // A single database command can have multiple ACL inputs. For example, explain

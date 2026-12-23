@@ -20,7 +20,7 @@ import (
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/logger"
 
-	"github.com/jumpserver-dev/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/common"
 )
 
 const (

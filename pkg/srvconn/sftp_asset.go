@@ -14,14 +14,14 @@ import (
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	com "github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/sshcert"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type AssetDir struct {
@@ -208,7 +208,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
 		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
 	}
-	sf, err := con.client.Create(realPath)
+	sf, writeOnly, err := ad.openUploadFile(con, realPath, os.O_WRONLY, os.O_CREATE|os.O_TRUNC)
 	operate := model.OperateUpload
 	if err != nil {
 		ad.CreateFTPLog(su, operate, auditFilename, false)
@@ -216,7 +216,7 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 		return nil, err
 	}
 	ftpLog := ad.CreateFTPLog(su, operate, auditFilename, true)
-	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
+	f := &SftpFile{File: sf, FTPLog: ftpLog, WriteOnly: writeOnly, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
 	return f, nil
 }
 

@@ -16,8 +16,8 @@ import (
 
 	"github.com/jumpserver/koko/pkg/logger"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 var ErrNoAvailable = errors.New("no available domain")

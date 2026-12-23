@@ -16,9 +16,9 @@ import (
 
 	"github.com/pkg/sftp"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 const transferChunkMaxSize = 2 * 1024 * 1024
@@ -673,17 +673,23 @@ func (u *sftpVolume) prepareTransferWrite(transferID, targetPath string, totalSi
 		}()
 
 		if duplicate {
+			defer u.finishWrite(cached, false, nil)
+			reader := file
+			if stage, ok := file.(*srvconn.SftpFile); ok && stage.WriteOnly {
+				reader, err = u.conn.OpenUploadReader(stagePath)
+				if err != nil {
+					return sftpTransferResult{}, err
+				}
+				defer reader.Close()
+			}
 			existing := make([]byte, len(data))
-			n, readErr := file.ReadAt(existing, offset)
+			n, readErr := reader.ReadAt(existing, offset)
 			if readErr != nil && readErr != io.EOF {
-				u.finishWrite(cached, false, nil)
 				return sftpTransferResult{}, readErr
 			}
 			if n != len(data) || !strings.EqualFold(sha256Hex(existing), expectedSHA256) {
-				u.finishWrite(cached, false, nil)
 				return sftpTransferResult{}, fmt.Errorf("file transfer duplicate chunk does not match")
 			}
-			u.finishWrite(cached, false, nil)
 			return sftpTransferResult{TransferID: transferID, CommittedBytes: committedBytes, TotalBytes: totalSize, State: "ready", Duplicate: true}, nil
 		}
 		n, writeErr := file.WriteAt(data, offset)
@@ -824,7 +830,7 @@ func (u *sftpVolume) commitTransfer(transferID, targetPath string, totalSize, ch
 			return sftpTransferResult{}, fmt.Errorf("file transfer checksum mismatch")
 		}
 	} else {
-		file, err := u.conn.OpenUploadTemp(stagePath, false)
+		file, err := u.conn.OpenUploadReader(stagePath)
 		if err != nil {
 			return sftpTransferResult{}, err
 		}
@@ -882,7 +888,7 @@ func (u *sftpVolume) recordUploadedFile(path string, size, chunkSize int64, expe
 	if u.recorder == nil || ftpLog == nil || size >= u.recorder.MaxFileSize {
 		return
 	}
-	file, err := u.conn.OpenUploadTemp(path, false)
+	file, err := u.conn.OpenUploadReader(path)
 	if err != nil {
 		logger.Errorf("Open completed upload for recording: %s", err)
 		return
