@@ -15,14 +15,14 @@ import (
 
 	storage "github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/asciinema"
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/x11"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type CommandRecorder struct {

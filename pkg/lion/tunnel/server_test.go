@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/lion/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestFileTransferRequiresPermission(t *testing.T) {

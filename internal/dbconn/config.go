@@ -6,7 +6,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // Config contains server-owned connection information, never browser output.

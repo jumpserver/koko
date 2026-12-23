@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type ValueSanitizer interface {

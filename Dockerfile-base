@@ -67,6 +67,7 @@ ENV PKG_CONFIG_PATH=/opt/libghostty-vt/share/pkgconfig
 ENV GO111MODULE=on
 
 COPY pkg/dbkit/go.mod ./pkg/dbkit/
+COPY sdk-go/go.mod sdk-go/go.sum ./sdk-go/
 COPY go.mod go.sum ./
 COPY pkg/chen/third_party/dm/go.mod ./pkg/chen/third_party/dm/
 COPY pkg/chen/third_party/go-db2/go.mod ./pkg/chen/third_party/go-db2/

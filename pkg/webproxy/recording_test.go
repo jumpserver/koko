@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type licensedRecordingService struct{ webProxyService }

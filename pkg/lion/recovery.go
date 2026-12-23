@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/lion/tunnel"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/sdk-go/common"
 )
 
 func (r *Runtime) recoverRemainFiles(ctx context.Context) {

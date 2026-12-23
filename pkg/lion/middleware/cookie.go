@@ -6,7 +6,7 @@ import (
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/config"
 
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func JmsCookieAuth(jmsService *service.JMService) gin.HandlerFunc {

@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"github.com/gliderlabs/ssh"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type telnetTestUserConn struct {

@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // A browser uses multiple HTTP connections. Its heartbeat keeps the logical

@@ -7,10 +7,10 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/utils"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type MenuItem struct {

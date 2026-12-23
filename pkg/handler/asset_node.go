@@ -3,8 +3,8 @@ package handler
 import (
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/i18n"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func (u *UserSelectHandler) retrieveRemoteNodeAsset(reqParam model.PaginationParam) []model.PermAsset {

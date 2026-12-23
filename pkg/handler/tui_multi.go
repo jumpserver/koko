@@ -13,7 +13,7 @@ import (
 	"github.com/LeeEirc/terminalparser"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/gliderlabs/ssh"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/mattn/go-runewidth"
 	"go.mitchellh.com/libghostty"
 

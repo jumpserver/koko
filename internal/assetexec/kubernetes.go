@@ -15,8 +15,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"

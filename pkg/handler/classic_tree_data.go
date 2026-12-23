@@ -8,7 +8,7 @@ import (
 
 	"github.com/xlab/treeprint"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func ConstructNodeTree(assetNodes []model.Node) (treeprint.Tree, []model.Node) {

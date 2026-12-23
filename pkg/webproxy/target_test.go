@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/auth"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestTargetPolicyWithAllowlist(t *testing.T) {

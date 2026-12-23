@@ -17,11 +17,11 @@ import (
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/logger"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
-	"github.com/jumpserver-dev/sdk-go/service/videoworker"
-	"github.com/jumpserver-dev/sdk-go/storage"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service/videoworker"
+	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
 /*

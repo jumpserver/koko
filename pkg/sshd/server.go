@@ -11,12 +11,12 @@ import (
 	"github.com/pires/go-proxyproto"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/internal/proxytrust"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/handler"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/x11"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 const (

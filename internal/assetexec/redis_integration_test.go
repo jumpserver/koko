@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // The opt-in fixture must be an isolated, passwordless local Redis instance.

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestRDPPrinting(t *testing.T) {

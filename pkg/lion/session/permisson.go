@@ -1,6 +1,6 @@
 package session
 
-import "github.com/jumpserver-dev/sdk-go/model"
+import "github.com/jumpserver/koko/sdk-go/model"
 
 type ActionPermission struct {
 	EnableConnect bool `json:"enable_connect"`

@@ -86,6 +86,8 @@ For SSH X11 forwarding in Luna on macOS 14 or later, install [XQuartz](https://w
 
 WebCLI and WebGUI share the driver-independent [dbkit module](pkg/dbkit/README.md). Test it separately with `go -C pkg/dbkit test ./...`.
 
+The [JumpServer Go SDK](sdk-go/) is a separate module at `github.com/jumpserver/koko/sdk-go`. KoKo uses the local source through a `replace` directive. Other projects can depend on the module at a specific commit or a release tagged `sdk-go/vX.Y.Z`. Run its tests with `go -C sdk-go test ./...`.
+
 To run Kael locally, configure `cmd/kael/config.yml` from `cmd/kael/config_example.yml` and make the Codex CLI available on `PATH` or set `CODEX_BINARY`. Kael keeps its data in `cmd/kael/data/`. [Kael documentation](docs/kael/README.md)
 
 Before committing, install the golangci-lint version pinned in

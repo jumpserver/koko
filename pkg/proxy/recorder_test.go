@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	sdkcommon "github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	sdkcommon "github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {

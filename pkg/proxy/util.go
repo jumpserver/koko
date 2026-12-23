@@ -4,9 +4,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
 	storage "github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type StorageType interface {

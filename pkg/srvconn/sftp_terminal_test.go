@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/gliderlabs/ssh"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 )

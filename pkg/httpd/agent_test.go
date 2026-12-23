@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/internal/agentexec"
 	"github.com/jumpserver/koko/pkg/config"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func TestAgentConfigRefreshAndRouting(t *testing.T) {

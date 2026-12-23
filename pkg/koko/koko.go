@@ -24,8 +24,8 @@ import (
 	"github.com/jumpserver/koko/pkg/webproxy"
 	"github.com/jumpserver/koko/pkg/x11"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type Koko struct {

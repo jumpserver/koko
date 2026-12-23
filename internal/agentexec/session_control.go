@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // Check every live session: idle, queued and draining SQL sessions may still

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func replayTestRoot(t *testing.T) string {

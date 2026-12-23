@@ -7,8 +7,8 @@ import (
 	"net"
 	"strconv"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type winRMConnection interface {

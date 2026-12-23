@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/mongoservice"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func managedConnectionConfig(token model.ConnectToken) (ConnectionConfig, error) {

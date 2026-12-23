@@ -38,8 +38,8 @@ require (
 	github.com/investigato/go-psrpcore v0.0.0-20260330234048-955387dec48e
 	github.com/investigato/ntlmssp v0.0.0-20260402144643-d52285ca2ad6
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/jumpserver-dev/sdk-go v0.0.0-20261027084839-66a99154ed18
 	github.com/jumpserver/koko/pkg/dbkit v0.0.0
+	github.com/jumpserver/koko/sdk-go v0.0.0
 	github.com/leonelquinteros/gotext v1.7.2
 	github.com/lib/pq v1.12.3
 	github.com/mattn/go-isatty v0.0.24
@@ -253,6 +253,8 @@ require (
 )
 
 replace github.com/jumpserver/koko/pkg/dbkit => ./pkg/dbkit
+
+replace github.com/jumpserver/koko/sdk-go => ./sdk-go
 
 replace github.com/gliderlabs/ssh => github.com/jumpserver-dev/ssh v0.3.11
 
