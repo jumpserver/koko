@@ -55,6 +55,18 @@ type assetTUITreeCache struct {
 	nodes       map[string]*assetTUITreeNode
 }
 
+func (c *assetTUITreeCache) hasPendingRequests() bool {
+	if c.loading {
+		return true
+	}
+	for _, node := range c.nodes {
+		if node.loading || (c.kind != assetTUITypeTree && !node.countLoaded) {
+			return true
+		}
+	}
+	return false
+}
+
 type assetTUITreeDialog struct {
 	kind              assetTUITreeKind
 	searching         bool
@@ -530,9 +542,6 @@ func (m *assetTUI) updateTreeDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			return m.searchTree(tuiSearchQuery(dialog.searchInput))
 		default:
-			if msg.Type == tea.KeySpace {
-				msg.Type, msg.Runes = tea.KeyRunes, []rune{' '}
-			}
 			dialog.searchInput = tuiEditSearch(dialog.searchInput, msg)
 		}
 		return m, nil

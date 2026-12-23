@@ -47,7 +47,13 @@ const (
 	tuiStyleReset            = "\x1b[0m"
 )
 
+type assetPageRequest struct {
+	offset  int
+	refresh bool
+}
+
 type assetPageMsg struct {
+	request       *assetPageRequest
 	assets        []model.PermAsset
 	connectable   []bool
 	localAssets   []model.PermAsset
@@ -130,6 +136,7 @@ type assetTUI struct {
 	searchInput        []rune
 	searching          bool
 	loading            bool
+	pendingPage        *assetPageRequest
 	loadingChoices     bool
 	status             string
 	switchText         bool
@@ -172,12 +179,19 @@ func newAssetTUI(handler *InteractiveHandler) *assetTUI {
 }
 
 func (m *assetTUI) Init() tea.Cmd {
+	// Commands from the previous program cannot deliver results here.
+	// Reopen interrupted trees lazily and keep fully loaded ones intact.
+	for kind, tree := range m.trees {
+		if tree.hasPendingRequests() {
+			delete(m.trees, kind)
+		}
+	}
 	if m.resume {
 		m.resume = false
-		// A page command from the previous program can no longer deliver its result.
-		if !m.loading {
-			return nil
+		if req := m.pendingPage; req != nil {
+			return m.loadPageWithRefresh(req.offset, req.refresh)
 		}
+		return nil
 	}
 	return m.loadPage(m.offset)
 }
@@ -197,6 +211,11 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.loadPage(offset)
 		}
 	case assetPageMsg:
+		// A mouse search can supersede a page that is still loading.
+		if msg.request != m.pendingPage {
+			return m, nil
+		}
+		m.pendingPage = nil
 		m.loading = false
 		if msg.err != nil {
 			if !msg.refresh {
@@ -306,6 +325,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch msg.Runes[0] {
 				case 'w':
 					if m.multiSessionCount > 0 {
+						m.loadingChoices = false
+						m.clearStatus()
 						m.showMultiSessions = true
 						return m, tea.Quit
 					}
@@ -502,6 +523,9 @@ func tuiSearchQuery(input []rune) string {
 }
 
 func tuiEditSearch(input []rune, msg tea.KeyMsg) []rune {
+	if msg.Type == tea.KeySpace {
+		msg.Type, msg.Runes = tea.KeyRunes, []rune{' '}
+	}
 	switch msg.Type {
 	case tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlH:
 		if len(input) > 0 {
@@ -541,6 +565,8 @@ func (m *assetTUI) refreshPage() tea.Cmd {
 }
 
 func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
+	request := &assetPageRequest{offset: offset, refresh: refresh}
+	m.pendingPage = request
 	m.loading = true
 	status := m.tr("正在加载资产…", "Loading assets…")
 	if refresh {
@@ -556,7 +582,7 @@ func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
 	loadCmd := func() tea.Msg {
 		if refresh && selector.loadingPolicy == loadingFromLocal {
 			if err := selector.loadAllLocalAssets(); err != nil {
-				return assetPageMsg{pageSize: pageSize, refresh: true, err: err}
+				return assetPageMsg{request: request, pageSize: pageSize, refresh: true, err: err}
 			}
 		}
 		var searches []string
@@ -574,7 +600,8 @@ func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
 		}
 		connectable := append([]bool(nil), selector.connectable...)
 		return assetPageMsg{
-			assets: append([]model.PermAsset(nil), assets...), connectable: connectable,
+			request: request,
+			assets:  append([]model.PermAsset(nil), assets...), connectable: connectable,
 			localAssets: selector.allLocalData, localSupport: selector.localConnectable,
 			offset: offset, total: selector.TotalCount(), hasPrev: selector.HasPrev(),
 			allAssetCount: selector.allAssetCount,
@@ -972,7 +999,7 @@ func (m *assetTUI) updateMouse(event tea.MouseEvent) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if event.Button == tea.MouseButtonLeft && event.Y == 0 && event.X >= 0 && event.X < m.width {
-		if !m.searching {
+		if !m.searching && !m.loadingChoices {
 			m.focusSearch()
 		}
 		return m, nil
