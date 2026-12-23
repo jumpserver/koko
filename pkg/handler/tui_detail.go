@@ -109,7 +109,7 @@ func (m *assetTUI) openTreeNodeDetail(rows []assetTUITreeRow) {
 	if m.treeDialog == nil || m.treeDialog.cursor < 0 || m.treeDialog.cursor >= len(rows) {
 		return
 	}
-	cache := m.treeCache(m.treeDialog.kind)
+	cache := m.dialogTree()
 	node := cache.nodes[rows[m.treeDialog.cursor].id]
 	if node == nil {
 		return

@@ -12,12 +12,14 @@ import (
 
 const classicTreeBatchSize = 100
 const globalOrganizationID = "00000000-0000-0000-0000-000000000000"
+const treeCountsHeader = "X-JMS-TREE-COUNTS"
 
 type classicTreeNode struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Parent string `json:"pId"`
-	Meta   struct {
+	AssetsAmount int    `json:"assets_amount"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Parent       string `json:"pId"`
+	Meta         struct {
 		Type      string `json:"type"`
 		Category  string `json:"category"`
 		AssetType string `json:"_type"`
@@ -53,10 +55,17 @@ func (d classicData) userPath(suffix string) string {
 
 func (d classicData) authorizationNodes() (model.NodeList, error) {
 	client := newLangAPIClient(d.api, d.lang)
-	permittedNodes, err := client.GetUserNodes(d.userID)
+	var permittedNodes model.NodeList
+	resp, err := client.Call("GET", d.userPath("nodes/"), nil, &permittedNodes, map[string]string{
+		"include_asset_count": "true",
+		"include_favorites":   "false",
+	})
 	if err != nil {
 		return nil, err
 	}
+	// Older cores return the inventory total in assets_amount. Only use it
+	// when Core confirms that it computed the requesting user's counts.
+	counted := resp != nil && resp.Header.Get(treeCountsHeader) == "1"
 	nodes := make(model.NodeList, 0, len(permittedNodes))
 	for _, node := range permittedNodes {
 		if node.ID == "favorite" || node.Key == "favorite" {
@@ -72,8 +81,10 @@ func (d classicData) authorizationNodes() (model.NodeList, error) {
 		if node.Name == "" {
 			return nil, fmt.Errorf("authorization node response is missing name")
 		}
-		node.AssetsAmount = 0
 		nodes = append(nodes, node)
+	}
+	if counted {
+		return nodes, nil
 	}
 	ids := make([]string, len(nodes))
 	for i := range nodes {

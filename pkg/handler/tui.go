@@ -47,9 +47,17 @@ const (
 	tuiStyleReset            = "\x1b[0m"
 )
 
+type assetPageRequest struct {
+	offset  int
+	refresh bool
+}
+
 type assetPageMsg struct {
+	request       *assetPageRequest
 	assets        []model.PermAsset
 	connectable   []bool
+	localAssets   []model.PermAsset
+	localSupport  map[string]bool
 	offset        int
 	total         int
 	allAssetCount *int
@@ -128,6 +136,7 @@ type assetTUI struct {
 	searchInput        []rune
 	searching          bool
 	loading            bool
+	pendingPage        *assetPageRequest
 	loadingChoices     bool
 	status             string
 	switchText         bool
@@ -170,8 +179,18 @@ func newAssetTUI(handler *InteractiveHandler) *assetTUI {
 }
 
 func (m *assetTUI) Init() tea.Cmd {
+	// Commands from the previous program cannot deliver results here.
+	// Reopen interrupted trees lazily and keep fully loaded ones intact.
+	for kind, tree := range m.trees {
+		if tree.hasPendingRequests() {
+			delete(m.trees, kind)
+		}
+	}
 	if m.resume {
 		m.resume = false
+		if req := m.pendingPage; req != nil {
+			return m.loadPageWithRefresh(req.offset, req.refresh)
+		}
 		return nil
 	}
 	return m.loadPage(m.offset)
@@ -192,6 +211,11 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.loadPage(offset)
 		}
 	case assetPageMsg:
+		// A mouse search can supersede a page that is still loading.
+		if msg.request != m.pendingPage {
+			return m, nil
+		}
+		m.pendingPage = nil
 		m.loading = false
 		if msg.err != nil {
 			if !msg.refresh {
@@ -200,6 +224,10 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.allAssetCount = nil
 			}
 			return m, m.showStatus(userFacingErrorMessage(m.tr("资产加载失败", "Failed to load assets"), msg.err))
+		}
+		if msg.localSupport != nil {
+			m.selector.allLocalData = msg.localAssets
+			m.selector.localConnectable = msg.localSupport
 		}
 		m.assets = msg.assets
 		m.connectable = msg.connectable
@@ -252,6 +280,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.updateTreeNodes(msg)
 	case assetTUITreeCountsMsg:
 		m.updateTreeCounts(msg)
+	case assetTUITreeSearchMsg:
+		m.updateTreeSearch(msg)
 	case tea.MouseMsg:
 		return m.updateMouse(tea.MouseEvent(msg))
 	case tea.KeyMsg:
@@ -268,7 +298,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateHelpDialogKey(msg)
 		}
 		if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && msg.Runes[0] == '?' &&
-			!m.searching && (m.dialog == nil || !m.dialog.searchingAccount) {
+			!m.searching && (m.dialog == nil || !m.dialog.searchingAccount) &&
+			(m.treeDialog == nil || !m.treeDialog.searching) {
 			m.helpDialog = true
 			m.helpScroll = 0
 			return m, nil
@@ -294,6 +325,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch msg.Runes[0] {
 				case 'w':
 					if m.multiSessionCount > 0 {
+						m.loadingChoices = false
+						m.clearStatus()
 						m.showMultiSessions = true
 						return m, tea.Quit
 					}
@@ -471,31 +504,46 @@ func (m *assetTUI) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.clearStatus()
 	case tea.KeyEnter:
 		m.searching = false
-		m.query = strings.TrimSpace(strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, string(m.searchInput)))
+		m.query = tuiSearchQuery(m.searchInput)
 		m.searchInput = nil
 		return m, m.loadPage(0)
+	default:
+		m.searchInput = tuiEditSearch(m.searchInput, msg)
+	}
+	return m, nil
+}
+
+func tuiSearchQuery(input []rune) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, string(input)))
+}
+
+func tuiEditSearch(input []rune, msg tea.KeyMsg) []rune {
+	if msg.Type == tea.KeySpace {
+		msg.Type, msg.Runes = tea.KeyRunes, []rune{' '}
+	}
+	switch msg.Type {
 	case tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlH:
-		if len(m.searchInput) > 0 {
-			m.searchInput = m.searchInput[:len(m.searchInput)-1]
+		if len(input) > 0 {
+			input = input[:len(input)-1]
 		}
 	case tea.KeyCtrlU:
-		m.searchInput = nil
+		input = nil
 	case tea.KeyRunes:
-		remaining := tuiSearchMaxLength - len(m.searchInput)
+		remaining := tuiSearchMaxLength - len(input)
 		if remaining > 0 {
 			runes := msg.Runes
 			if len(runes) > remaining {
 				runes = runes[:remaining]
 			}
-			m.searchInput = append(m.searchInput, runes...)
+			input = append(input, runes...)
 		}
 	}
-	return m, nil
+	return input
 }
 
 func (m *assetTUI) updateQuitDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -517,6 +565,8 @@ func (m *assetTUI) refreshPage() tea.Cmd {
 }
 
 func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
+	request := &assetPageRequest{offset: offset, refresh: refresh}
+	m.pendingPage = request
 	m.loading = true
 	status := m.tr("正在加载资产…", "Loading assets…")
 	if refresh {
@@ -525,23 +575,34 @@ func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
 	statusCmd := m.showStatus(status)
 	pageSize := m.pageSize
 	query := m.query
-	selector := m.selector
+	// An in-flight command may outlive this TUI when switching modes.
+	// Publish local cache changes only when the UI accepts a successful page.
+	selector := *m.selector
+	selector.pageInfo = &pageInfo{}
 	loadCmd := func() tea.Msg {
 		if refresh && selector.loadingPolicy == loadingFromLocal {
-			assets, err := selector.h.jmsService.GetAllUserPermsAssets(selector.user.ID)
-			if err != nil {
-				return assetPageMsg{pageSize: pageSize, refresh: true, err: err}
+			if err := selector.loadAllLocalAssets(); err != nil {
+				return assetPageMsg{request: request, pageSize: pageSize, refresh: true, err: err}
 			}
-			selector.SetAllLocalData(assets)
 		}
 		var searches []string
 		if query != "" {
 			searches = []string{query}
 		}
 		assets := selector.Retrieve(pageSize, offset, searches...)
+		if selector.loadErr == nil && offset > 0 && len(assets) == 0 && offset >= selector.TotalCount() {
+			// The last page can disappear after a deletion or revocation.
+			offset = 0
+			if selector.TotalCount() > 0 && pageSize > 0 {
+				offset = (selector.TotalCount() - 1) / pageSize * pageSize
+				assets = selector.Retrieve(pageSize, offset, searches...)
+			}
+		}
 		connectable := append([]bool(nil), selector.connectable...)
 		return assetPageMsg{
-			assets: append([]model.PermAsset(nil), assets...), connectable: connectable,
+			request: request,
+			assets:  append([]model.PermAsset(nil), assets...), connectable: connectable,
+			localAssets: selector.allLocalData, localSupport: selector.localConnectable,
 			offset: offset, total: selector.TotalCount(), hasPrev: selector.HasPrev(),
 			allAssetCount: selector.allAssetCount,
 			hasNext:       selector.HasNext(), pageSize: pageSize, refresh: refresh, err: selector.loadErr,
@@ -938,7 +999,7 @@ func (m *assetTUI) updateMouse(event tea.MouseEvent) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if event.Button == tea.MouseButtonLeft && event.Y == 0 && event.X >= 0 && event.X < m.width {
-		if !m.searching {
+		if !m.searching && !m.loadingChoices {
 			m.focusSearch()
 		}
 		return m, nil
@@ -1047,8 +1108,16 @@ func (m *assetTUI) viewWithCursor(lines []string) string {
 }
 
 func (m *assetTUI) terminalCursor() (x, y int, visible bool) {
-	if m.quitDialog || m.detailDialog != nil || m.helpDialog || m.treeDialog != nil || m.languageDialog != nil {
+	if m.quitDialog || m.detailDialog != nil || m.helpDialog || m.languageDialog != nil {
 		return 0, 0, false
+	}
+	if m.treeDialog != nil {
+		geometry := m.treeDialogGeometry()
+		if !m.treeDialog.searching || geometry.width < 24 || geometry.height < 7 {
+			return 0, 0, false
+		}
+		_, cursor := m.treeSearchField(geometry.width - 4)
+		return geometry.x + 3 + cursor, geometry.y + 2, true
 	}
 	if m.dialog != nil {
 		geometry := m.dialogGeometry()
@@ -1522,14 +1591,21 @@ func (m *assetTUI) helpShortcutRows() []assetTUIHelpRow {
 		return assetTUIHelpRow{key: key, description: lang.T(description)}
 	}
 	if m.treeDialog != nil {
-		return []assetTUIHelpRow{
+		rows := []assetTUIHelpRow{
 			row("↑, ↓, j, k", "Move the selection up or down"),
+			row("pgup, pgdn", "Go to the previous or next page"),
 			row("←, →, h, l", "Collapse or expand the selected node"),
 			row("space", "View complete information for the selected item"),
 			row("enter", "Use the selected node to filter assets"),
 			row("tab, shift+tab", "Switch the asset tree type"), row("r", "Reload the current asset tree"),
-			row("?", "Open shortcut help"),
 		}
+		if m.treeDialog.kind == assetTUIAuthorizationTree {
+			rows = append(rows, assetTUIHelpRow{key: "/", description: m.tr("按节点名称搜索", "Search by node name")})
+			if m.treeDialog.results != nil {
+				rows = append(rows, row("esc, x", "Clear search"))
+			}
+		}
+		return append(rows, row("?", "Open shortcut help"))
 	}
 	if m.languageDialog != nil {
 		return []assetTUIHelpRow{

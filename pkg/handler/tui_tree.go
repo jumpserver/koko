@@ -17,6 +17,8 @@ import (
 
 type assetTUITreeKind uint8
 
+const assetTUITreeSearchLimit = 200
+
 const (
 	assetTUIAuthorizationTree assetTUITreeKind = iota + 1
 	assetTUITypeTree
@@ -35,6 +37,7 @@ type assetTUITreeNode struct {
 	count          int
 	countLoaded    bool
 	countFailed    bool
+	matched        bool
 	hasChildren    bool
 	childrenLoaded bool
 	loading        bool
@@ -52,14 +55,38 @@ type assetTUITreeCache struct {
 	nodes       map[string]*assetTUITreeNode
 }
 
+func (c *assetTUITreeCache) hasPendingRequests() bool {
+	if c.loading {
+		return true
+	}
+	for _, node := range c.nodes {
+		if node.loading || (c.kind != assetTUITypeTree && !node.countLoaded) {
+			return true
+		}
+	}
+	return false
+}
+
 type assetTUITreeDialog struct {
 	kind              assetTUITreeKind
+	searching         bool
+	searchInput       []rune
+	query             string
+	results           *assetTUITreeCache
+	truncated         bool
 	cursor            int
 	scroll            int
 	scrollbarDragging bool
 	scrollbarGrab     int
 	lastClickRow      int
 	lastClickAt       time.Time
+}
+
+type assetTUITreeSearchMsg struct {
+	dialog    *assetTUITreeDialog
+	nodes     []assetTUITreeNode
+	truncated bool
+	err       error
 }
 
 type assetTUITreeNodesMsg struct {
@@ -79,11 +106,12 @@ type assetTUITreeCountsMsg struct {
 }
 
 type assetTUITreeAPIItem struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Parent      string `json:"pId"`
-	HasChildren bool   `json:"hasChildren"`
-	Meta        struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Parent       string `json:"pId"`
+	AssetsAmount *int   `json:"assets_amount"`
+	HasChildren  bool   `json:"hasChildren"`
+	Meta         struct {
 		Type      string `json:"type"`
 		Category  string `json:"category"`
 		AssetType string `json:"_type"`
@@ -91,6 +119,7 @@ type assetTUITreeAPIItem struct {
 			ID          string `json:"id"`
 			Key         string `json:"key"`
 			Value       string `json:"value"`
+			Matched     bool   `json:"matched"`
 			HasChildren bool   `json:"has_children"`
 		} `json:"data"`
 	} `json:"meta"`
@@ -98,6 +127,7 @@ type assetTUITreeAPIItem struct {
 
 type assetTUITreePage struct {
 	Results        []assetTUITreeAPIItem `json:"results"`
+	Truncated      bool                  `json:"truncated"`
 	NodePagination struct {
 		HasMore bool   `json:"has_more"`
 		Next    string `json:"next"`
@@ -127,6 +157,15 @@ func (m *assetTUI) treeCache(kind assetTUITreeKind) *assetTUITreeCache {
 		m.trees[kind] = cache
 	}
 	return cache
+}
+
+// Search results contain only matching paths. Keep them separate from the
+// lazy-loaded tree, including while its node and count requests are in flight.
+func (m *assetTUI) dialogTree() *assetTUITreeCache {
+	if m.treeDialog.results != nil {
+		return m.treeDialog.results
+	}
+	return m.treeCache(m.treeDialog.kind)
 }
 
 func (m *assetTUI) openTreeDialog(kind assetTUITreeKind) (tea.Model, tea.Cmd) {
@@ -174,13 +213,15 @@ func (m *assetTUI) reopenTreeDialog() (tea.Model, tea.Cmd) {
 }
 
 func (m *assetTUI) rememberTreeDialog() {
-	if m.treeDialog == nil {
+	if m.treeDialog == nil || m.treeDialog.results != nil {
 		return
 	}
 	if m.treeDialogStates == nil {
 		m.treeDialogStates = make(map[assetTUITreeKind]assetTUITreeDialog)
 	}
 	state := *m.treeDialog
+	state.searching = false
+	state.searchInput = nil
 	state.scrollbarDragging = false
 	state.scrollbarGrab = 0
 	state.lastClickRow = -1
@@ -192,6 +233,61 @@ func (m *assetTUI) rememberTreeDialog() {
 func (m *assetTUI) closeTreeDialog() {
 	m.rememberTreeDialog()
 	m.treeDialog = nil
+}
+
+func (m *assetTUI) searchTree(query string) (tea.Model, tea.Cmd) {
+	if query == "" {
+		return m.openTreeDialog(assetTUIAuthorizationTree)
+	}
+	if dialog := m.treeDialog; dialog.results != nil && dialog.results.loading && dialog.query == query {
+		dialog.searching, dialog.searchInput = false, nil
+		return m, nil
+	}
+	m.rememberTreeDialog()
+	dialog := &assetTUITreeDialog{
+		kind: assetTUIAuthorizationTree, query: query, lastClickRow: -1,
+		results: &assetTUITreeCache{kind: assetTUIAuthorizationTree, loading: true},
+	}
+	m.treeDialog = dialog
+	data := classicData{api: m.handler.jmsService, userID: m.selector.user.ID, lang: m.handler.i18nLang}
+	return m, func() tea.Msg {
+		client := newLangAPIClient(data.api, data.lang)
+		var page assetTUITreePage
+		_, err := client.Call("GET", data.userPath("assets/"), nil, &page, map[string]string{
+			"tree_view": "authorization", "tree_target": "node", "tree_search": query,
+			"tree_limit": strconv.Itoa(assetTUITreeSearchLimit), "tree_counts": "true",
+		})
+		if err != nil {
+			return assetTUITreeSearchMsg{dialog: dialog, err: err}
+		}
+		nodes, err := tuiAuthorizationRows(page.Results, true)
+		return assetTUITreeSearchMsg{dialog: dialog, nodes: nodes, truncated: page.Truncated, err: err}
+	}
+}
+
+func (m *assetTUI) updateTreeSearch(msg assetTUITreeSearchMsg) {
+	if m.treeDialog != msg.dialog {
+		return
+	}
+	cache := msg.dialog.results
+	cache.loading, cache.err = false, msg.err
+	if msg.err != nil {
+		return
+	}
+	msg.dialog.truncated = msg.truncated
+	cache.initialized = true
+	cache.addNodes("", msg.nodes)
+	for _, node := range cache.nodes {
+		node.expanded = len(node.children) > 0
+	}
+	rows := cache.visibleRows()
+	for index, row := range rows {
+		if cache.nodes[row.id].matched {
+			msg.dialog.cursor = index
+			break
+		}
+	}
+	m.ensureTreeCursorVisible(len(rows))
 }
 
 func (m *assetTUI) refreshTree(kind assetTUITreeKind) tea.Cmd {
@@ -437,16 +533,39 @@ func (c *assetTUITreeCache) path(id string) string {
 
 func (m *assetTUI) updateTreeDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	dialog := m.treeDialog
-	cache := m.treeCache(dialog.kind)
-	rows := cache.visibleRows()
 	dialog.lastClickRow = -1
 	dialog.lastClickAt = time.Time{}
+	if dialog.searching {
+		switch msg.Type {
+		case tea.KeyEsc:
+			dialog.searching, dialog.searchInput = false, nil
+		case tea.KeyEnter:
+			return m.searchTree(tuiSearchQuery(dialog.searchInput))
+		default:
+			dialog.searchInput = tuiEditSearch(dialog.searchInput, msg)
+		}
+		return m, nil
+	}
+	if dialog.kind == assetTUIAuthorizationTree && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 && msg.Runes[0] == '/' {
+		dialog.searching = true
+		dialog.searchInput = []rune(dialog.query)
+		if len(msg.Runes) > 1 {
+			msg.Runes = msg.Runes[1:]
+			dialog.searchInput = tuiEditSearch(nil, msg)
+		}
+		return m, nil
+	}
+	cache := m.dialogTree()
+	rows := cache.visibleRows()
 	if tuiIsSpaceKey(msg) {
 		m.openTreeNodeDetail(rows)
 		return m, nil
 	}
 	switch msg.Type {
 	case tea.KeyEsc:
+		if dialog.results != nil {
+			return m.openTreeDialog(dialog.kind)
+		}
 		m.closeTreeDialog()
 	case tea.KeyTab:
 		next := dialog.kind + 1
@@ -464,6 +583,13 @@ func (m *assetTUI) updateTreeDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		dialog.cursor = max(0, dialog.cursor-1)
 	case tea.KeyDown:
 		dialog.cursor = min(max(0, len(rows)-1), dialog.cursor+1)
+	case tea.KeyPgUp, tea.KeyPgDown:
+		step := m.treeDialogGeometry().rows
+		if msg.Type == tea.KeyPgUp {
+			step = -step
+		}
+		dialog.cursor = tuiBoundedSelection(dialog.cursor, step, len(rows))
+		dialog.scroll += step
 	case tea.KeyHome:
 		dialog.cursor = 0
 	case tea.KeyEnd:
@@ -492,7 +618,14 @@ func (m *assetTUI) updateTreeDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.ensureTreeCursorVisible(len(cache.visibleRows()))
 			return m, cmd
 		case 'r', 'R':
+			if dialog.results != nil {
+				return m.searchTree(dialog.query)
+			}
 			return m, m.refreshTree(dialog.kind)
+		case 'x', 'X':
+			if dialog.results != nil {
+				return m.openTreeDialog(dialog.kind)
+			}
 		}
 	}
 	m.ensureTreeCursorVisible(len(cache.visibleRows()))
@@ -503,7 +636,7 @@ func (m *assetTUI) collapseTreeNode(rows []assetTUITreeRow) {
 	if m.treeDialog == nil || m.treeDialog.cursor < 0 || m.treeDialog.cursor >= len(rows) {
 		return
 	}
-	cache := m.treeCache(m.treeDialog.kind)
+	cache := m.dialogTree()
 	node := cache.nodes[rows[m.treeDialog.cursor].id]
 	if node.expanded {
 		node.expanded = false
@@ -524,7 +657,7 @@ func (m *assetTUI) expandTreeNode(rows []assetTUITreeRow) tea.Cmd {
 	if m.treeDialog == nil || m.treeDialog.cursor < 0 || m.treeDialog.cursor >= len(rows) {
 		return nil
 	}
-	cache := m.treeCache(m.treeDialog.kind)
+	cache := m.dialogTree()
 	node := cache.nodes[rows[m.treeDialog.cursor].id]
 	if node.expanded {
 		if len(node.children) > 0 {
@@ -548,16 +681,18 @@ func (m *assetTUI) chooseTreeNode(rows []assetTUITreeRow) (tea.Model, tea.Cmd) {
 	if m.loading || m.treeDialog == nil || m.treeDialog.cursor < 0 || m.treeDialog.cursor >= len(rows) {
 		return m, nil
 	}
-	cache := m.treeCache(m.treeDialog.kind)
+	cache := m.dialogTree()
 	node := cache.nodes[rows[m.treeDialog.cursor].id]
 	path := cache.path(node.identity)
 	switch cache.kind {
 	case assetTUIAuthorizationTree:
-		m.handler.nodes = m.authorizationTreeNodes(cache)
-		m.selector.SetNode(model.Node{
+		// The dialog already has the path. Its partial tree must not replace
+		// the complete node list used by text mode.
+		m.selector.SetSelectType(TypeNodeAsset)
+		m.selector.selectedNode = model.Node{
 			ID: node.id, Key: node.key, Name: node.name, Parent: node.parent,
 			AssetsAmount: node.count,
-		})
+		}
 		m.selector.selectedPath = path
 		m.handler.treeOrigin = TypeNodeAsset
 	case assetTUITypeTree:
@@ -589,22 +724,11 @@ func (m *assetTUI) chooseTreeNode(rows []assetTUITreeRow) (tea.Model, tea.Cmd) {
 	return m, m.loadPage(0)
 }
 
-func (m *assetTUI) authorizationTreeNodes(cache *assetTUITreeCache) model.NodeList {
-	nodes := make(model.NodeList, 0, len(cache.nodes))
-	for _, node := range cache.nodes {
-		nodes = append(nodes, model.Node{
-			ID: node.id, Key: node.key, Name: node.name, Parent: node.parent,
-			AssetsAmount: node.count,
-		})
-	}
-	return nodes
-}
-
 func (m *assetTUI) clampTreeCursor() {
 	if m.treeDialog == nil {
 		return
 	}
-	rows := m.treeCache(m.treeDialog.kind).visibleRows()
+	rows := m.dialogTree().visibleRows()
 	m.treeDialog.cursor = max(0, min(m.treeDialog.cursor, len(rows)-1))
 	m.ensureTreeCursorVisible(len(rows))
 }
@@ -716,17 +840,36 @@ func treeDialogKindAtColumn(column, width int) (assetTUITreeKind, bool) {
 	return 0, false
 }
 
+func (m *assetTUI) treeSearchField(width int) (string, int) {
+	return tuiSearchField(m.tr("节点名称", "Node name"), m.tr("搜索", "Search"), m.treeDialog.searchInput, width)
+}
+
 func (m *assetTUI) renderTreeDialog(lines []string) {
 	geometry := m.treeDialogGeometry()
 	if geometry.width < 24 || geometry.height < 7 || geometry.y < 0 || geometry.y+geometry.height > len(lines) {
 		return
 	}
 	dialog := m.treeDialog
-	cache := m.treeCache(dialog.kind)
+	cache := m.dialogTree()
 	rows := cache.visibleRows()
 	popup := tuiDialogFrame("", geometry.width, geometry.height)
 	popup[1] = "│" + m.treeDialogTitle(dialog.kind, geometry.width-2) + "│"
 	popup[2] = "├" + strings.Repeat("─", geometry.width-2) + "┤"
+	if dialog.searching {
+		field, _ := m.treeSearchField(geometry.width - 4)
+		popup[2] = "│  " + field + "│"
+	} else if dialog.kind == assetTUIAuthorizationTree {
+		hint := "/:" + m.tr("搜索节点", "Search nodes")
+		if dialog.results != nil {
+			hint = "/" + dialog.query
+			if dialog.truncated {
+				prefix := m.tr("仅显示前 %d 个匹配节点", "First %d matches")
+				hint = fmt.Sprintf(prefix, assetTUITreeSearchLimit) + " · " + hint
+			}
+		}
+		hint = strings.TrimSpace(tuiFit(hint, geometry.width-6))
+		popup[2] = "├─ " + hint + " " + strings.Repeat("─", geometry.width-5-runewidth.StringWidth(hint)) + "┤"
+	}
 	start := m.ensureTreeCursorVisible(len(rows))
 	showScrollbar := len(rows) > geometry.rows
 	rowWidth := geometry.width - 2
@@ -754,10 +897,14 @@ func (m *assetTUI) renderTreeDialog(lines []string) {
 			} else if node.countLoaded {
 				count = fmt.Sprintf(" (%d)", node.count)
 			}
-			labelWidth := rowWidth - 4 - item.depth*2
-			label := strings.Repeat("  ", item.depth) + icon +
-				runewidth.Truncate(node.name, max(1, labelWidth-runewidth.StringWidth(count)), "") + count
-			content = tuiDialogLeft("  "+label, rowWidth)
+			// Reserve the dialog padding and match marker before fitting the path.
+			labelWidth := max(1, rowWidth-4-runewidth.StringWidth(count))
+			label := runewidth.Truncate(strings.Repeat("  ", item.depth)+icon+node.name, labelWidth, "") + count
+			marker := "  "
+			if dialog.results != nil && node.matched {
+				marker = "* "
+			}
+			content = tuiDialogLeft(marker+label, rowWidth)
 			if position == dialog.cursor {
 				content = tuiSelectedStyle + content + tuiStyleReset
 			}
@@ -785,6 +932,15 @@ func (m *assetTUI) renderTreeDialog(lines []string) {
 		"space:" + lang.T("Details"), "tab:" + lang.T("Asset tree"),
 		"esc:" + lang.T("Cancel"), "enter:" + lang.T("Confirm"),
 	}, "?:"+lang.T("View help"))
+	if dialog.searching {
+		shortcuts = tuiShortcutLine(geometry.width-4, []string{
+			"enter:" + lang.T("Search"), "esc:" + lang.T("Cancel"),
+		}, "ctrl+u:"+lang.T("Clear"))
+	} else if dialog.results != nil {
+		shortcuts = tuiShortcutLine(geometry.width-4, []string{
+			"esc:" + lang.T("Clear search"), "enter:" + lang.T("Confirm"), "/:" + lang.T("Search"),
+		}, "?:"+lang.T("View help"))
+	}
 	popup[geometry.height-3] = "├" + strings.Repeat("─", geometry.width-2) + "┤"
 	popup[geometry.height-2] = "│" + tuiDialogLeft(shortcuts, geometry.width-2) + "│"
 	m.overlayDialog(lines, popup, geometry)
@@ -793,7 +949,8 @@ func (m *assetTUI) renderTreeDialog(lines []string) {
 func (m *assetTUI) updateTreeDialogMouse(event tea.MouseEvent) (tea.Model, tea.Cmd) {
 	geometry := m.treeDialogGeometry()
 	dialog := m.treeDialog
-	rows := m.treeCache(dialog.kind).visibleRows()
+	cache := m.dialogTree()
+	rows := cache.visibleRows()
 	listY := geometry.y + 3
 	if dialog.scrollbarDragging {
 		if event.Action == tea.MouseActionRelease {
@@ -837,6 +994,14 @@ func (m *assetTUI) updateTreeDialogMouse(event tea.MouseEvent) (tea.Model, tea.C
 		}
 		return m.openTreeDialog(kind)
 	}
+	if dialog.kind == assetTUIAuthorizationTree && event.Y == geometry.y+2 {
+		dialog.lastClickRow = -1
+		if !dialog.searching {
+			dialog.searching, dialog.searchInput = true, []rune(dialog.query)
+		}
+		return m, nil
+	}
+	dialog.searching, dialog.searchInput = false, nil
 	if len(rows) > geometry.rows && event.X == geometry.x+geometry.width-2 &&
 		event.Y >= listY && event.Y < listY+geometry.rows {
 		start := m.ensureTreeCursorVisible(len(rows))
@@ -869,7 +1034,7 @@ func (m *assetTUI) updateTreeDialogMouse(event tea.MouseEvent) (tea.Model, tea.C
 	}
 	dialog.cursor = position
 	dialog.scroll = start
-	node := m.treeCache(dialog.kind).nodes[rows[position].id]
+	node := cache.nodes[rows[position].id]
 	arrowStart := geometry.x + 5 + rows[position].depth*2
 	if (node.hasChildren || node.expanded || node.loading) &&
 		event.X >= geometry.x+1 && event.X <= arrowStart+1 {
@@ -881,7 +1046,7 @@ func (m *assetTUI) updateTreeDialogMouse(event tea.MouseEvent) (tea.Model, tea.C
 		} else {
 			cmd = m.expandTreeNode(rows)
 		}
-		m.ensureTreeCursorVisible(len(m.treeCache(dialog.kind).visibleRows()))
+		m.ensureTreeCursorVisible(len(cache.visibleRows()))
 		return m, cmd
 	}
 	now := time.Now()
@@ -934,6 +1099,10 @@ func (d classicData) tuiAuthorizationNodes(parent string) ([]assetTUITreeNode, e
 	if len(items) > classicTreeLimit {
 		return nil, fmt.Errorf("authorization tree exceeds %d nodes", classicTreeLimit)
 	}
+	return tuiAuthorizationRows(items, false)
+}
+
+func tuiAuthorizationRows(items []assetTUITreeAPIItem, search bool) ([]assetTUITreeNode, error) {
 	nodes := make([]assetTUITreeNode, 0, len(items))
 	for _, item := range items {
 		if item.Meta.Type != "node" {
@@ -943,7 +1112,7 @@ func (d classicData) tuiAuthorizationNodes(parent string) ([]assetTUITreeNode, e
 		if key == "" {
 			key = strings.TrimSpace(item.ID)
 		}
-		if id == "" {
+		if id == "" && !search {
 			id = key
 		}
 		name := strings.TrimSpace(item.Meta.Data.Value)
@@ -953,10 +1122,17 @@ func (d classicData) tuiAuthorizationNodes(parent string) ([]assetTUITreeNode, e
 		if id == "" || key == "" || name == "" {
 			return nil, fmt.Errorf("authorization tree response is missing id, key, or name")
 		}
-		nodes = append(nodes, assetTUITreeNode{
+		node := assetTUITreeNode{
 			identity: key, id: id, key: key, parent: item.Parent, name: name,
-			kind: "node", hasChildren: true,
-		})
+			kind: "node", hasChildren: !search, childrenLoaded: search,
+		}
+		if search {
+			if item.AssetsAmount == nil {
+				return nil, fmt.Errorf("authorization tree search response is missing asset count")
+			}
+			node.matched, node.count, node.countLoaded = item.Meta.Data.Matched, *item.AssetsAmount, true
+		}
+		nodes = append(nodes, node)
 	}
 	return nodes, nil
 }

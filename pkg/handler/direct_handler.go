@@ -354,9 +354,6 @@ func (d *DirectHandler) chooseAccount(permAccounts []model.PermAccount) (model.P
 }
 
 func (d *DirectHandler) displayAssets(assets []model.PermAsset) {
-	assetListSortBy := d.opts.terminalConf.AssetListSortBy
-	model.PermAssetList(assets).SortBy(assetListSortBy)
-
 	vt := d.term
 	lang := i18n.NewLang(d.i18nLang)
 	idLabel := lang.T("ID")

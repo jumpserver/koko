@@ -807,18 +807,16 @@ func buildSSHClientOptions(asset *model.Asset, account *model.Account,
 }
 
 func (s *Server) getMatchedAssetsByDirectReq(user *model.User, req *auth.DirectLoginAssetReq) ([]model.PermAsset, error) {
-	var getUserPermAssets func() ([]model.PermAsset, error)
+	var assets []model.PermAsset
+	var err error
 	if common.IsUUID(req.AssetTarget) {
-		getUserPermAssets = func() ([]model.PermAsset, error) {
-			return s.jmsService.GetUserPermAssetsById(user.ID, req.AssetTarget)
-		}
+		assets, err = s.jmsService.GetUserPermAssetsById(user.ID, req.AssetTarget)
 	} else {
-		getUserPermAssets = func() ([]model.PermAsset, error) {
-			return s.jmsService.GetUserPermAssetsByIP(user.ID, req.AssetTarget)
-		}
+		params := assetListParams(s.GetTerminalConfig().AssetListSortBy)
+		params["address"] = req.AssetTarget
+		assets, err = s.jmsService.SearchUserPermAssets(user.ID, params)
 	}
 	i18nLang := i18n.NewLang(user.Language)
-	assets, err := getUserPermAssets()
 	if err != nil {
 		logger.Errorf("Get user %s perm asset failed: %s", user.String(), err)
 		return nil, fmt.Errorf("match asset failed: %s", i18nLang.T("Core API failed"))

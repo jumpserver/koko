@@ -94,12 +94,9 @@ func (h *InteractiveHandler) initializeAssetSelector() {
 		user: h.user, h: h, pageInfo: &pageInfo{}, hiddenFields: hiddenFields,
 	}
 	if h.assetLoadPolicy == "all" {
-		allAssets, err := h.jmsService.GetAllUserPermsAssets(h.user.ID)
-		if err != nil {
+		if err := h.selectHandler.loadAllLocalAssets(); err != nil {
 			logger.Errorf("Get all user perms assets failed: %s", err)
 			h.assetLoadPolicy = "remote"
-		} else {
-			h.selectHandler.SetAllLocalData(allAssets)
 		}
 	}
 }

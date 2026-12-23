@@ -21,13 +21,23 @@ type classicFavoriteNode struct {
 
 func (d classicData) favoriteNodes() ([]classicFavoriteNode, error) {
 	client := newLangAPIClient(d.api, d.lang)
+	client.SetHeader("X-JMS-ORG", "ROOT")
 	path := d.userPath("favorite-tree/")
+	counted := false
 	fetchChildren := func(parentID string) ([]classicTreeNode, error) {
 		var page classicTreePage
-		_, err := client.Call("GET", path, nil, &page, map[string]string{
+		params := map[string]string{
 			"include_assets": "false",
 			"parent_id":      parentID,
-		})
+		}
+		if parentID == "" {
+			params["recursive"] = "true"
+			params["include_asset_count"] = "true"
+		}
+		resp, err := client.Call("GET", path, nil, &page, params)
+		if parentID == "" && resp != nil {
+			counted = resp.Header.Get(treeCountsHeader) == "1"
+		}
 		return page.Results, err
 	}
 
@@ -73,11 +83,12 @@ func (d classicData) favoriteNodes() ([]classicFavoriteNode, error) {
 		}
 		nodes = append(nodes, classicFavoriteNode{
 			ID: id, Key: key, Parent: item.Parent, Name: name,
+			AssetsAmount: item.AssetsAmount,
 		})
 		if len(nodes) > classicTreeLimit {
 			return nil, fmt.Errorf("favorite tree exceeds %d folders", classicTreeLimit)
 		}
-		if id == "favorite-root" {
+		if counted || id == "favorite-root" {
 			continue
 		}
 		children, childErr := fetchChildren(id)
@@ -87,6 +98,9 @@ func (d classicData) favoriteNodes() ([]classicFavoriteNode, error) {
 		if len(children) > 0 {
 			stack = append(stack, frame{children: children})
 		}
+	}
+	if counted {
+		return nodes, nil
 	}
 
 	ids := make([]string, len(nodes))
