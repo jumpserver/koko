@@ -50,6 +50,8 @@ const (
 type assetPageMsg struct {
 	assets        []model.PermAsset
 	connectable   []bool
+	localAssets   []model.PermAsset
+	localSupport  map[string]bool
 	offset        int
 	total         int
 	allAssetCount *int
@@ -172,7 +174,10 @@ func newAssetTUI(handler *InteractiveHandler) *assetTUI {
 func (m *assetTUI) Init() tea.Cmd {
 	if m.resume {
 		m.resume = false
-		return nil
+		// A page command from the previous program can no longer deliver its result.
+		if !m.loading {
+			return nil
+		}
 	}
 	return m.loadPage(m.offset)
 }
@@ -200,6 +205,10 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.allAssetCount = nil
 			}
 			return m, m.showStatus(userFacingErrorMessage(m.tr("资产加载失败", "Failed to load assets"), msg.err))
+		}
+		if msg.localSupport != nil {
+			m.selector.allLocalData = msg.localAssets
+			m.selector.localConnectable = msg.localSupport
 		}
 		m.assets = msg.assets
 		m.connectable = msg.connectable
@@ -525,23 +534,33 @@ func (m *assetTUI) loadPageWithRefresh(offset int, refresh bool) tea.Cmd {
 	statusCmd := m.showStatus(status)
 	pageSize := m.pageSize
 	query := m.query
-	selector := m.selector
+	// An in-flight command may outlive this TUI when switching modes.
+	// Publish local cache changes only when the UI accepts a successful page.
+	selector := *m.selector
+	selector.pageInfo = &pageInfo{}
 	loadCmd := func() tea.Msg {
 		if refresh && selector.loadingPolicy == loadingFromLocal {
-			assets, err := selector.h.jmsService.GetAllUserPermsAssets(selector.user.ID)
-			if err != nil {
+			if err := selector.loadAllLocalAssets(); err != nil {
 				return assetPageMsg{pageSize: pageSize, refresh: true, err: err}
 			}
-			selector.SetAllLocalData(assets)
 		}
 		var searches []string
 		if query != "" {
 			searches = []string{query}
 		}
 		assets := selector.Retrieve(pageSize, offset, searches...)
+		if selector.loadErr == nil && offset > 0 && len(assets) == 0 && offset >= selector.TotalCount() {
+			// The last page can disappear after a deletion or revocation.
+			offset = 0
+			if selector.TotalCount() > 0 && pageSize > 0 {
+				offset = (selector.TotalCount() - 1) / pageSize * pageSize
+				assets = selector.Retrieve(pageSize, offset, searches...)
+			}
+		}
 		connectable := append([]bool(nil), selector.connectable...)
 		return assetPageMsg{
 			assets: append([]model.PermAsset(nil), assets...), connectable: connectable,
+			localAssets: selector.allLocalData, localSupport: selector.localConnectable,
 			offset: offset, total: selector.TotalCount(), hasPrev: selector.HasPrev(),
 			allAssetCount: selector.allAssetCount,
 			hasNext:       selector.HasNext(), pageSize: pageSize, refresh: refresh, err: selector.loadErr,

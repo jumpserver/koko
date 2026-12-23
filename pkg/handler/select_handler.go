@@ -119,6 +119,16 @@ func (u *UserSelectHandler) SetAllLocalData(data []model.PermAsset) {
 	u.localConnectable = nil
 }
 
+func (u *UserSelectHandler) loadAllLocalAssets() error {
+	params := assetListParams(u.h.terminalConf.AssetListSortBy)
+	assets, err := u.h.jmsService.SearchUserPermAssets(u.user.ID, params)
+	if err != nil {
+		return err
+	}
+	u.SetAllLocalData(assets)
+	return nil
+}
+
 func (u *UserSelectHandler) SetLoadPolicy(policy dataSource) { u.loadingPolicy = policy }
 
 func (u *UserSelectHandler) MoveNextPage() {
@@ -363,12 +373,8 @@ func (u *UserSelectHandler) searchLocalFromFields(fields map[string]struct{}, se
 }
 
 func (u *UserSelectHandler) retrieveFromRemote(pageSize, offset int, searches ...string) []model.PermAsset {
-	order := "name"
-	if u.h.terminalConf.AssetListSortBy == "ip" {
-		order = "address"
-	}
 	reqParam := model.PaginationParam{
-		PageSize: pageSize, Offset: offset, Searches: searches, Order: order,
+		PageSize: pageSize, Offset: offset, Searches: searches,
 	}
 	switch u.currentType {
 	case TypeNodeAsset:

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"maps"
 	"sort"
 	"strconv"
@@ -13,23 +14,38 @@ import (
 
 const assetFilterBatchSize = 100
 
-func supportedAssetProtocols() string {
+// The set of supported protocols is fixed for this KoKo build.
+var supportedAssetProtocols = func() string {
 	protocols := srvconn.SupportedProtocols()
 	sort.Strings(protocols)
 	return strings.Join(protocols, ",")
+}()
+
+// Apply the terminal's sort setting in Core before pagination. Preserve the
+// returned order for both display and selection by index.
+func assetListParams(sortBy string) map[string]string {
+	params := map[string]string{
+		"fields": "id,name,address,comment,platform,org_id,org_name,is_active,type,category",
+	}
+	switch sortBy {
+	case "name":
+		params["order"] = "name"
+	case "ip":
+		params["order"] = "address"
+	}
+	return params
 }
 
-// Apply connection filters before pagination. The second, one-row request keeps
-// the unfiltered count in the same node, type, favorite folder and search scope.
+// Core computes both totals in the same search, node, type or favorite scope.
 func (u *UserSelectHandler) retrieveRemoteAssetPage(req model.PaginationParam, path string, filters map[string]string) []model.PermAsset {
 	pageSize := req.PageSize
 	if pageSize <= 0 {
 		pageSize = assetFilterBatchSize
 	}
-	params := map[string]string{
-		"limit": strconv.Itoa(pageSize), "offset": strconv.Itoa(max(0, req.Offset)),
-		"order": req.Order,
-	}
+	params := assetListParams(u.h.terminalConf.AssetListSortBy)
+	params["limit"] = strconv.Itoa(pageSize)
+	params["offset"] = strconv.Itoa(max(0, req.Offset))
+	params["connectable_protocols"] = supportedAssetProtocols
 	if req.Category != "" {
 		params["category"] = req.Category
 	}
@@ -43,22 +59,20 @@ func (u *UserSelectHandler) retrieveRemoteAssetPage(req model.PaginationParam, p
 		}
 		params["search"] = strings.Join(searches, ",")
 	}
-	maps.Copy(params, filters)
-	totalParams := maps.Clone(params)
-	totalParams["limit"], totalParams["offset"] = "1", "0"
-	params["is_active"] = "true"
-	params["protocols"] = supportedAssetProtocols()
-
-	var response, unfiltered model.PaginationResponse
-	_, err := u.h.jmsService.Call("GET", path, nil, &response, params)
-	if err == nil {
-		_, err = u.h.jmsService.Call("GET", path, nil, &unfiltered, totalParams)
+	var page struct {
+		model.PaginationResponse
+		UnfilteredCount *int `json:"unfiltered_count"`
+	}
+	_, err := u.h.jmsService.Call("GET", path, nil, &page, params, filters)
+	if err == nil && page.UnfilteredCount == nil {
+		err = errors.New("missing unfiltered_count in connectable asset response")
 	}
 	if err != nil {
 		logger.Errorf("Get filtered user assets and counts failed: %s", err)
 		u.loadErr = err
 		return nil
 	}
+	response := page.PaginationResponse
 	if req.PageSize <= 0 {
 		all := response.Data
 		for response.NextURL != "" {
@@ -73,7 +87,7 @@ func (u *UserSelectHandler) retrieveRemoteAssetPage(req model.PaginationParam, p
 		response.Data, response.Total = all, len(all)
 		response.NextURL, response.PreviousURL = "", ""
 	}
-	u.allAssetCount = &unfiltered.Total
+	u.allAssetCount = page.UnfilteredCount
 	assets := u.updateRemotePageData(req, response)
 	u.markConnectableAssets(assets)
 	return assets
@@ -82,7 +96,8 @@ func (u *UserSelectHandler) retrieveRemoteAssetPage(req model.PaginationParam, p
 // The optional all-assets cache has no protocol fields. Resolve eligibility in
 // bounded batches once per cache load, retaining local search/hidden-field rules.
 func (u *UserSelectHandler) filterLocalAssets(assets []model.PermAsset) []model.PermAsset {
-	if u.localConnectable == nil {
+	shared := u.localConnectable != nil
+	if !shared {
 		u.localConnectable = make(map[string]bool)
 	}
 	if u.h != nil && u.h.jmsService != nil {
@@ -92,10 +107,15 @@ func (u *UserSelectHandler) filterLocalAssets(assets []model.PermAsset) []model.
 			_, err := u.h.jmsService.Call("GET", u.assetListPath(), nil, &response, map[string]string{
 				"limit": strconv.Itoa(len(ids)), "offset": "0",
 				"id__in": strings.Join(ids, ","), "is_active": "true",
-				"protocols": supportedAssetProtocols(),
+				"protocols": supportedAssetProtocols, "fields": "id,is_active",
 			})
 			if err != nil {
 				return err
+			}
+			// A TUI command may still be reading the previously published map.
+			if shared {
+				u.localConnectable = maps.Clone(u.localConnectable)
+				shared = false
 			}
 			for _, id := range ids {
 				u.localConnectable[id] = false
