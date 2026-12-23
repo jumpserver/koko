@@ -1107,7 +1107,7 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 	return sshConn, nil
 }
 
-func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) {
+func (s *Server) getTelnetConn() (srvconn.ServerConnection, error) {
 	loginAccount := s.account.GetBaseAccount()
 	if s.suFromAccount != nil {
 		loginAccount = s.suFromAccount
@@ -1133,8 +1133,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		usernamePattern, err1 := regexp.Compile(usernamePrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet username regex %s compile err: %s",
-				s.UserConn.ID(), usernamePrompt, err)
-			return nil, err
+				s.UserConn.ID(), usernamePrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomUsernamePattern(usernamePattern))
 	}
@@ -1142,8 +1142,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		passwordPattern, err1 := regexp.Compile(passwordPrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet password regex %s compile err: %s",
-				s.UserConn.ID(), passwordPrompt, err)
-			return nil, err
+				s.UserConn.ID(), passwordPrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomPasswordPattern(passwordPattern))
 	}
@@ -1151,8 +1151,8 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 		successPattern, err1 := regexp.Compile(successPrompt)
 		if err1 != nil {
 			logger.Errorf("Conn[%s] telnet success regex %s compile err: %s",
-				s.UserConn.ID(), successPrompt, err)
-			return nil, err
+				s.UserConn.ID(), successPrompt, err1)
+			return nil, err1
 		}
 		telnetOpts = append(telnetOpts, srvconn.TelnetCustomSuccessPattern(successPattern))
 	}
@@ -1193,7 +1193,7 @@ func (s *Server) getTelnetConn() (srvConn *srvconn.TelnetConnection, err error) 
 	}
 	tcon, err := srvconn.NewTelnetConnection(telnetOpts...)
 	if err != nil {
-		return tcon, err
+		return nil, err
 	}
 	if s.suFromAccount != nil {
 		lang := s.connOpts.getLang()
