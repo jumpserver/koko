@@ -261,6 +261,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.updateTreeNodes(msg)
 	case assetTUITreeCountsMsg:
 		m.updateTreeCounts(msg)
+	case assetTUITreeSearchMsg:
+		m.updateTreeSearch(msg)
 	case tea.MouseMsg:
 		return m.updateMouse(tea.MouseEvent(msg))
 	case tea.KeyMsg:
@@ -277,7 +279,8 @@ func (m *assetTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateHelpDialogKey(msg)
 		}
 		if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && msg.Runes[0] == '?' &&
-			!m.searching && (m.dialog == nil || !m.dialog.searchingAccount) {
+			!m.searching && (m.dialog == nil || !m.dialog.searchingAccount) &&
+			(m.treeDialog == nil || !m.treeDialog.searching) {
 			m.helpDialog = true
 			m.helpScroll = 0
 			return m, nil
@@ -480,31 +483,43 @@ func (m *assetTUI) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.clearStatus()
 	case tea.KeyEnter:
 		m.searching = false
-		m.query = strings.TrimSpace(strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, string(m.searchInput)))
+		m.query = tuiSearchQuery(m.searchInput)
 		m.searchInput = nil
 		return m, m.loadPage(0)
+	default:
+		m.searchInput = tuiEditSearch(m.searchInput, msg)
+	}
+	return m, nil
+}
+
+func tuiSearchQuery(input []rune) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, string(input)))
+}
+
+func tuiEditSearch(input []rune, msg tea.KeyMsg) []rune {
+	switch msg.Type {
 	case tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlH:
-		if len(m.searchInput) > 0 {
-			m.searchInput = m.searchInput[:len(m.searchInput)-1]
+		if len(input) > 0 {
+			input = input[:len(input)-1]
 		}
 	case tea.KeyCtrlU:
-		m.searchInput = nil
+		input = nil
 	case tea.KeyRunes:
-		remaining := tuiSearchMaxLength - len(m.searchInput)
+		remaining := tuiSearchMaxLength - len(input)
 		if remaining > 0 {
 			runes := msg.Runes
 			if len(runes) > remaining {
 				runes = runes[:remaining]
 			}
-			m.searchInput = append(m.searchInput, runes...)
+			input = append(input, runes...)
 		}
 	}
-	return m, nil
+	return input
 }
 
 func (m *assetTUI) updateQuitDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1066,8 +1081,16 @@ func (m *assetTUI) viewWithCursor(lines []string) string {
 }
 
 func (m *assetTUI) terminalCursor() (x, y int, visible bool) {
-	if m.quitDialog || m.detailDialog != nil || m.helpDialog || m.treeDialog != nil || m.languageDialog != nil {
+	if m.quitDialog || m.detailDialog != nil || m.helpDialog || m.languageDialog != nil {
 		return 0, 0, false
+	}
+	if m.treeDialog != nil {
+		geometry := m.treeDialogGeometry()
+		if !m.treeDialog.searching || geometry.width < 24 || geometry.height < 7 {
+			return 0, 0, false
+		}
+		_, cursor := m.treeSearchField(geometry.width - 4)
+		return geometry.x + 3 + cursor, geometry.y + 2, true
 	}
 	if m.dialog != nil {
 		geometry := m.dialogGeometry()
@@ -1541,14 +1564,21 @@ func (m *assetTUI) helpShortcutRows() []assetTUIHelpRow {
 		return assetTUIHelpRow{key: key, description: lang.T(description)}
 	}
 	if m.treeDialog != nil {
-		return []assetTUIHelpRow{
+		rows := []assetTUIHelpRow{
 			row("↑, ↓, j, k", "Move the selection up or down"),
+			row("pgup, pgdn", "Go to the previous or next page"),
 			row("←, →, h, l", "Collapse or expand the selected node"),
 			row("space", "View complete information for the selected item"),
 			row("enter", "Use the selected node to filter assets"),
 			row("tab, shift+tab", "Switch the asset tree type"), row("r", "Reload the current asset tree"),
-			row("?", "Open shortcut help"),
 		}
+		if m.treeDialog.kind == assetTUIAuthorizationTree {
+			rows = append(rows, assetTUIHelpRow{key: "/", description: m.tr("按节点名称搜索", "Search by node name")})
+			if m.treeDialog.results != nil {
+				rows = append(rows, row("esc, x", "Clear search"))
+			}
+		}
+		return append(rows, row("?", "Open shortcut help"))
 	}
 	if m.languageDialog != nil {
 		return []assetTUIHelpRow{
