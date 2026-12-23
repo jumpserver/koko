@@ -11,12 +11,12 @@ import (
 	"github.com/jumpserver/koko/pkg/srvconn"
 	gossh "golang.org/x/crypto/ssh"
 
-	modelCommon "github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/session"
+	modelCommon "github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 const (

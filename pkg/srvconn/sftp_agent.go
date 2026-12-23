@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/pkg/sftp"
 )
 

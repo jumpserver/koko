@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/chen/core"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // The SQL deadline includes queueing and database work, but an operator waiting

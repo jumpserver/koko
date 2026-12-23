@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestDatabaseConnectionInfoPreservesGatewayAndAccountPolicy(t *testing.T) {

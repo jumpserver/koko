@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // Run starts the outbox and lifecycle workers for this

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service"
 
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/engine"

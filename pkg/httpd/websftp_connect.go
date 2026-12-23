@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // Only the owning terminal receives this handle. An exchanged file token still

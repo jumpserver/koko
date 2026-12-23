@@ -20,12 +20,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk-go/go.sum
 
       - name: Prepare libghostty for CGO analysis
         run: |
           echo "PKG_CONFIG_PATH=$(./utils/setup-libghostty-vt.sh)/lib/pkgconfig" >> "$GITHUB_ENV"
 
-      # Root ./... does not descend into nested modules. Keep dbkit driver-independent.
+      # Root ./... does not descend into nested modules.
+      - name: Test the JumpServer Go SDK
+        working-directory: sdk-go
+        env:
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+        run: go test -mod=readonly ./...
+
       - name: Test shared database contracts
         working-directory: pkg/dbkit
         env:

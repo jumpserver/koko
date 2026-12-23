@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/dlclark/regexp2"
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/dbkit/masking"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type commandMatcher struct {

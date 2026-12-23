@@ -7,9 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/jumpserver-dev/sdk-go/httplib"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/httplib"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 func TestAuthenticateSSHMFAChoices(t *testing.T) {

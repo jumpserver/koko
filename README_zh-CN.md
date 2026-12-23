@@ -86,6 +86,8 @@ $ make run # 3. 运行；从源码编译 usql，首次运行时准备 libghostty
 
 WebCLI 和 WebGUI 的公共数据库契约在 [dbkit](pkg/dbkit/README.md)。该模块只依赖标准库，独立测试使用 `go -C pkg/dbkit test ./...`。
 
+[JumpServer Go SDK](sdk-go/) 是独立的 Go 模块，路径为 `github.com/jumpserver/koko/sdk-go`。KoKo 通过 `replace` 直接使用本地源码，其他项目可按指定提交或 `sdk-go/vX.Y.Z` 格式的版本标签引入。使用 `go -C sdk-go test ./...` 单独运行 SDK 测试。
+
 本地运行 Kael 前，先根据 `cmd/kael/config_example.yml` 配置 `cmd/kael/config.yml`，并将 Codex CLI 加入 `PATH` 或设置 `CODEX_BINARY`。Kael 数据保存在 `cmd/kael/data/`。[Kael 文档](docs/kael/README.md)
 
 ## 构建docker镜像

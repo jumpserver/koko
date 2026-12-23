@@ -4,9 +4,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/internal/dbconn"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 // Only a complete, single credential assignment with an unambiguous boundary is

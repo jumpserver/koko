@@ -9,8 +9,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/srvconn"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func (s *Server) getWinRMConn(tunnel *net.TCPAddr) (*srvconn.WinRMConnection, error) {

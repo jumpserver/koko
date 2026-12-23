@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func (p *CoreProvider) AuthorizeCommand(ctx context.Context, g *Grant, request AuthorizationRequest) (AuthorizationDecision, error) {

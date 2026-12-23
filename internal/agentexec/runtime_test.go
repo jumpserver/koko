@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/service"
 	"github.com/jumpserver/koko/internal/assetexec"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type coreFunc func(context.Context, string, any, any) error

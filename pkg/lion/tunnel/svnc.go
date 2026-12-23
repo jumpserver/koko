@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/lion/session"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"golang.org/x/crypto/ssh"
 )
 

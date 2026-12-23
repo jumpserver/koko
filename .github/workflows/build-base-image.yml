@@ -8,6 +8,8 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'pkg/dbkit/go.mod'
+      - 'sdk-go/go.mod'
+      - 'sdk-go/go.sum'
       - 'pkg/chen/third_party/*/go.mod'
       - 'Dockerfile-base'
   workflow_dispatch:

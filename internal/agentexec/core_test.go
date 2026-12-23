@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestCoreClientSignsRequestsAndHidesErrorBodies(t *testing.T) {

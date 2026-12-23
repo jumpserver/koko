@@ -3,8 +3,8 @@ package session
 import (
 	"testing"
 
-	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 func TestRDPSecurity(t *testing.T) {
