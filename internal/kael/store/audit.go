@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/kael/domain"
 )
 
@@ -51,12 +52,21 @@ func conversationAudit(value domain.Conversation) auditConversation {
 		Title: value.Title, Assistant: value.Assistant, Profile: value.Profile,
 		Status: value.Status, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
-	if value.Profile == "terminal" {
+	switch value.Profile {
+	case "terminal":
 		var metadata struct {
 			SessionID string `json:"resource_session_id"`
 		}
 		if json.Unmarshal(value.Metadata, &metadata) == nil {
 			row.SessionID = metadata.SessionID
+		}
+	case "sql":
+		// Chen's resource_session_id identifies the editor, not a Core session.
+		var metadata struct {
+			CoreSessionID uuid.UUID `json:"core_session_id"`
+		}
+		if json.Unmarshal(value.Metadata, &metadata) == nil && metadata.CoreSessionID != uuid.Nil {
+			row.SessionID = metadata.CoreSessionID.String()
 		}
 	}
 	return row

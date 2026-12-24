@@ -22,12 +22,16 @@ func (runtimeStoreClientStub) LoadRuntimeStoreContext(context.Context, uint64, i
 	return component.RuntimeStorePage{}, nil
 }
 
-func TestTerminalSessionAudit(t *testing.T) {
+func TestConversationSessionAudit(t *testing.T) {
 	const id = "6173ff44-ea89-420f-af44-2a150ca13aef"
 	const metadata = `{"resource_session_id":"` + id + `"}`
 	for _, tc := range []struct{ profile, metadata, want string }{
 		{"terminal", metadata, id},
 		{"file", metadata, ""},
+		{"sql", `{"resource_session_id":"ses_editor","core_session_id":"` + id + `"}`, id},
+		{"sql", metadata, ""},
+		{"sql", `{"core_session_id":"ses_editor"}`, ""},
+		{"file", `{"core_session_id":"` + id + `"}`, ""},
 		{"terminal", "{}", ""},
 		{"terminal", `{"resource_session_id":"invalid"}`, "invalid"},
 	} {

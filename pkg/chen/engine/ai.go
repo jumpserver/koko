@@ -17,6 +17,7 @@ import (
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlanalysis"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 type aiExecutionError struct {
@@ -179,7 +180,11 @@ func (v *Server) aiMessages(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		defer func() { s.mu.Lock(); delete(s.aiTasks, id); s.mu.Unlock() }()
 		now := time.Now()
-		audit := core.AuditRecord{ID: newID("ai_"), RiskClassified: true, SQL: "/* Chen AI draft tool */", Output: "tool=" + rpc.Params.Name, Replay: &core.ReplayEvent{Suppress: true}, StartedAt: now, FinishedAt: now}
+		audit := core.AuditRecord{
+			ID: newID("ai_"), Source: model.CommandSourceAI, RiskClassified: true,
+			SQL: "/* Chen AI draft tool */", Output: "tool=" + rpc.Params.Name,
+			Replay: &core.ReplayEvent{Suppress: true}, StartedAt: now, FinishedAt: now,
+		}
 		auditErr := v.provider.Record(ctx, s.grant, audit)
 		audit.Replay = &core.ReplayEvent{Kind: "operation", Title: "AI draft tool · " + rpc.Params.Name}
 		if auditErr == nil {

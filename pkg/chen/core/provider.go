@@ -417,6 +417,9 @@ func (p *CoreProvider) Record(_ context.Context, g *Grant, record AuditRecord) e
 		Input: record.SQL, Output: output, Timestamp: record.StartedAt.Unix(),
 		RiskLevel: risk, CmdFilterAclId: record.ACLID, CmdGroupId: record.GroupID,
 	}
+	if record.Source == model.CommandSourceAI {
+		request.User += " - AI"
+	}
 	entry := envelope{Command: request}
 	// Persist the final command before queuing session cleanup.
 	g.closeMu.Lock()
