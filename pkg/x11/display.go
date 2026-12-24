@@ -146,12 +146,15 @@ func (d *display) startServer(f *forwarder, origin []byte) error {
 	paths := []string{auth, rc}
 	name := "Xvnc"
 	parent, parentAuth := "", ""
-	// Web terminals exchange framebuffer updates only through a private
-	// Unix socket. Disable TCP, clipboard transfers and remote resizing.
+	// Keep the RFB socket private and prevent runtime changes to the
+	// clipboard permissions granted to this terminal.
 	args := []string{"-rfbport", "-1", "-rfbunixpath", filepath.Join(dir, "rfb"), "-SecurityTypes", "None",
-		"-UseIPv4=0", "-UseIPv6=0", "-AcceptCutText=0", "-SendCutText=0", "-AllowOverride=",
+		"-UseIPv4=0", "-UseIPv6=0", "-AllowOverride=",
 		"-AcceptSetDesktopSize=0", "-geometry", screenSize, "-depth", "24", "-FrameRate", "12"}
-	if f.web == nil {
+	if f.web != nil {
+		args = append(args, "-AcceptCutText="+strconv.FormatBool(f.web.Clipboard.Paste),
+			"-SendCutText="+strconv.FormatBool(f.web.Clipboard.Copy))
+	} else {
 		name = "Xephyr"
 		args = []string{"-no-host-grab", "-screen", screenSize, "-title", "JumpServer X11"}
 		parentAuth = filepath.Join(dir, "parent")

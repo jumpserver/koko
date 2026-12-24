@@ -270,6 +270,26 @@ func TestDatabaseOutputBufferOwnsQueuedFrames(t *testing.T) {
 	}
 }
 
+func TestTerminalX11Clipboard(t *testing.T) {
+	token := &model.ConnectToken{Actions: model.Actions{{Value: model.ActionCopy}}}
+	if access := x11Clipboard(token); !access.Copy || access.Paste {
+		t.Fatal("copy permission must not enable paste")
+	}
+	token.Actions = model.Actions{{Value: model.ActionALL}}
+	token.ClipboardPolicy = &model.ClipboardPolicy{
+		Copy:  &model.ClipboardPolicyItem{Enabled: false},
+		Paste: &model.ClipboardPolicyItem{Enabled: true, TextLimit: 42},
+	}
+	if access := x11Clipboard(token); access.Copy || !access.Paste || access.PasteLimit != 0 {
+		t.Fatal("wrong policy override or stale paste limit")
+	}
+	allow := "allow"
+	token.ClipboardPolicy.Paste.ACLAction = &allow
+	if x11Clipboard(token).PasteLimit != 42 {
+		t.Fatal("missing paste limit")
+	}
+}
+
 func TestTerminalX11Envelope(t *testing.T) {
 	ws := &UserWebsocket{envelopeProtocol: true, wsParams: &WsRequestParams{}, ConnectToken: &model.ConnectToken{Protocol: model.ProtocolSSH}}
 	handler := &tty{ws: ws}

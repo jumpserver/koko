@@ -15,6 +15,7 @@ import (
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/pkg/utils"
+	"github.com/jumpserver/koko/pkg/x11"
 	"github.com/jumpserver/koko/pkg/zmodem"
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -54,6 +55,7 @@ func (s *SwitchSession) Terminate(username string) {
 func (s *SwitchSession) PauseOperation(username string) {
 	s.pausedStatus.Store(true)
 	s.p.operationPaused.Store(true)
+	x11.InterruptPaste(s.p.x11Ctx)
 	s.setOperator(username)
 	logger.Infof("Session[%s] receive pause task from %s", s.ID, username)
 	p, _ := json.Marshal(map[string]string{"user": username})
@@ -79,6 +81,7 @@ func (s *SwitchSession) PermBecomeExpired(code, detail string) {
 	if !s.p.permission.Revoke(time.Now()) {
 		return
 	}
+	x11.InterruptPaste(s.p.x11Ctx)
 	p, _ := json.Marshal(map[string]string{"code": code, "detail": detail})
 	s.notifyMsgChan <- &exchange.RoomMessage{
 		Event: exchange.PermExpiredEvent, Body: p}
