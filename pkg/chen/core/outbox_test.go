@@ -65,6 +65,9 @@ func TestStandaloneCommandProgressBackoff(t *testing.T) {
 		attempts.Add(1)
 		switch r.URL.Path {
 		case service.SessionListURL + id(11) + "/":
+			if r.URL.Query().Get("is_finished") != "true" {
+				t.Error("lost the closed-session filter")
+			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case service.SessionListURL + id(12) + "/":
 			w.Header().Set("Content-Type", "application/json")
@@ -84,6 +87,13 @@ func TestStandaloneCommandProgressBackoff(t *testing.T) {
 	}
 	defer p.spool.close()
 	for i := byte(1); i <= 12; i++ {
+		if i == 11 {
+			// A queued orphan correction without a count file shares the same budget.
+			if err := p.spool.put(envelope{Finish: &finishRequest{SessionID: id(i), AmountOnly: true, CommandAmount: new(int64)}}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := p.spool.write(progressFile(id(i)), envelope{Progress: &commandProgress{SessionID: id(i), Amount: 1}}); err != nil {
 			t.Fatal(err)
 		}
@@ -325,19 +335,24 @@ func TestOrphanCloseRetriesOnlyCommandAmount(t *testing.T) {
 			r.URL.Query().Get("is_finished") != "true" {
 			t.Error(r.URL, data, err)
 		}
-		// An unconfirmed correction must stay in the outbox.
-		_ = json.NewEncoder(w).Encode(sessionAck{ID: id, Finished: corrections.Add(1) == 2, HasCommand: true})
+		attempt := corrections.Add(1)
+		if attempt == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// A response for an open session must not clear the checkpoint.
+		_ = json.NewEncoder(w).Encode(sessionAck{ID: id, Finished: attempt == 3, HasCommand: true})
 	}))
 	defer core.Close()
 	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := NewCoreProvider(client, Options{SpoolDir: t.TempDir()})
+	options := Options{SpoolDir: t.TempDir()}
+	p, err := NewCoreProvider(client, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.spool.close()
 	if err := p.spool.write(progressFile(id), envelope{Progress: &commandProgress{SessionID: id, Amount: 3}}); err != nil {
 		t.Fatal(err)
 	}
@@ -345,10 +360,28 @@ func TestOrphanCloseRetriesOnlyCommandAmount(t *testing.T) {
 	if err := p.spool.put(envelope{Finish: f}); err != nil {
 		t.Fatal(err)
 	}
+	for range 20 {
+		p.flush(t.Context())
+	}
+	if corrections.Load() != 1 || p.spool.progressRetry.attempts != 1 {
+		t.Fatal("orphan correction bypassed the retry backoff")
+	}
+	p.spool.progressRetry.next = time.Time{}
 	p.flush(t.Context())
+	if corrections.Load() != 2 || p.spool.progressRetry.attempts != 2 {
+		t.Fatal("invalid acknowledgement did not extend the backoff")
+	}
+	if err := p.spool.close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err = NewCoreProvider(client, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.spool.close()
 	p.flush(t.Context())
 	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"))
-	if err != nil || len(files) != 0 || closes.Load() != 1 || corrections.Load() != 2 {
+	if err != nil || len(files) != 0 || closes.Load() != 1 || corrections.Load() != 3 {
 		t.Fatalf("files=%v closes=%d corrections=%d err=%v", files, closes.Load(), corrections.Load(), err)
 	}
 }

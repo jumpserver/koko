@@ -37,6 +37,7 @@ type commandProgress struct {
 	SessionID string `json:"session_id"`
 	Amount    int64  `json:"amount"`
 	LastFile  string `json:"last_file"`
+	Finished  bool   `json:"finished,omitempty"`
 }
 
 type progressRetry struct {
@@ -434,16 +435,17 @@ func (p *CoreProvider) flush(ctx context.Context) {
 		eligibleForHold := entry.isSessionFinalization()
 		lifecycle, finish := entry.Lifecycle, entry.Finish
 		confirmed := entry.Replay != nil && entry.Replay.Confirmed
+		var checkpoint *commandProgress
 		if finish != nil {
-			progress, err := p.spool.progress(finish.SessionID)
+			checkpoint, err = p.spool.progress(finish.SessionID)
 			if err != nil {
 				p.report("audit_spool_file_invalid")
 				continue
 			}
-			if progress != nil && (finish.CommandAmount == nil || *finish.CommandAmount != progress.Amount) {
+			if checkpoint != nil && (finish.CommandAmount == nil || *finish.CommandAmount != checkpoint.Amount) {
 				// Persist the updated total with any deferred close.
 				entry.Finish = new(*finish)
-				entry.Finish.CommandAmount = &progress.Amount
+				entry.Finish.CommandAmount = &checkpoint.Amount
 			}
 		}
 		err = p.deliver(ctx, &entry, file.Name(), config)
@@ -473,7 +475,19 @@ func (p *CoreProvider) flush(ctx context.Context) {
 		if finish != nil && canonicalSessionID(finish.SessionID) {
 			name := progressFile(finish.SessionID)
 			p.spool.activeCommands.Delete(name)
-			if entry.Finish != nil {
+			if f := entry.Finish; err == nil && f != nil && f.AmountOnly {
+				// Persist the handoff before retiring the close. Keep LastFile so
+				// a recovered command cannot increment the same count twice.
+				if checkpoint == nil {
+					checkpoint = &commandProgress{SessionID: f.SessionID, Amount: *f.CommandAmount}
+				}
+				checkpoint.Finished = true
+				if err := p.spool.write(name, envelope{Progress: checkpoint}); err != nil {
+					p.report("audit_spool_checkpoint_failed")
+					return
+				}
+				entry.Finish = nil
+			} else if entry.Finish != nil {
 				// An unavailable replay store must not delay count recovery.
 				if entry.Replay == nil || entry.Replay.Confirmed {
 					blockedCommands[finish.SessionID] = true

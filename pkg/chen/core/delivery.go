@@ -31,7 +31,7 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, name string, co
 		return err
 	}
 	if c := e.Progress; c != nil {
-		_, resp, err := p.client.ReportSessionCommandAmount(c.SessionID, c.Amount, nil)
+		resp, err := p.reportCommandProgress(c)
 		if err != nil && (resp == nil || resp.StatusCode < 400 || resp.StatusCode >= 500 ||
 			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout) {
 			p.spool.progressRetry.backoff()
@@ -284,35 +284,47 @@ type sessionAck struct {
 	Code       string `json:"code"`
 }
 
-func (ack sessionAck) confirmsFinish(f *finishRequest) bool {
-	if ack.ID != f.SessionID || !ack.Finished {
+func (ack sessionAck) confirmsFinish(id string, amount *int64) bool {
+	if ack.ID != id || !ack.Finished {
 		return false
 	}
-	return f.CommandAmount == nil || ((*f.CommandAmount == 0 || ack.HasCommand) &&
-		(ack.Amount == nil || *ack.Amount >= *f.CommandAmount))
+	return amount == nil || ((*amount == 0 || ack.HasCommand) && (ack.Amount == nil || *ack.Amount >= *amount))
+}
+
+func (p *CoreProvider) reportCommandProgress(c *commandProgress) (*http.Response, error) {
+	if !c.Finished {
+		_, resp, err := p.client.ReportSessionCommandAmount(c.SessionID, c.Amount, nil)
+		return resp, err
+	}
+	ack, resp, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, c.SessionID),
+		map[string]int64{"command_amount": c.Amount}, map[string]string{"is_finished": "true"})
+	if err == nil && !ack.confirmsFinish(c.SessionID, &c.Amount) {
+		err = errFinalizationDeferred
+	}
+	return resp, err
 }
 
 // The SDK convenience methods discard the HTTP status or the Core error
 // code. Call with a raw buffer so both must match before checking visibility.
-func (p *CoreProvider) sessionMutation(method, url string, data any, params ...map[string]string) (sessionAck, error) {
+func (p *CoreProvider) sessionMutation(method, url string, data any, params ...map[string]string) (sessionAck, *http.Response, error) {
 	var ack sessionAck
 	var body bytes.Buffer
 	resp, err := p.client.Call(method, url, data, &body, params...)
 	if err != nil || !directCoreJSON(resp) || json.Unmarshal(body.Bytes(), &ack) != nil {
-		return ack, errFinalizationDeferred
+		return ack, resp, errFinalizationDeferred
 	}
 	if resp.StatusCode == http.StatusNotFound && ack.Code == "object_does_not_exist" {
-		return ack, errSessionMissing
+		return ack, resp, errSessionMissing
 	}
 	if resp.StatusCode != http.StatusOK || ack.Code != "" {
-		return ack, errFinalizationDeferred
+		return ack, resp, errFinalizationDeferred
 	}
-	return ack, nil
+	return ack, resp, nil
 }
 
 func (p *CoreProvider) confirmReplay(r *replayRequest) error {
 	data := map[string]any{"has_replay": true, "replay_size": r.Size}
-	ack, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, r.SessionID), data)
+	ack, _, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, r.SessionID), data)
 	if err != nil {
 		return err
 	}
@@ -331,7 +343,7 @@ func (p *CoreProvider) finalizeSession(ctx context.Context, e *envelope, pending
 		if l.Reason != "" {
 			data["reason"] = l.Reason
 		}
-		ack, err := p.sessionMutation(http.MethodPost, fmt.Sprintf(service.SessionLifecycleLogURL, l.SessionID), data)
+		ack, _, err := p.sessionMutation(http.MethodPost, fmt.Sprintf(service.SessionLifecycleLogURL, l.SessionID), data)
 		if err == errSessionMissing && pending == nil {
 			if err := p.checkMissingSession(ctx, l.SessionID, false); err == errSessionNotVisible {
 				return err
@@ -355,34 +367,26 @@ func (p *CoreProvider) finalizeFinish(ctx context.Context, e *envelope, pending 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	url := fmt.Sprintf(service.SessionDetailURL, f.SessionID)
 	if !f.AmountOnly {
 		data := f.fields()
 		data["is_finished"] = true
-		ack, err := p.sessionMutation(http.MethodPatch, url, data, map[string]string{"is_finished": "false"})
+		ack, _, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID),
+			data, map[string]string{"is_finished": "false"})
 		if err == errSessionMissing && pending == nil {
 			if err := p.checkMissingSession(ctx, f.SessionID, true); err != nil {
 				return err
 			}
-			if f.CommandAmount != nil {
-				// Core already closed this session. Replace the request so the
-				// outbox checkpoints the count-only retry if this PATCH fails.
-				e.Finish = new(*f)
-				e.Finish.AmountOnly = true
-			}
-		} else if err != nil || !ack.confirmsFinish(f) {
+			f.AmountOnly = f.CommandAmount != nil
+		} else if err != nil || !ack.confirmsFinish(f.SessionID, f.CommandAmount) {
 			return errFinalizationDeferred
 		}
 	}
-	if e.Finish.AmountOnly {
-		if f.CommandAmount == nil {
+	if f.AmountOnly {
+		// Flush transfers this correction to the rate-limited count queue.
+		if f.CommandAmount == nil || !canonicalSessionID(f.SessionID) {
 			return errFinalizationDeferred
 		}
-		ack, err := p.sessionMutation(http.MethodPatch, url, map[string]int64{"command_amount": *f.CommandAmount},
-			map[string]string{"is_finished": "true"})
-		if err != nil || !ack.confirmsFinish(f) {
-			return errFinalizationDeferred
-		}
+		return pending
 	}
 	e.Finish = nil
 	return pending
