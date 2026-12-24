@@ -195,7 +195,7 @@ func (c *CommandRecorder) record() {
 			logger.Debugf("Session %s: command notify %d", c.sessionID, command.RiskLevel)
 		}
 	}
-	maxRetry := 0
+	failures := 0
 	tick := time.NewTicker(time.Second * 10)
 	defer tick.Stop()
 	for {
@@ -240,7 +240,11 @@ func (c *CommandRecorder) record() {
 		var stored int
 		var err error
 		if receipts != nil {
-			stored, events, err = receipts.SaveBatch(events)
+			var confirmed bool
+			confirmed, err = receipts.Save(events)
+			if confirmed && err == nil {
+				stored = len(events)
+			}
 		} else {
 			var result storage.CommandUploadResult
 			result, err = storage.UploadCommands(c.jmsService, c.storage, cmdList)
@@ -254,26 +258,30 @@ func (c *CommandRecorder) record() {
 		}
 		if err != nil {
 			logger.Errorf("Session %s: command bulk save err: %s", c.sessionID, err)
+			failures++
+			// Keep the first six failed batches intact, then evict only the
+			// oldest pending command on each failure. Retain the remaining IDs.
+			if failures >= 7 && pending() > 0 {
+				logger.Errorf("Session %s: dropping oldest unconfirmed command after %d failures", c.sessionID, failures)
+				if receipts != nil {
+					events = events[1:]
+				} else {
+					cmdList = cmdList[1:]
+				}
+			}
 		}
 		if err == nil || pending() == 0 {
 			cmdList = cmdList[:0]
 			events = events[:0]
-			maxRetry = 0
+			failures = 0
 			continue
 		}
 
-		if maxRetry >= 5 {
-			logger.Errorf("Session %s: command upload retry limit reached, dropping %d unconfirmed commands", c.sessionID, pending())
-			cmdList, events = nil, nil
-			maxRetry = 0
-			continue
-		}
-		maxRetry++
 		// Once closed the select above is always ready. Space retries out so
 		// a gateway outage does not cause a burst of identical requests.
 		select {
 		case <-c.closed:
-			time.Sleep(100 * time.Millisecond << (maxRetry - 1))
+			time.Sleep(100 * time.Millisecond << min(failures-1, 4))
 		default:
 		}
 	}

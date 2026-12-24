@@ -13,9 +13,6 @@ import (
 // ErrCommandUnconfirmed means replaying a non-idempotent write could duplicate it.
 var ErrCommandUnconfirmed = errors.New("command write was not confirmed")
 
-// ErrCommandRejected identifies a batch rejected before Core stores any rows.
-var ErrCommandRejected = errors.New("command upload rejected (HTTP 400)")
-
 // CommandWriteRejected distinguishes a failed connection or explicit rejection
 // from a lost acknowledgement after a non-idempotent command upload.
 func CommandWriteRejected(status int, err error) bool {
@@ -39,9 +36,6 @@ func (s *JMService) PushSessionCommand(commands []*model.Command) error {
 			return errors.New("command upload connection failed")
 		}
 		return ErrCommandUnconfirmed
-	}
-	if resp.StatusCode == http.StatusBadRequest && resp.Request != nil && resp.Request.Response == nil {
-		return ErrCommandRejected
 	}
 	if CommandWriteRejected(resp.StatusCode, err) {
 		return fmt.Errorf("command upload rejected (HTTP %d)", resp.StatusCode)

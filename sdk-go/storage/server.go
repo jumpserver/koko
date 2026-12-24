@@ -63,10 +63,6 @@ func (s *CommandReceiptStorage) Save(events []CommandEvent) (bool, error) {
 		} `json:"storage"`
 	}
 	response, err := s.client.Call(http.MethodPost, service.SessionCommandURL, events, &receipt)
-	if response != nil && response.StatusCode == http.StatusBadRequest &&
-		response.Request != nil && response.Request.Response == nil {
-		return false, service.ErrCommandRejected
-	}
 	if err != nil || response == nil || response.StatusCode != http.StatusCreated ||
 		response.Request == nil || response.Request.Response != nil {
 		// The SDK error can include the full response, which may echo the command.
@@ -83,22 +79,6 @@ func (s *CommandReceiptStorage) Save(events []CommandEvent) (bool, error) {
 		}
 	}
 	return stored, nil
-}
-
-// SaveBatch isolates a bad record only after Core rejects the batch. A lost
-// receipt must retry the same event IDs, without replaying a confirmed prefix.
-func (s *CommandReceiptStorage) SaveBatch(events []CommandEvent) (stored int, retry []CommandEvent, err error) {
-	ok, err := s.Save(events)
-	if ok {
-		return len(events), events[:0], nil
-	}
-	if err == nil {
-		return 0, events[:0], nil
-	}
-	if errors.Is(err, service.ErrCommandRejected) && len(events) > 1 {
-		return retryRejected(events, s.Save)
-	}
-	return 0, events, err
 }
 
 func (s ServerStorage) Upload(gZipFilePath, target string) (err error) {

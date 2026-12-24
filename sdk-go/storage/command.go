@@ -28,23 +28,6 @@ func (e *PartialBulkError) Error() string {
 	return fmt.Sprintf("command batch incomplete: %d stored, %d failed or unsent", e.Stored, len(e.Failed))
 }
 
-// Core validates the whole batch before writing. Isolate invalid records, but
-// stop on the first transport failure and keep the remaining commands in order.
-func retryRejected[T any](batch []T, save func([]T) (bool, error)) (stored int, retry []T, err error) {
-	for i := range batch {
-		ok, err := save(batch[i : i+1])
-		switch {
-		case errors.Is(err, service.ErrCommandRejected):
-			logger.Errorf("Core rejected command %d of %d", i+1, len(batch))
-		case err != nil:
-			return stored, batch[i:], err
-		case ok:
-			stored++
-		}
-	}
-	return stored, batch[:0], nil
-}
-
 // UploadCommands falls back to Core only for commands known to be missing.
 // Callers must account for Stored even when a later write fails.
 func UploadCommands(client *service.JMService, store CommandStorage, commands []*model.Command) (CommandUploadResult, error) {
@@ -52,8 +35,7 @@ func UploadCommands(client *service.JMService, store CommandStorage, commands []
 	if len(commands) == 0 {
 		return result, nil
 	}
-	save := store.BulkSave
-	err := save(commands)
+	err := store.BulkSave(commands)
 	if err == nil {
 		if store.TypeName() != "null" {
 			result.Stored = len(commands)
@@ -72,27 +54,13 @@ func UploadCommands(client *service.JMService, store CommandStorage, commands []
 	}
 	if store.TypeName() != "server" && len(result.Retry) > 0 && client != nil {
 		logger.Warnf("Command storage %s failed, falling back to Core for %d commands", store.TypeName(), len(result.Retry))
-		save = client.PushSessionCommand
-		err = save(result.Retry)
+		err = client.PushSessionCommand(result.Retry)
 		if err == nil {
 			result.Stored += len(result.Retry)
 			result.Retry = nil
 		} else if errors.Is(err, service.ErrCommandUnconfirmed) {
 			result.Unknown += len(result.Retry)
 			result.Retry = nil
-		}
-	}
-	if errors.Is(err, service.ErrCommandRejected) && len(result.Retry) > 1 {
-		var stored int
-		stored, result.Retry, err = retryRejected(result.Retry, func(one []*model.Command) (bool, error) {
-			err := save(one)
-			return err == nil, err
-		})
-		result.Stored += stored
-		if errors.Is(err, service.ErrCommandUnconfirmed) {
-			// This endpoint has no event IDs. Only the unsent tail is safe to retry.
-			result.Unknown++
-			result.Retry = result.Retry[1:]
 		}
 	}
 	if result.Unknown > 0 && len(result.Retry) == 0 {

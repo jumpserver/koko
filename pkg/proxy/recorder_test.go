@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jumpserver/koko/pkg/common"
@@ -90,6 +92,40 @@ func TestCommandRecorderReportsSessionTotal(t *testing.T) {
 			t.Fatalf("expected %v commands on close, got %v", want, data)
 		}
 	}
+}
+
+type retryCommandStorage struct{ batches [][]*model.Command }
+
+func (*retryCommandStorage) TypeName() string { return "server" }
+func (s *retryCommandStorage) BulkSave(commands []*model.Command) error {
+	s.batches = append(s.batches, commands)
+	if len(s.batches) <= 8 {
+		return errors.New("batch rejected")
+	}
+	return nil
+}
+
+func TestCommandRecorderDropsOldestOnRepeatedFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &retryCommandStorage{}
+		recorder := NewCommandCount(nil, "").NewRecorder(store, false)
+		for _, input := range []string{"first", "second", "third"} {
+			recorder.Record(&model.Command{Input: input})
+		}
+		start := time.Now()
+		recorder.End()
+		<-recorder.done
+		if len(store.batches) != 9 || recorder.Amount() != 1 {
+			t.Fatalf("attempts=%d stored=%d", len(store.batches), recorder.Amount())
+		}
+		if len(store.batches[6]) != 3 || len(store.batches[7]) != 2 || store.batches[7][0].Input != "second" ||
+			store.batches[8][0].Input != "third" {
+			t.Fatal("expected one eviction per failure starting with the seventh")
+		}
+		if elapsed := time.Since(start); elapsed != 7900*time.Millisecond {
+			t.Fatalf("unexpected close backoff: %v", elapsed)
+		}
+	})
 }
 
 func TestCommandRecorderGatewayFailure(t *testing.T) {
