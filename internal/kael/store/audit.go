@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"time"
 
@@ -133,13 +134,30 @@ func (p *corePersistence) BackfillAudit(state *memoryState) error {
 	if audit == nil {
 		return nil
 	}
+	// Core decides retention when the conversation arrives. Include its newest
+	// audited message in that commit, even if the reply is newer than UpdatedAt.
+	latest := make(map[string]auditMessage, len(audit.Conversations))
+	for _, m := range audit.Messages {
+		if prev, ok := latest[m.ConversationID]; !ok || m.CreatedAt.After(prev.CreatedAt) {
+			latest[m.ConversationID] = m
+		}
+	}
+	audit.Messages = slices.DeleteFunc(audit.Messages, func(m auditMessage) bool {
+		return latest[m.ConversationID].ID == m.ID
+	})
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for len(audit.Conversations) > 0 || len(audit.Messages) > 0 {
 		batch := &auditProjection{Version: 1, Conversations: []auditConversation{}, Messages: []auditMessage{}}
 		if len(audit.Conversations) > 0 {
-			n := min(100, len(audit.Conversations))
+			n := min(50, len(audit.Conversations))
 			batch.Conversations, audit.Conversations = audit.Conversations[:n], audit.Conversations[n:]
+			for _, c := range batch.Conversations {
+				if m, ok := latest[c.ID]; ok {
+					batch.Messages = append(batch.Messages, m)
+				}
+			}
 		} else {
 			n := min(50, len(audit.Messages))
 			batch.Messages, audit.Messages = audit.Messages[:n], audit.Messages[n:]

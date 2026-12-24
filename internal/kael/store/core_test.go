@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jumpserver/koko/internal/kael/component"
 	"github.com/jumpserver/koko/internal/kael/domain"
@@ -33,6 +35,33 @@ func TestTerminalSessionAudit(t *testing.T) {
 		if row.SessionID != tc.want {
 			t.Errorf("%s %s: got session %q, want %q", tc.profile, tc.metadata, row.SessionID, tc.want)
 		}
+	}
+}
+
+func TestBackfillAuditSendsLatestMessageWithConversation(t *testing.T) {
+	state := newMemoryState()
+	old := time.Unix(1, 0).UTC()
+	state.conversations["c"] = domain.Conversation{ID: "c", UpdatedAt: old}
+	state.messages["q"] = domain.Message{ID: "q", ConversationID: "c", Role: "user", CreatedAt: old}
+	state.messages["a"] = domain.Message{
+		ID: "a", ConversationID: "c", Role: "assistant", Status: "completed", CreatedAt: old.Add(time.Hour),
+	}
+	var batches []auditProjection
+	p := &corePersistence{client: runtimeStoreClientStub(func(_ string, revision uint64, _ bool, record string) (uint64, error) {
+		var envelope struct{ Audit auditProjection }
+		if err := json.Unmarshal([]byte(record), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		batches = append(batches, envelope.Audit)
+		return revision + 1, nil
+	})}
+	if err := p.BackfillAudit(state); err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 2 || len(batches[0].Conversations) != 1 || !batches[0].Conversations[0].UpdatedAt.Equal(old) ||
+		len(batches[0].Messages) != 1 || batches[0].Messages[0].ID != "a" ||
+		len(batches[1].Messages) != 1 || batches[1].Messages[0].ID != "q" {
+		t.Fatalf("unexpected backfill batches: %+v", batches)
 	}
 }
 
