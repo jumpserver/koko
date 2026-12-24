@@ -363,7 +363,7 @@ func (h *tty) handleTerminalInit(
 		Pod: pod, Container: container, TerminalId: terminalID,
 	}
 	if connectInfo.X11 && h.supportsX11() {
-		client.display = &x11.Web{Send: func(data []byte) {
+		client.display = &x11.Web{Clipboard: x11Clipboard(h.ws.ConnectToken), Send: func(data []byte) {
 			h.ws.SendMessage(&Message{Type: TerminalX11, TerminalId: terminalID, Raw: data})
 		}}
 		client.ctx = x11.WithWeb(ctx, client.display)
@@ -394,6 +394,28 @@ func (h *tty) handleTerminalInit(
 
 	h.wg.Add(1)
 	go h.proxy(&h.wg, client)
+}
+
+func x11Clipboard(token *model.ConnectToken) x11.Clipboard {
+	access := x11.Clipboard{Copy: token.Actions.EnableCopy(), Paste: token.Actions.EnablePaste()}
+	for _, action := range token.Actions {
+		if action.Value == model.ActionALL {
+			access.Copy, access.Paste = true, true
+			break
+		}
+	}
+	if policy := token.ClipboardPolicy; policy != nil {
+		if policy.Copy != nil {
+			access.Copy = access.Copy && policy.Copy.Enabled
+		}
+		if policy.Paste != nil {
+			access.Paste = access.Paste && policy.Paste.Enabled
+			if policy.Paste.ACLAction != nil {
+				access.PasteLimit = policy.Paste.TextLimit
+			}
+		}
+	}
+	return access
 }
 
 func (h *tty) supportsX11() bool {
