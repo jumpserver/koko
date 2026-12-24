@@ -155,11 +155,12 @@ func NewCommandStorage(jmsService *service.JMService, conf *model.TerminalConfig
 	switch tp {
 	case "es", "elasticsearch":
 		hosts := cf.Hosts
-		var skipVerify bool
+		var skipVerify, isDataStream bool
 		index := cf.Index
 		docType := cf.DocType
 		if cf.Other != nil {
 			skipVerify = cf.Other.IgnoreVerifyCerts
+			isDataStream = cf.Other.IsIndexDatastream
 		}
 		if index == "" {
 			index = "jumpserver"
@@ -171,6 +172,7 @@ func NewCommandStorage(jmsService *service.JMService, conf *model.TerminalConfig
 			Hosts:              hosts,
 			Index:              index,
 			DocType:            docType,
+			IsDataStream:       isDataStream,
 			InsecureSkipVerify: skipVerify,
 		}
 	case "influxdb":

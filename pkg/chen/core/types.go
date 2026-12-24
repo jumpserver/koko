@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -101,6 +102,7 @@ type Grant struct {
 	nextWatcher        uint64
 	closeMu            sync.Mutex
 	closePersisted     bool
+	commandAmount      atomic.Int64
 	opening            bool // Open still owns cleanup if termination races initialization.
 	terminationOwned   bool // engine must stop database work before remote cleanup
 

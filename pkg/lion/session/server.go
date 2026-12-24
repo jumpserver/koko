@@ -11,6 +11,7 @@ import (
 
 	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy"
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -378,7 +379,8 @@ func (s *Server) Create(ctx *gin.Context, opts ...TunnelOption) (sess TunnelSess
 	sess.ModelSession = &jmsSession
 	sess.ConnectedCallback = s.RegisterConnectedCallback(jmsSession)
 	sess.ConnectedFailedCallback = s.RegisterConnectedFailedCallback(jmsSession)
-	sess.DisConnectedCallback = s.RegisterDisConnectedCallback(jmsSession)
+	sess.commandCount = proxy.NewCommandCount(s.JmsService, sess.ID)
+	sess.DisConnectedCallback = sess.commandCount.Finish
 	sess.ReleaseAppletAccount = func() error {
 		if opt.virtualAppAPIGateway != nil {
 			defer opt.virtualAppAPIGateway.Stop()
@@ -445,13 +447,6 @@ func (s *Server) RegisterConnectedFailedCallback(sess model.Session) func(err er
 	}
 }
 
-func (s *Server) RegisterDisConnectedCallback(sess model.Session) func() error {
-	return func() error {
-		_, err1 := s.JmsService.SessionDisconnect(sess.ID)
-		return err1
-	}
-}
-
 const ReplayFileNameSuffix = ".replay.gz"
 
 func (s *Server) RecordLifecycleLog(sid string, event model.LifecycleEvent, logObj model.SessionLifecycleLog) {
@@ -469,16 +464,8 @@ func (s *Server) GetFilterParser(tunnel *TunnelSession) ParseEngine {
 	return &winParser
 }
 
-func (s *Server) GetCommandRecorder(tunnel *TunnelSession) *CommandRecorder {
-	cmdR := CommandRecorder{
-		sessionID:  tunnel.ID,
-		storage:    storage.NewCommandStorage(s.JmsService, tunnel.TerminalConfig),
-		queue:      make(chan *model.Command, 10),
-		closed:     make(chan struct{}),
-		jmsService: s.JmsService,
-	}
-	go cmdR.record()
-	return &cmdR
+func (s *Server) GetCommandRecorder(tunnel *TunnelSession) *proxy.CommandRecorder {
+	return tunnel.commandCount.NewRecorder(storage.NewCommandStorage(s.JmsService, tunnel.TerminalConfig), false)
 }
 
 func (s *Server) GenerateCommandItem(tunnel *TunnelSession, user, input, output string, item *ExecutedCommand) *model.Command {

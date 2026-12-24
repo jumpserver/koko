@@ -4,6 +4,7 @@ import (
 	"regexp"
 
 	"github.com/jumpserver/koko/pkg/lion/guacd"
+	"github.com/jumpserver/koko/pkg/proxy"
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -46,6 +47,14 @@ type TunnelSession struct {
 	ReleaseAppletAccount func() error `json:"-"`
 
 	ModelSession *model.Session `json:"-"`
+	commandCount *proxy.CommandCount
+}
+
+func (s *TunnelSession) CommandAmount() int64 {
+	if s.commandCount == nil {
+		return 0
+	}
+	return s.commandCount.Amount()
 }
 
 const (

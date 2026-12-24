@@ -356,7 +356,13 @@ func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setA
 		if err := ws.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return err
 		}
-		return ws.WriteJSON(GetStatusData(lionRuntime))
+		if err := ws.WriteJSON(GetStatusData(lionRuntime)); err != nil {
+			return err
+		}
+		if session.HasPendingCommandReports() {
+			go session.RetryCommandReports(jmsService)
+		}
+		return nil
 	}
 	if err := writeStatus(); err != nil {
 		logger.Errorf("Ws client send heartbeat data failed: %s", err)
@@ -405,13 +411,25 @@ func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setA
 }
 
 func GetStatusData(lionRuntimes ...*lion.Runtime) interface{} {
-	groups := [][]string{session.GetAliveSessionIds()}
-	if len(lionRuntimes) > 0 && lionRuntimes[0] != nil {
-		groups = append(groups, lionRuntimes[0].ActiveSessionIDs())
+	sessions := session.GetSessions()
+	amounts := make(map[string]int64, len(sessions))
+	for _, sess := range sessions {
+		var amount int64
+		if sess.CommandAmount != nil {
+			amount = sess.CommandAmount()
+		}
+		amounts[sess.ID] = amount
 	}
-	ids := mergeSessionIDs(groups...)
+	if len(lionRuntimes) > 0 && lionRuntimes[0] != nil {
+		lionRuntimes[0].CollectCommandAmounts(amounts)
+	}
+	ids := make([]string, 0, len(amounts))
+	for id := range amounts {
+		ids = append(ids, id)
+	}
 	payload := model.HeartbeatData{
 		SessionOnlineIds: ids,
+		CommandAmounts:   amounts,
 		CpuUsed:          common.CpuLoad1Usage(),
 		MemoryUsed:       common.MemoryUsagePercent(),
 		DiskUsed:         common.DiskUsagePercent(),
@@ -421,21 +439,6 @@ func GetStatusData(lionRuntimes ...*lion.Runtime) interface{} {
 		"type":    "status",
 		"payload": payload,
 	}
-}
-
-func mergeSessionIDs(groups ...[]string) []string {
-	seen := make(map[string]struct{})
-	result := make([]string, 0)
-	for _, group := range groups {
-		for _, id := range group {
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			result = append(result, id)
-		}
-	}
-	return result
 }
 
 func ValidateRemainReplayFile(path string) error {

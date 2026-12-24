@@ -15,6 +15,7 @@ import (
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
 type Options struct {
@@ -39,6 +40,7 @@ type CoreProvider struct {
 	wake             chan struct{}
 	runOnce          sync.Once
 	flushMu          sync.Mutex
+	receipts         *storage.CommandReceiptStorage // used only by the serialized flush
 	controlAvailable bool
 	calls            chan struct{}
 	requests         sync.WaitGroup
@@ -270,7 +272,9 @@ func (p *CoreProvider) Open(ctx context.Context, token, remoteAddr string) (resu
 	g.opening = true
 	g.controlUnavailable = !p.controlAvailable || p.stopping
 	p.grants[g.ID] = g
-	session.AddSession(session.NewSession(&sess, func(task *model.TerminalTask) error { return p.HandleTask(g, task) }))
+	traceSession := session.NewSession(&sess, func(task *model.TerminalTask) error { return p.HandleTask(g, task) })
+	traceSession.CommandAmount = g.commandAmount.Load
+	session.AddSession(traceSession)
 	p.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -414,6 +418,13 @@ func (p *CoreProvider) Record(_ context.Context, g *Grant, record AuditRecord) e
 		RiskLevel: risk, CmdFilterAclId: record.ACLID, CmdGroupId: record.GroupID,
 	}
 	entry := envelope{Command: request}
+	// Persist the final command before queuing session cleanup.
+	g.closeMu.Lock()
+	defer g.closeMu.Unlock()
+	if g.closePersisted {
+		return ErrClosed
+	}
+	var replayErr, writeErr error
 	if record.CommandID != uuid.Nil {
 		// Hold the synced intent out of delivery until the atomic replacement.
 		// After a crash the next owner can deliver the last durable version.
@@ -427,22 +438,19 @@ func (p *CoreProvider) Record(_ context.Context, g *Grant, record AuditRecord) e
 			}
 			return nil
 		}
-		replayErr := p.FinishReplay(g, record)
-		err := p.spool.write(name, entry)
+		replayErr = p.FinishReplay(g, record)
+		writeErr = p.spool.write(name, entry)
 		p.spool.activeCommands.Delete(name)
-		p.signal()
-		if err != nil || replayErr != nil {
-			return errors.Join(ErrAuditDisk, err, replayErr)
+	} else {
+		if err := p.FinishReplay(g, record); err != nil {
+			return errors.Join(ErrAuditDisk, err)
 		}
-		return nil
-	}
-	if err := p.FinishReplay(g, record); err != nil {
-		return errors.Join(ErrAuditDisk, err)
-	}
-	if err := p.spool.put(entry); err != nil {
-		return errors.Join(ErrAuditDisk, err)
+		writeErr = p.spool.put(entry)
 	}
 	p.signal()
+	if writeErr != nil || replayErr != nil {
+		return errors.Join(ErrAuditDisk, writeErr, replayErr)
+	}
 	return nil
 }
 

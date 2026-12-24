@@ -236,13 +236,10 @@ func (s winRMTestCommandStorage) BulkSave(commands []*model.Command) error {
 
 func TestCommandRecorderFlushesFinalQueue(t *testing.T) {
 	saved := make(chan []*model.Command, 1)
-	recorder := &CommandRecorder{queue: make(chan *model.Command, 2), closed: make(chan struct{}),
-		storage: winRMTestCommandStorage{saved}}
+	recorder := NewCommandCount(nil, "session").NewRecorder(winRMTestCommandStorage{saved}, false)
 	recorder.Record(&model.Command{Input: "Get-Location"})
 	recorder.Record(&model.Command{Input: "Get-Service"})
 	recorder.End()
-	done := make(chan struct{})
-	go func() { recorder.record(); close(done) }()
 	select {
 	case commands := <-saved:
 		if len(commands) != 2 || commands[1].Input != "Get-Service" {
@@ -251,7 +248,7 @@ func TestCommandRecorderFlushesFinalQueue(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("final commands were not saved")
 	}
-	<-done
+	recorder.Wait()
 }
 
 func TestWinRMRejectedCommandIsAudited(t *testing.T) {

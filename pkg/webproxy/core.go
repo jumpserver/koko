@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
@@ -16,6 +17,10 @@ type webConnectToken struct {
 type coreService struct{ *service.JMService }
 
 func NewCoreService(core *service.JMService) *coreService { return &coreService{core} }
+
+func (s *coreService) SessionDisconnect(id string) (model.Session, error) {
+	return session.Finish(s.JMService, id, 0)
+}
 
 func (s *coreService) GetConnectTokenInfo(id string, expireNow bool) (webConnectToken, error) {
 	// ponytail: the pinned SDK drops Web script fields. Decode the asset

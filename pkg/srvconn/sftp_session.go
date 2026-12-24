@@ -5,7 +5,6 @@ import (
 
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/session"
-	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
@@ -22,7 +21,7 @@ func (s *SftpSession) CloseWithReason(reason model.SessionLifecycleReasonErr) {
 	s.once.Do(func() {
 		s.SftpConn.Close()
 		session.RemoveSessionById(s.sess.ID)
-		if _, err := s.jmsService.SessionFinished(s.sess.ID, common.NewNowUTCTime()); err != nil {
+		if _, err := session.Finish(s.jmsService, s.sess.ID, 0); err != nil {
 			logger.Errorf("SFTP Session finished err: %s", err)
 		}
 		logger.Debugf("SFTP Session finished %s", s.sess.ID)

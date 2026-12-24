@@ -15,7 +15,6 @@ import (
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/session"
-	modelCommon "github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 )
 
@@ -107,7 +106,7 @@ func (s *Server) HandleSSHRequest(ctx ssh.Context, srv *ssh.Server, req *gossh.R
 			})
 			session.AddSession(traceSession)
 			defer func() {
-				if _, err2 := s.jmsService.SessionFinished(respSession.ID, modelCommon.NewNowUTCTime()); err2 != nil {
+				if _, err2 := session.Finish(s.jmsService, respSession.ID, 0); err2 != nil {
 					logger.Errorf("Finish tunnel session err: %s", err2)
 				}
 				session.RemoveSession(traceSession)
@@ -129,7 +128,7 @@ func (s *Server) HandleSSHRequest(ctx ssh.Context, srv *ssh.Server, req *gossh.R
 					_ = sshClient.Close()
 				}
 				logger.Info("ide client removed, all alive forward will be closed by default")
-				if _, err2 := s.jmsService.SessionFinished(respSession.ID, modelCommon.NewNowUTCTime()); err2 != nil {
+				if _, err2 := session.Finish(s.jmsService, respSession.ID, 0); err2 != nil {
 					logger.Errorf("Create tunnel session err: %s", err2)
 				}
 				session.RemoveSession(traceSession)

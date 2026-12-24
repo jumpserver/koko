@@ -1,11 +1,39 @@
 package koko
 
 import (
+	"encoding/json"
+	"maps"
 	"slices"
 	"testing"
 
 	"github.com/jumpserver/koko/pkg/config"
+	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
+
+func TestHeartbeatCommandAmounts(t *testing.T) {
+	empty := session.NewSession(&model.Session{ID: "empty"}, nil)
+	active := session.NewSession(&model.Session{ID: "active"}, nil)
+	active.CommandAmount = func() int64 { return 3 }
+	session.AddSession(empty)
+	defer session.RemoveSession(empty)
+	session.AddSession(active)
+	defer session.RemoveSession(active)
+
+	data, err := json.Marshal(GetStatusData())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status struct {
+		Payload model.HeartbeatData `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Payload.SessionOnline != 2 || !maps.Equal(status.Payload.CommandAmounts, map[string]int64{"empty": 0, "active": 3}) {
+		t.Fatalf("unexpected heartbeat: %s", data)
+	}
+}
 
 func TestInternalWebProxyTargets(t *testing.T) {
 	got := internalWebProxyTargets(config.Config{

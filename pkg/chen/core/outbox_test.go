@@ -15,22 +15,149 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
 
+func TestCommandWithoutAcknowledgementIsHeld(t *testing.T) {
+	var uploads atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == service.TerminalConfigURL {
+			_ = json.NewEncoder(w).Encode(model.TerminalConfig{CommandStorage: model.CommandConfig{
+				TypeName: "es", Hosts: []string{"http://" + r.Host},
+			}})
+			return
+		}
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		if r.Method == http.MethodPost {
+			uploads.Add(1)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer core.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewCoreProvider(client, Options{SpoolDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.spool.close()
+	id := uuid.NewString()
+	if err := p.spool.put(envelope{Command: &model.Command{SessionID: id}}); err != nil {
+		t.Fatal(err)
+	}
+	p.flush(t.Context())
+	p.flush(t.Context())
+	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"+heldCommandSuffix))
+	if err != nil || len(files) != 1 || uploads.Load() != 1 {
+		t.Fatalf("expected one held command after one upload: %v, %d, %v", files, uploads.Load(), err)
+	}
+}
+
+func TestStandaloneCommandProgressBackoff(t *testing.T) {
+	id := func(i byte) string { return uuid.UUID{15: i}.String() }
+	var attempts atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		switch r.URL.Path {
+		case service.SessionListURL + id(11) + "/":
+			if r.URL.Query().Get("is_finished") != "true" {
+				t.Error("lost the closed-session filter")
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case service.SessionListURL + id(12) + "/":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(sessionAck{ID: id(12), HasCommand: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer core.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewCoreProvider(client, Options{SpoolDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.spool.close()
+	for i := byte(1); i <= 12; i++ {
+		if i == 11 {
+			// A queued orphan correction without a count file shares the same budget.
+			if err := p.spool.put(envelope{Finish: &finishRequest{SessionID: id(i), AmountOnly: true, CommandAmount: new(int64)}}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := p.spool.write(progressFile(id(i)), envelope{Progress: &commandProgress{SessionID: id(i), Amount: 1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := filepath.Join(p.spool.dir, progressFile(id(1)))
+	before, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.flush(t.Context())
+	p.flush(t.Context())
+	if after, err := os.Stat(first); err != nil || !os.SameFile(before, after) || attempts.Load() != 10 {
+		t.Fatal("wake repeated the batch or rewrote an unchanged checkpoint")
+	}
+	p.spool.progressRetry.next = time.Time{}
+	p.flush(t.Context())
+	p.flush(t.Context())
+	if attempts.Load() != 11 || p.spool.progressRetry.attempts != 1 {
+		t.Fatal("Core outage did not pause the batch")
+	}
+	p.spool.progressRetry.next = time.Time{}
+	p.flush(t.Context())
+	if progress, err := p.spool.progress(id(12)); err != nil || progress != nil || attempts.Load() != 12 {
+		t.Fatal("earlier failures blocked a healthy session")
+	}
+}
+
 func TestCommandRetryAfterNotificationFailure(t *testing.T) {
-	var saves, notifications atomic.Int32
+	g := &Grant{ID: uuid.NewString(), session: &model.Session{}}
+	var saves, notifications, reports atomic.Int32
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case service.TerminalConfigURL:
 		case service.SessionCommandURL:
+			var events []struct{ ID string }
+			if err := json.NewDecoder(r.Body).Decode(&events); err != nil || len(events) != 1 || !canonicalSessionID(events[0].ID) {
+				t.Error("missing event ID", err)
+				return
+			}
 			saves.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"audit_protocol":1,"routing":"component","event_ids":["`+events[0].ID+`"],"disposition":"stored","storage":{"type":"server"}}`)
+			return
 		case service.NotificationCommandURL:
 			if notifications.Add(1) == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
+		case service.SessionListURL + g.ID + "/":
+			var data map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+				t.Error(err)
+			}
+			if data["is_finished"] == true {
+				if data["command_amount"] != float64(1) {
+					t.Error("close included a queued command", data)
+				}
+			} else if len(data) != 1 || data["command_amount"] != float64(2) {
+				t.Error("incorrect final count", data)
+			} else if reports.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			_ = json.NewEncoder(w).Encode(sessionAck{ID: g.ID, Finished: true, HasCommand: true})
+			return
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 		}
@@ -41,25 +168,43 @@ func TestCommandRetryAfterNotificationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spool, err := newOutbox(t.TempDir())
+	options := Options{SpoolDir: t.TempDir()}
+	p, err := NewCoreProvider(client, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer spool.close()
-	p := &CoreProvider{client: client, spool: spool}
-	for _, risk := range []int64{model.WarningLevel, model.NormalLevel} {
-		if err := spool.put(envelope{Command: &model.Command{SessionID: "session", RiskLevel: risk}}); err != nil {
+	p.grants[g.ID] = g
+	intent := AuditRecord{CommandID: uuid.New(), StartedAt: time.Now(), RiskLevel: model.WarningLevel, Replay: &ReplayEvent{Suppress: true}}
+	final := intent
+	final.FinishedAt = time.Now()
+	for _, record := range []AuditRecord{intent, final, {Replay: intent.Replay}} {
+		if err := p.Record(t.Context(), g, record); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p.flush(context.Background())
-	if saves.Load() != 1 {
-		t.Fatalf("first flush saved %d commands", saves.Load())
+	if err := p.spool.put(envelope{Finish: closeEnvelope(g, "", true).Finish}); err != nil {
+		t.Fatal(err)
 	}
-	p.flush(context.Background())
-	files, err := filepath.Glob(filepath.Join(spool.dir, "*.json"))
-	if err != nil || len(files) != 0 || saves.Load() != 2 || notifications.Load() != 2 {
-		t.Fatalf("retry left %d files, %d saves, %d notifications: %v", len(files), saves.Load(), notifications.Load(), err)
+	p.flush(t.Context())
+	if g.commandAmount.Load() != 1 || reports.Load() != 0 {
+		t.Fatal("heartbeat must include only the confirmed command")
+	}
+	// Restart before the second command is stored and again after the
+	// first count PATCH fails. Neither restart may duplicate an upload.
+	for range 2 {
+		if err := p.spool.close(); err != nil {
+			t.Fatal(err)
+		}
+		p, err = NewCoreProvider(client, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.flush(t.Context())
+	}
+	defer p.spool.close()
+	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"))
+	if err != nil || len(files) != 0 || saves.Load() != 2 || notifications.Load() != 2 || reports.Load() != 2 {
+		t.Fatalf("files=%v saves=%d alerts=%d reports=%d err=%v", files, saves.Load(), notifications.Load(), reports.Load(), err)
 	}
 }
 
@@ -140,11 +285,14 @@ func TestDeliverFinishOnlyClosesOpenSession(t *testing.T) {
 			if value, ok := data["is_success"]; (recovered && ok) || (!recovered && value != true) {
 				t.Error("incorrect connection result", data)
 			}
+			if value, ok := data["command_amount"]; (recovered && ok) || (!recovered && value != float64(0)) {
+				t.Error("incorrect command count", data)
+			}
 			if recovered {
 				w.WriteHeader(http.StatusNotFound) // A closed session no longer matches.
 			} else {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte("{}"))
+				_ = json.NewEncoder(w).Encode(sessionAck{ID: "session", Finished: true})
 			}
 		}))
 		client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
@@ -152,12 +300,89 @@ func TestDeliverFinishOnlyClosesOpenSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := CoreProvider{client: client}
-		e := envelope{Finish: &finishRequest{SessionID: "session", DateEnd: 100, Recovered: recovered, Connected: !recovered}}
-		err = p.deliver(t.Context(), &e, nil)
+		e := envelope{Finish: closeEnvelope(&Grant{ID: "session"}, "", true).Finish}
+		if recovered {
+			e.Finish = &finishRequest{SessionID: "session", DateEnd: 100, Recovered: true}
+		}
+		err = p.deliver(t.Context(), &e, "", nil)
 		core.Close()
 		if err != nil || e.Finish != nil {
 			t.Fatal(e.Finish, err)
 		}
+	}
+}
+
+func TestOrphanCloseRetriesOnlyCommandAmount(t *testing.T) {
+	id := uuid.NewString()
+	var closes, corrections atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Query().Get("id") == id {
+			_, _ = io.WriteString(w, `{"count":1,"results":[{"id":"`+id+`","is_finished":true}]}`)
+			return
+		}
+		if r.Method != http.MethodPatch || r.URL.Path != service.SessionListURL+id+"/" {
+			t.Error(r.Method, r.URL)
+		}
+		if r.URL.Query().Get("is_finished") == "false" {
+			closes.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":"object_does_not_exist"}`)
+			return
+		}
+		var data map[string]int64
+		if err := json.NewDecoder(r.Body).Decode(&data); err != nil || len(data) != 1 || data["command_amount"] != 3 ||
+			r.URL.Query().Get("is_finished") != "true" {
+			t.Error(r.URL, data, err)
+		}
+		attempt := corrections.Add(1)
+		if attempt == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// A response for an open session must not clear the checkpoint.
+		_ = json.NewEncoder(w).Encode(sessionAck{ID: id, Finished: attempt == 3, HasCommand: true})
+	}))
+	defer core.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := Options{SpoolDir: t.TempDir()}
+	p, err := NewCoreProvider(client, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.spool.write(progressFile(id), envelope{Progress: &commandProgress{SessionID: id, Amount: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	f := &finishRequest{SessionID: id, DateEnd: 100, Connected: true, CommandAmount: new(int64(2))}
+	if err := p.spool.put(envelope{Finish: f}); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		p.flush(t.Context())
+	}
+	if corrections.Load() != 1 || p.spool.progressRetry.attempts != 1 {
+		t.Fatal("orphan correction bypassed the retry backoff")
+	}
+	p.spool.progressRetry.next = time.Time{}
+	p.flush(t.Context())
+	if corrections.Load() != 2 || p.spool.progressRetry.attempts != 2 {
+		t.Fatal("invalid acknowledgement did not extend the backoff")
+	}
+	if err := p.spool.close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err = NewCoreProvider(client, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.spool.close()
+	p.flush(t.Context())
+	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"))
+	if err != nil || len(files) != 0 || closes.Load() != 1 || corrections.Load() != 3 {
+		t.Fatalf("files=%v closes=%d corrections=%d err=%v", files, closes.Load(), corrections.Load(), err)
 	}
 }
 
@@ -447,6 +672,9 @@ func TestRecoveredLegacyReplayHoldAndResume(t *testing.T) {
 			uploads.Add(1)
 		case r.Method == http.MethodPost && r.URL.Path == service.SessionCommandURL:
 			commands.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `"ok"`)
+			return
 		case r.Method == http.MethodPatch && r.URL.Path == service.SessionListURL+id+"/":
 			if r.URL.Query().Get("is_finished") == "false" {
 				finishes.Add(1)

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"github.com/jumpserver/koko/sdk-go/logger"
 	"github.com/jumpserver/koko/sdk-go/model"
 )
 
@@ -13,6 +14,7 @@ type NullStorage struct {
 }
 
 func (f NullStorage) BulkSave(commands []*model.Command) (err error) {
+	logger.Infof("Null storage discarded %d commands", len(commands))
 	return
 }
 

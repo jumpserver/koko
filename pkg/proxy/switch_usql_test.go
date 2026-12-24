@@ -101,7 +101,8 @@ func TestBridgeCancelsBlockedUSQLInput(t *testing.T) {
 	user := &bridgeUSQLUser{Conn: reader, ctx: ctx}
 	server := &Server{
 		ID: user.ID(), UserConn: user, jmsService: api,
-		connOpts: &ConnectionOptions{authInfo: &model.ConnectToken{Protocol: srvconn.ProtocolSSH}},
+		commandCount: NewCommandCount(api, user.ID()),
+		connOpts:     &ConnectionOptions{authInfo: &model.ConnectToken{Protocol: srvconn.ProtocolSSH}},
 		terminalConf: &model.TerminalConfig{
 			ReplayStorage: model.ReplayConfig{TypeName: "null"}, CommandStorage: model.CommandConfig{TypeName: "null"},
 		},

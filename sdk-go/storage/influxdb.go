@@ -3,11 +3,15 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 
 	"github.com/influxdata/influxdb-client-go/v2"
+	influxhttp "github.com/influxdata/influxdb-client-go/v2/api/http"
 
+	"github.com/jumpserver/koko/sdk-go/logger"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 )
 
 type InfluxdbStorage struct {
@@ -24,7 +28,8 @@ func NewInfluxdbClient(serverURL, authToken string) influxdb2.Client {
 func (influx InfluxdbStorage) BulkSave(commands []*model.Command) (err error) {
 	client := NewInfluxdbClient(influx.ServerURL, influx.AuthToken)
 	defer client.Close()
-	for _, item := range commands {
+	writeAPI := client.WriteAPIBlocking("", influx.Bucket)
+	for i, item := range commands {
 		tags := map[string]string{
 			"session":     item.SessionID,
 			"orgId":       item.OrgID,
@@ -41,10 +46,20 @@ func (influx InfluxdbStorage) BulkSave(commands []*model.Command) (err error) {
 		field := map[string]interface{}{
 			"value": string(itemBytes),
 		}
-		writeApi := client.WriteAPIBlocking("", influx.Bucket)
 		p := influxdb2.NewPoint(influx.Measurement, tags, field, item.DateCreated)
-		if err1 := writeApi.WritePoint(context.Background(), p); err1 != nil {
-			return err1
+		if err := writeAPI.WritePoint(context.Background(), p); err != nil {
+			// Earlier points were acknowledged. The tail has not been sent.
+			failed := commands[i+1:]
+			var response *influxhttp.Error
+			var status int
+			if errors.As(err, &response) {
+				status = response.StatusCode
+			}
+			if service.CommandWriteRejected(status, err) {
+				failed = commands[i:]
+			}
+			logger.Errorf("InfluxDB command write failed after %d points (HTTP %d)", i, status)
+			return &PartialBulkError{Stored: i, Failed: failed}
 		}
 	}
 	return

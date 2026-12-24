@@ -16,6 +16,7 @@ import (
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/lion/session"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy"
 	kokosession "github.com/jumpserver/koko/pkg/session"
 
 	"github.com/jumpserver/koko/sdk-go/common"
@@ -165,14 +166,11 @@ func (t *Connection) Run(ctx *gin.Context) (err error) {
 
 	parser := t.Service.GetFilterParser(t.Sess)
 	userInputMessageChan := make(chan *session.Message, 1)
-	defer func() {
-		parser.Close()
-	}()
-	// 处理数据流
+	recorder := t.Service.GetCommandRecorder(t.Sess)
+	defer recorder.Wait()
+	defer parser.Close()
 	parser.ParseStream(userInputMessageChan)
-	// 记录命令
-	cmdChan := parser.CommandRecordChan()
-	go t.recordCommand(cmdChan)
+	go t.recordCommand(recorder, parser.CommandRecordChan())
 
 	meta := session.MetaMessage{
 		UserId:  t.Sess.User.ID,
@@ -494,9 +492,7 @@ func (t *Connection) unTraceMonitorTunnel(monitorTunnel *guacd.Tunnel) {
 	delete(t.traceMap, monitorTunnel)
 }
 
-func (t *Connection) recordCommand(cmdRecordChan chan *session.ExecutedCommand) {
-	// 命令记录
-	cmdRecorder := t.Service.GetCommandRecorder(t.Sess)
+func (t *Connection) recordCommand(cmdRecorder *proxy.CommandRecorder, cmdRecordChan chan *session.ExecutedCommand) {
 	for item := range cmdRecordChan {
 		if item.Command == "" {
 			continue

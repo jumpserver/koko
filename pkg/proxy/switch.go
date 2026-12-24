@@ -112,9 +112,7 @@ func (s *SwitchSession) filterUserInput(p []byte) []byte {
 	return p
 }
 
-func (s *SwitchSession) recordCommand(cmdRecordChan chan *ExecutedCommand) {
-	// 命令记录
-	cmdRecorder := s.p.GetCommandRecorder()
+func (s *SwitchSession) recordCommand(cmdRecorder *CommandRecorder, cmdRecordChan chan *ExecutedCommand) {
 	for item := range cmdRecordChan {
 		if item.Command == "" {
 			continue
@@ -280,6 +278,12 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	}
 	writeRequests, writeErrors := startSessionWriter(srvConn, done, s.filterUserInput)
 
+	if parser != nil {
+		recorder := s.p.GetCommandRecorder()
+		go s.recordCommand(recorder, parser.CommandRecordChan())
+		defer recorder.wait(userOutChan, srvOutChan)
+	}
+
 	defer func() {
 		close(done)
 		_ = userConn.Close()
@@ -288,11 +292,6 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 			parser.Close()
 		}
 	}()
-
-	// 记录命令
-	if parser != nil {
-		go s.recordCommand(parser.CommandRecordChan())
-	}
 
 	winCh := userConn.WinCh()
 	maxIdleTime := time.Duration(s.MaxIdleTime) * time.Minute
