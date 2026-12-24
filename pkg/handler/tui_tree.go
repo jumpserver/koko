@@ -3,15 +3,18 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/jumpserver/koko/sdk-go/httplib"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/mattn/go-runewidth"
 
+	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/i18n"
 )
 
@@ -302,6 +305,47 @@ func (m *assetTUI) refreshTree(kind assetTUITreeKind) tea.Cmd {
 		m.treeDialog.cursor = 0
 	}
 	return m.loadTreeNodes(kind, cache.generation, "")
+}
+
+// Only an explicit refresh may change favorites. Initial loads and expansion stay read-only.
+func (m *assetTUI) refreshFavoriteTree() tea.Cmd {
+	cache := m.treeCache(assetTUIFavoriteTree)
+	if cache.loading {
+		return nil
+	}
+	load := m.refreshTree(assetTUIFavoriteTree)
+	generation, handler := cache.generation, m.handler
+	return func() tea.Msg {
+		if err := handler.reconcileFavorites(); err != nil {
+			return assetTUITreeNodesMsg{kind: assetTUIFavoriteTree, generation: generation, err: err}
+		}
+		return load()
+	}
+}
+
+func (h *InteractiveHandler) reconcileFavorites() error {
+	if h.sess == nil || h.sess.Sess == nil {
+		return nil
+	}
+	ctx := h.sess.Context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	login, _ := ctx.Value(auth.ContextKeyClient).(*auth.UserAuthClient)
+	if login == nil || login.BearerToken() == "" {
+		return nil
+	}
+	// Core resolves the owner from the bearer token, never the terminal's service identity.
+	client := h.jmsService.CloneClient()
+	client.SetAuthSign(&httplib.BearerTokenAuth{Token: login.BearerToken()})
+	client.SetHeader("X-JMS-ORG", "ROOT")
+	client.SetHeader("X-Forwarded-For", login.Opts.RemoteAddr)
+	client.SetHeader("Connection", "close")
+	resp, err := client.Post("/api/v1/assets/favorite-assets/reconcile/", nil, nil)
+	if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+		return nil // Older Core versions only support reading the tree.
+	}
+	return err
 }
 
 func (m *assetTUI) loadTreeNodes(kind assetTUITreeKind, generation int, parent string) tea.Cmd {
@@ -620,6 +664,9 @@ func (m *assetTUI) updateTreeDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case 'r', 'R':
 			if dialog.results != nil {
 				return m.searchTree(dialog.query)
+			}
+			if dialog.kind == assetTUIFavoriteTree {
+				return m, m.refreshFavoriteTree()
 			}
 			return m, m.refreshTree(dialog.kind)
 		case 'x', 'X':
