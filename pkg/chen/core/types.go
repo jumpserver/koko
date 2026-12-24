@@ -247,6 +247,7 @@ func (g *Grant) SetBusy(busy bool) {
 
 type AuditRecord struct {
 	ID     string
+	Source int
 	SQL    string
 	Output string
 	Replay *ReplayEvent // presentation only; never sent to command storage
