@@ -62,23 +62,34 @@ type ContainerInfo struct {
 	Container string
 }
 
+const (
+	maxK8sNameLen = 128
+	k8sEllipsis   = "..."
+)
+
 func (c *ContainerInfo) String() string {
 	return fmt.Sprintf("%s_%s_%s", c.Namespace, c.PodName, c.Container)
 }
 
 func (c *ContainerInfo) K8sName(name string) string {
 	k8sName := fmt.Sprintf("%s(%s)", name, c.String())
-	if len([]rune(k8sName)) <= 128 {
+	k8sRune := []rune(k8sName)
+	if len(k8sRune) <= maxK8sNameLen {
 		return k8sName
 	}
 	containerName := []rune(c.String())
 	nameRune := []rune(name)
-	remainLen := 128 - len(nameRune) - 2 - 3
+	remainLen := maxK8sNameLen - len(nameRune) - 2 - len(k8sEllipsis)
+	if remainLen < 0 {
+		prefixLen := (maxK8sNameLen - len(k8sEllipsis)) / 2
+		suffixLen := maxK8sNameLen - len(k8sEllipsis) - prefixLen
+		return string(k8sRune[:prefixLen]) + k8sEllipsis + string(k8sRune[len(k8sRune)-suffixLen:])
+	}
 	indexLen := remainLen / 2
 	startIndex := len(containerName) - indexLen
 	startPart := string(containerName[:indexLen])
 	endPart := string(containerName[startIndex:])
-	return fmt.Sprintf("%s(%s...%s)", name, startPart, endPart)
+	return fmt.Sprintf("%s(%s%s%s)", name, startPart, k8sEllipsis, endPart)
 }
 
 func (opts *ConnectionOptions) TerminalTitle() string {
