@@ -540,7 +540,7 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 		if err = r.sessionCall(ctx, info, "bind", map[string]any{"terminal_session_id": id}, &map[string]any{}); err != nil {
 			_ = connection.Close()
 			if managedTerminal {
-				_, _ = r.jms.SessionDisconnect(id)
+				_, _ = session.Finish(r.jms, id, 0)
 			}
 			fail(err)
 			return
@@ -551,7 +551,7 @@ func (r *Runtime) openSession(ctx context.Context, s *liveSession, remoteAddr st
 	if err = r.journal.SaveSession(info); err != nil {
 		_ = connection.Close()
 		if managedTerminal {
-			_, _ = r.jms.SessionDisconnect(info.TerminalSessionID)
+			_, _ = session.Finish(r.jms, info.TerminalSessionID, 0)
 		}
 		fail(err)
 		return
@@ -1242,7 +1242,8 @@ func (r *Runtime) reconcileSessions(ctx context.Context) {
 		if active {
 			continue
 		}
-		if err = r.sessionCall(ctx, *info, "close", nil, &map[string]any{}); err == nil {
+		// Agent actions have their own audit log and create no terminal command records.
+		if err = r.sessionCall(ctx, *info, "close", map[string]any{"command_amount": 0}, &map[string]any{}); err == nil {
 			_ = r.journal.DeleteSession(info.ID)
 		}
 	}

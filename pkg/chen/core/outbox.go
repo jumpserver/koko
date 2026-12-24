@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 )
@@ -23,10 +24,47 @@ type envelope struct {
 	Version      int               `json:"version"`
 	Command      *model.Command    `json:"command,omitempty"`
 	CommandSaved bool              `json:"command_saved,omitempty"`
+	Progress     *commandProgress  `json:"command_progress,omitempty"`
 	Lifecycle    *lifecycleRequest `json:"lifecycle,omitempty"`
 	Finish       *finishRequest    `json:"finish,omitempty"`
 	Replay       *replayRequest    `json:"replay,omitempty"`
 	TicketCancel *model.ReqInfo    `json:"ticket_cancel,omitempty"`
+}
+
+// One checkpoint per session. A restart may find both this checkpoint
+// and the command file whose upload already succeeded.
+type commandProgress struct {
+	SessionID string `json:"session_id"`
+	Amount    int64  `json:"amount"`
+	LastFile  string `json:"last_file"`
+}
+
+type progressRetry struct {
+	next     time.Time
+	attempts int
+}
+
+const progressInterval = 30 * time.Second
+
+func (r *progressRetry) backoff() {
+	r.next = time.Now().Add(min(5*time.Minute, progressInterval<<min(r.attempts, 4)))
+	r.attempts++
+}
+
+func progressFile(id string) string { return "count-" + id + ".json" }
+
+func (o *outbox) progress(id string) (*commandProgress, error) {
+	if !canonicalSessionID(id) {
+		return nil, nil
+	}
+	entry, err := readEnvelope(filepath.Join(o.dir, progressFile(id)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || entry.Progress == nil || entry.Progress.SessionID != id {
+		return nil, errors.New("invalid_command_progress")
+	}
+	return entry.Progress, nil
 }
 
 type lifecycleRequest struct {
@@ -41,6 +79,8 @@ type finishRequest struct {
 	DateEnd          int64  `json:"date_end"`
 	Connected        bool   `json:"connected"`
 	ConnectionFailed bool   `json:"connection_failed,omitempty"`
+	CommandAmount    *int64 `json:"command_amount,omitempty"`
+	AmountOnly       bool   `json:"amount_only,omitempty"`
 }
 
 type replayRequest struct {
@@ -57,12 +97,13 @@ const nativeOutboxVersion = 2
 // A held envelope still owns its recording, if any. With the worker
 // stopped, remove only this suffix to return the record to ordinary delivery.
 const heldReplaySuffix = ".session-not-visible"
+const heldCommandSuffix = ".command-unconfirmed"
 
 func (e *envelope) isRecoveredArchiveConfirmation() bool {
 	r, f := e.Replay, e.Finish
 	if r == nil || !r.Uploaded || r.Confirmed || !r.isArchive() ||
 		f == nil || !f.Recovered || f.Connected || f.ConnectionFailed || f.SessionID != r.SessionID ||
-		e.Command != nil || e.CommandSaved || e.Lifecycle != nil || e.TicketCancel != nil {
+		e.Command != nil || e.CommandSaved || e.Progress != nil || e.Lifecycle != nil || e.TicketCancel != nil {
 		return false
 	}
 	return canonicalSessionID(r.SessionID)
@@ -76,7 +117,7 @@ func canonicalSessionID(sid string) bool {
 // Only the remaining close operations of one connected session can share
 // absence evidence. A successful step may already have been checkpointed.
 func (e *envelope) isConnectedClose() bool {
-	if e.Command != nil || e.CommandSaved || e.TicketCancel != nil {
+	if e.Command != nil || e.CommandSaved || e.Progress != nil || e.TicketCancel != nil {
 		return false
 	}
 	var sid string
@@ -115,6 +156,10 @@ type outbox struct {
 	mu               sync.Mutex
 	activeCommands   sync.Map // filenames being finalized, released on process exit
 	visibilityChecks sync.Map // session IDs with an outstanding Core visibility request
+	// Only the serialized flush retries standalone count checkpoints.
+	progressRetry progressRetry
+	progressAfter string
+	rejected      map[string]progressRetry
 }
 
 func newOutbox(dir string) (*outbox, error) {
@@ -134,7 +179,7 @@ func newOutbox(dir string) (*outbox, error) {
 	if err != nil {
 		return nil, errors.Join(ErrAuditDisk, err)
 	}
-	return &outbox{dir: dir, owner: owner}, nil
+	return &outbox{dir: dir, owner: owner, rejected: make(map[string]progressRetry)}, nil
 }
 
 // PrepareAuditDirectory ensures the audit store is private and can persist records
@@ -231,7 +276,9 @@ func connectionFailed(reason string) bool {
 }
 
 func closeEnvelope(g *Grant, reason string, connected bool) envelope {
-	result := envelope{Finish: &finishRequest{SessionID: g.ID, DateEnd: time.Now().Unix(), Connected: connected}}
+	result := envelope{Finish: &finishRequest{
+		SessionID: g.ID, DateEnd: time.Now().Unix(), Connected: connected, CommandAmount: new(g.commandAmount.Load()),
+	}}
 	if connected {
 		switch reason {
 		case ErrRevoked.Error():
@@ -294,9 +341,9 @@ func WriteAuditJSON(dir, name string, value any) error {
 	return syncDirectory(dir)
 }
 
-func (o *outbox) holdReplay(path string) error {
+func (o *outbox) hold(path, suffix string) error {
 	// The spool owner lock and serialized flush give us a single writer.
-	held := path + heldReplaySuffix
+	held := path + suffix
 	if _, err := os.Lstat(held); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return os.ErrExist
@@ -328,7 +375,15 @@ func (p *CoreProvider) flush(ctx context.Context) {
 	}
 	config := sync.OnceValues(p.client.GetTerminalConfig)
 	blockedCommands := make(map[string]bool)
-	for _, file := range files {
+	const progressLimit = 10
+	remaining, after := progressLimit, p.spool.progressAfter
+	now := time.Now()
+	if now.Before(p.spool.progressRetry.next) {
+		remaining = 0
+	} else {
+		p.spool.progressAfter = ""
+	}
+	for i, file := range files {
 		if ctx.Err() != nil {
 			return
 		}
@@ -338,11 +393,36 @@ func (p *CoreProvider) flush(ctx context.Context) {
 		if _, active := p.spool.activeCommands.Load(file.Name()); active {
 			continue
 		}
+		if strings.HasPrefix(file.Name(), "count-") {
+			retry := p.spool.rejected[file.Name()]
+			// After six client rejections keep the checkpoint for the next restart.
+			if remaining == 0 || file.Name() <= after || retry.attempts >= 6 || now.Before(retry.next) {
+				continue
+			}
+		}
 		path := filepath.Join(p.spool.dir, file.Name())
 		entry, err := readEnvelope(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Consumed with the close earlier in this flush.
+		}
 		if err != nil {
 			p.report("audit_spool_file_invalid")
 			continue
+		}
+		// Checkpoints sort after command/close envelopes. Retain the base
+		// count until all outstanding commands have been uploaded.
+		if c := entry.Progress; c != nil {
+			if !canonicalSessionID(c.SessionID) || file.Name() != progressFile(c.SessionID) {
+				p.report("audit_spool_file_invalid")
+				continue
+			}
+			if blockedCommands[c.SessionID] {
+				continue
+			}
+			if remaining == progressLimit {
+				p.spool.progressRetry.next = time.Now().Add(progressInterval)
+			}
+			remaining--
 		}
 		commandSession := ""
 		if entry.Command != nil {
@@ -354,7 +434,58 @@ func (p *CoreProvider) flush(ctx context.Context) {
 		eligibleForHold := entry.isSessionFinalization()
 		lifecycle, finish := entry.Lifecycle, entry.Finish
 		confirmed := entry.Replay != nil && entry.Replay.Confirmed
-		if err := p.deliver(ctx, &entry, config); err != nil {
+		if finish != nil {
+			progress, err := p.spool.progress(finish.SessionID)
+			if err != nil {
+				p.report("audit_spool_file_invalid")
+				continue
+			}
+			if progress != nil && (finish.CommandAmount == nil || *finish.CommandAmount != progress.Amount) {
+				// Persist the updated total with any deferred close.
+				entry.Finish = new(*finish)
+				entry.Finish.CommandAmount = &progress.Amount
+			}
+		}
+		err = p.deliver(ctx, &entry, file.Name(), config)
+		if entry.Progress != nil {
+			if p.spool.progressRetry.attempts > 0 {
+				remaining = 0
+			}
+			// Resume after a full batch or an outage, even if early IDs keep failing.
+			if remaining == 0 && i+1 < len(files) && strings.HasPrefix(files[i+1].Name(), "count-") {
+				p.spool.progressAfter = file.Name()
+			}
+			if err != nil {
+				p.report("audit_delivery_deferred")
+				continue // The checkpoint itself has not changed.
+			}
+		}
+		if entry.Command != nil && errors.Is(err, service.ErrCommandUnconfirmed) {
+			// Keep the original audit file for reconciliation. A blind retry
+			// against storage without event receipts could create a duplicate.
+			if err := p.spool.hold(path, heldCommandSuffix); err != nil {
+				p.report("audit_spool_checkpoint_failed")
+				return
+			}
+			p.report("audit_command_unconfirmed")
+			continue
+		}
+		if finish != nil && canonicalSessionID(finish.SessionID) {
+			name := progressFile(finish.SessionID)
+			p.spool.activeCommands.Delete(name)
+			if entry.Finish != nil {
+				// An unavailable replay store must not delay count recovery.
+				if entry.Replay == nil || entry.Replay.Confirmed {
+					blockedCommands[finish.SessionID] = true
+				}
+			} else if !blockedCommands[finish.SessionID] {
+				delete(p.spool.rejected, name)
+				if err := os.Remove(filepath.Join(p.spool.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					p.report("audit_spool_remove_failed")
+				}
+			}
+		}
+		if err != nil {
 			// Keep the original bytes when nothing changed (including old
 			// archives with omitted paths). Persist progress before any rename.
 			progress := lifecycle != entry.Lifecycle || finish != entry.Finish ||
@@ -369,7 +500,7 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				}
 			}
 			if eligibleForHold && err == errSessionNotVisible && ctx.Err() == nil {
-				if err := p.spool.holdReplay(path); err != nil {
+				if err := p.spool.hold(path, heldReplaySuffix); err != nil {
 					p.report("audit_spool_checkpoint_failed")
 				} else if entry.isRecoveredArchiveConfirmation() {
 					p.report("audit_recovered_legacy_replay_held")

@@ -19,6 +19,7 @@ import (
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 
 	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/cache"
@@ -560,11 +561,13 @@ func (s *Server) proxyAssetCommand(sess ssh.Session, sshClient *srvconn.SSHClien
 		}
 		return fmt.Errorf("ssh proxy not support task: %s", task.Name)
 	})
+	commandCount := proxy.NewCommandCount(s.jmsService, respSession.ID)
+	traceSession.CommandAmount = commandCount.Amount
 	session.AddSession(traceSession)
 
 	defer func() {
-		if _, err2 := s.jmsService.SessionFinished(respSession.ID, common.NewNowUTCTime()); err2 != nil {
-			logger.Errorf("Create tunnel session err: %s", err2)
+		if finishErr := commandCount.Finish(); finishErr != nil {
+			logger.Errorf("Finish command session err: %s", finishErr)
 		}
 		session.RemoveSession(traceSession)
 	}()
@@ -654,10 +657,8 @@ func (s *Server) proxyAssetCommand(sess ssh.Session, sshClient *srvconn.SSHClien
 	outResult := recordBuf.String()
 	cmd.Output = strings.ReplaceAll(outResult, "\x00", "")
 	termCfg := s.GetTerminalConfig()
-	cmdStorage := proxy.NewCommandStorage(s.jmsService, &termCfg)
-	if err2 := cmdStorage.BulkSave([]*model.Command{&cmd}); err2 != nil {
-		logger.Errorf("Create command err: %s", err2)
-	}
+	store := storage.NewCommandStorage(s.jmsService, &termCfg)
+	commandCount.RecordOne(store, &cmd)
 	reason := string(model.ReasonErrConnectDisconnect)
 	s.recordSessionLifecycle(respSession.ID, model.AssetConnectFinished, reason)
 }
@@ -692,7 +693,7 @@ func (s *Server) proxyVscodeShell(sess ssh.Session, vsReq *vscodeReq, sshClient 
 	})
 	session.AddSession(traceSession)
 	defer func() {
-		if _, err2 := s.jmsService.SessionFinished(respSession.ID, common.NewNowUTCTime()); err2 != nil {
+		if _, err2 := session.Finish(s.jmsService, respSession.ID, 0); err2 != nil {
 			logger.Errorf("Create tunnel session err: %s", err2)
 		}
 		session.RemoveSession(traceSession)

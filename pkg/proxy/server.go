@@ -20,6 +20,7 @@ import (
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
@@ -108,6 +109,7 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 			return nil, err
 		}
 	}
+	commandCount := NewCommandCount(jmsService, apiSession.ID)
 	return &Server{
 		ID:            apiSessionRef.ID,
 		UserConn:      conn,
@@ -119,6 +121,7 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 		gateway:       connOpts.authInfo.Gateway,
 		sessionInfo:   apiSessionRef,
 		commandACLs:   commandACLs,
+		commandCount:  commandCount,
 		CreateSessionCallback: func() error {
 			apiSessionRef.DateStart = common.NewNowUTCTime()
 			_, err2 := jmsService.CreateSession(*apiSessionRef)
@@ -128,10 +131,7 @@ func NewServer(conn UserConnection, jmsService *service.JMService, opts ...Conne
 			_, err1 := jmsService.SessionFailed(apiSessionRef.ID, err)
 			return err1
 		},
-		DisConnectedCallback: func() error {
-			_, err2 := jmsService.SessionDisconnect(apiSessionRef.ID)
-			return err2
-		},
+		DisConnectedCallback: commandCount.Finish,
 	}, nil
 }
 
@@ -149,8 +149,9 @@ type Server struct {
 	terminalConf *model.TerminalConfig
 	gateway      *model.Gateway
 
-	sessionInfo *model.Session
-	commandACLs model.CommandACLs
+	sessionInfo  *model.Session
+	commandACLs  model.CommandACLs
+	commandCount *CommandCount
 
 	backgroundRecorderMu     sync.Mutex
 	backgroundRecorder       *CommandRecorder
@@ -459,6 +460,7 @@ func (s *Server) CloseBackgroundRecorder() {
 	s.backgroundRecorderMu.Unlock()
 	if recorder != nil {
 		recorder.End()
+		recorder.Wait()
 	}
 }
 
@@ -597,16 +599,7 @@ func (s *Server) GetReplayRecorder() *ReplyRecorder {
 }
 
 func (s *Server) GetCommandRecorder() *CommandRecorder {
-	cmdR := CommandRecorder{
-		sessionID:  s.ID,
-		storage:    NewCommandStorage(s.jmsService, s.terminalConf),
-		queue:      make(chan *model.Command, 10),
-		closed:     make(chan struct{}),
-		jmsService: s.jmsService,
-	}
-	cmdR.nativeDatabase = s.isDatabaseSession()
-	go cmdR.record()
-	return &cmdR
+	return s.commandCount.NewRecorder(storage.NewCommandStorage(s.jmsService, s.terminalConf), s.isDatabaseSession())
 }
 
 func (s *Server) GenerateCommandItem(user, input, output string, item *ExecutedCommand) *model.Command {
@@ -1327,7 +1320,6 @@ func (s *Server) getCharset() string {
 }
 
 func (s *Server) Proxy() {
-	defer s.CloseBackgroundRecorder()
 	s.SessionEndReason = model.ReasonErrConnectFailed
 	defer s.connOpts.authInfo.ClearSSHCertificateCredential()
 	if err := s.checkRequiredAuth(); err != nil {
@@ -1378,6 +1370,7 @@ func (s *Server) Proxy() {
 			logger.Errorf("Conn[%s] update session %s err: %+v", s.UserConn.ID(), s.ID, err)
 		}
 	}()
+	defer s.CloseBackgroundRecorder()
 	if err := session.BindConnection(s.jmsService, s.sessionInfo.ID, s.connOpts.authInfo, func(err error) {
 		logger.Errorf("Conn[%s] create session %s ticket relation failed: %s", s.UserConn.ID(), s.ID, err)
 	}); err != nil {
@@ -1407,6 +1400,7 @@ func (s *Server) Proxy() {
 		}
 		return nil
 	})
+	traceSession.CommandAmount = s.commandCount.Amount
 	session.AddSession(traceSession)
 	defer session.RemoveSession(traceSession)
 	var proxyAddr *net.TCPAddr

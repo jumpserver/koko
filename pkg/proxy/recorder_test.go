@@ -6,20 +6,150 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	"github.com/jumpserver/koko/pkg/session"
 	sdkcommon "github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
+func TestCommandRecorderReportsSessionTotal(t *testing.T) {
+	updates := make(chan map[string]any, 3)
+	var failClose atomic.Bool
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data map[string]any
+		if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&data) != nil {
+			t.Error("invalid session update")
+		}
+		if failClose.Swap(false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": path.Base(r.URL.Path), "is_finished": true, "has_command": data["command_amount"] != float64(0),
+			})
+		}
+		updates <- data
+	}))
+	defer core.Close()
+	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(count *CommandCount, store storage.CommandStorage) {
+		recorder := count.NewRecorder(store, false)
+		recorder.Record(&model.Command{SessionID: count.sessionID})
+		recorder.End()
+		recorder.Wait()
+	}
+	saved := winRMTestCommandStorage{make(chan []*model.Command, 3)}
+	for _, want := range []int{0, 2} {
+		count := NewCommandCount(api, common.UUID())
+		record(count, storage.NewNullStorage())
+		for range want {
+			record(count, saved)
+		}
+		if err := count.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		if data := <-updates; data["command_amount"] != float64(want) || data["is_finished"] != true {
+			t.Fatalf("expected %d commands on close, got %v", want, data)
+		}
+		if want > 0 {
+			record(count, saved)
+			if data := <-updates; data["command_amount"] != float64(want+1) || len(data) != 1 {
+				t.Fatalf("late command must update only the total: %v", data)
+			}
+		}
+	}
+
+	count := NewCommandCount(api, common.UUID())
+	recorder := count.NewRecorder(winRMTestCommandStorage{make(chan []*model.Command, 1)}, false)
+	recorder.Record(&model.Command{SessionID: count.sessionID})
+	failClose.Store(true)
+	if count.Finish() == nil {
+		t.Fatal("expected failed close")
+	}
+	recorder.End()
+	recorder.Wait()
+	session.RetryCommandReports(api)
+	if len(updates) != 2 {
+		t.Fatalf("expected one retry with the final total, got %d requests", len(updates))
+	}
+	for _, want := range []float64{0, 1} {
+		if data := <-updates; data["is_finished"] != true || data["command_amount"] != want {
+			t.Fatalf("expected %v commands on close, got %v", want, data)
+		}
+	}
+}
+
+func TestCommandRecorderGatewayFailure(t *testing.T) {
+	cfg := config.GetConf()
+	cfg.DataFolderPath = t.TempDir()
+	previous := config.GlobalConfig
+	config.GlobalConfig = &cfg
+	t.Cleanup(func() { config.GlobalConfig = previous })
+
+	var attempts atomic.Int32
+	var firstID atomic.Value
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != service.SessionCommandURL {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		var events []storage.CommandEvent
+		if json.NewDecoder(r.Body).Decode(&events) != nil || len(events) != 1 || events[0].ID == "" {
+			t.Error("missing event ID")
+			return
+		}
+		id := events[0].ID
+		if attempts.Add(1) == 1 {
+			firstID.Store(id)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if firstID.Load() != id {
+			t.Error("retry changed the execution ID")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"audit_protocol":1,"routing":"component","event_ids":["` + id + `"],"disposition":"stored","storage":{"type":"server"}}`))
+	}))
+	defer core.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := NewCommandCount(client, common.UUID())
+	cmd := &model.Command{SessionID: count.sessionID, Input: "whoami"}
+	count.RecordOne(storage.NewCommandStorage(client, &model.TerminalConfig{}), cmd)
+	if attempts.Load() != 2 || count.Amount() != 1 {
+		t.Fatal("expected the retried command to be counted once")
+	}
+	count.RecordOne(storage.ESCommandStorage{Hosts: []string{core.URL}, Index: "commands"}, cmd)
+	if attempts.Load() != 2 || count.Amount() != 1 {
+		t.Fatal("ambiguous ES write was counted or sent to Core")
+	}
+	if files, err := os.ReadDir(cfg.DataFolderPath); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected local upload data: %v, %v", files, err)
+	}
+}
+
 func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {
-	batches := make(chan []recorderstorage.CommandEvent, 12)
+	batches := make(chan []storage.CommandEvent, 12)
 	alerts := make(chan []model.Command, 12)
 	stored := make(chan struct{})
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +171,7 @@ func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 		case service.SessionCommandURL:
-			var events []recorderstorage.CommandEvent
+			var events []storage.CommandEvent
 			if err := json.NewDecoder(r.Body).Decode(&events); err != nil {
 				t.Error(err)
 			}
@@ -72,8 +202,8 @@ func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := CommandRecorder{jmsService: api, nativeDatabase: true, storage: recorderstorage.ServerStorage{StorageType: "server"},
-		queue: make(chan *model.Command, 3), closed: make(chan struct{})}
+	recorder := CommandRecorder{CommandCount: NewCommandCount(api, ""), nativeDatabase: true, storage: storage.ServerStorage{StorageType: "server"},
+		queue: make(chan *model.Command, 3), closed: make(chan struct{}), done: make(chan struct{})}
 	local := &model.Command{SessionID: common.UUID(), Input: "SELECT 1", RiskLevel: model.RejectLevel}
 	acl := &model.Command{SessionID: local.SessionID, Input: "SELECT 2", RiskLevel: model.WarningLevel,
 		CmdFilterAclId: common.UUID(), CmdGroupId: common.UUID()}
@@ -83,6 +213,9 @@ func TestCommandRecorderDatabaseReceiptRetry(t *testing.T) {
 	recorder.End()
 	recorder.record()
 
+	if amount := recorder.Amount(); amount != 3 {
+		t.Fatalf("stored command count after retry = %d", amount)
+	}
 	if len(alerts) != 2 {
 		t.Fatalf("got %d alert batches", len(alerts))
 	}

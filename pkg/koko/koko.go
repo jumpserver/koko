@@ -20,6 +20,7 @@ import (
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/sshd"
 	"github.com/jumpserver/koko/pkg/webproxy"
 	"github.com/jumpserver/koko/pkg/x11"
@@ -109,6 +110,7 @@ func RunForever(confPath string) {
 		appContext: appContext,
 		cancel:     cancel,
 	}
+	session.InitCommandReports(config.GetConf().DataFolderPath)
 	recoveryCutoff := time.Now()
 	app.Start()
 	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)

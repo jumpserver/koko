@@ -112,6 +112,12 @@ func (r *Runtime) ActiveSessionIDs() []string {
 	return r.tunnelService.Cache.RangeActiveSessionIds()
 }
 
+func (r *Runtime) CollectCommandAmounts(amounts map[string]int64) {
+	for _, conn := range r.tunnelService.Cache.GetActiveConnections() {
+		amounts[conn.Sess.ID] = conn.Sess.CommandAmount()
+	}
+}
+
 func (r *Runtime) HasSession(ctx context.Context, sid string) (bool, error) {
 	return r.tunnelService.Cache.HasSession(ctx, sid)
 }

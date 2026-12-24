@@ -21,13 +21,32 @@ import (
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
 // The configuration is loaded once per flush so newly selected storage takes
 // effect and several commands can be delivered with a single Core config read.
-func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (model.TerminalConfig, error)) error {
+func (p *CoreProvider) deliver(ctx context.Context, e *envelope, name string, config func() (model.TerminalConfig, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c := e.Progress; c != nil {
+		_, resp, err := p.client.ReportSessionCommandAmount(c.SessionID, c.Amount, nil)
+		if err != nil && (resp == nil || resp.StatusCode < 400 || resp.StatusCode >= 500 ||
+			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout) {
+			p.spool.progressRetry.backoff()
+			return errFinalizationDeferred
+		}
+		p.spool.progressRetry.attempts = 0
+		if err != nil {
+			// A missing session must not slow down recovery of other counts.
+			retry := p.spool.rejected[name]
+			retry.backoff()
+			p.spool.rejected[name] = retry
+			return errFinalizationDeferred
+		}
+		delete(p.spool.rejected, name)
+		return nil
 	}
 	var pending error
 	connectedClose := e.isConnectedClose()
@@ -74,16 +93,7 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	if e.Command != nil {
 		commands := []*model.Command{e.Command}
 		if !e.CommandSaved {
-			conf, err := config()
-			if err != nil {
-				return err
-			}
-			storage := proxy.NewCommandStorage(p.client, &conf)
-			err = storage.BulkSave(commands)
-			if err != nil && storage.TypeName() != "server" {
-				err = p.client.PushSessionCommand(commands)
-			}
-			if err != nil {
+			if err := p.saveCommand(e.Command, name, config); err != nil {
 				return err
 			}
 			e.CommandSaved = true
@@ -105,20 +115,78 @@ func (p *CoreProvider) deliver(ctx context.Context, e *envelope, config func() (
 	}
 	if e.Finish != nil && (e.Replay == nil || e.Replay.Confirmed) {
 		f := e.Finish
-		data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd)}
-		if !f.Recovered {
-			data["is_success"] = f.Connected
-			if f.ConnectionFailed {
-				data["error_reason"] = model.SessionReplayErrConnectFailed
-			}
+		if f.CommandAmount != nil {
+			return p.finalizeFinish(ctx, e, pending)
 		}
-		if err := session.FinishIfOpen(p.client, f.SessionID, data); err != nil {
+		if err := session.FinishIfOpen(p.client, f.SessionID, f.fields()); err != nil {
 			pending = errors.Join(pending, err)
 		} else {
 			e.Finish = nil
 		}
 	}
 	return pending
+}
+
+func (p *CoreProvider) saveCommand(cmd *model.Command, name string, config func() (model.TerminalConfig, error)) error {
+	id := cmd.SessionID
+	progress, err := p.spool.progress(id)
+	if err != nil {
+		return err
+	}
+	if progress == nil {
+		progress = &commandProgress{SessionID: id}
+	} else if progress.LastFile == name {
+		return nil
+	}
+	conf, err := config()
+	if err != nil {
+		return err
+	}
+	store := storage.NewCommandStorage(p.client, &conf)
+	var stored bool
+	if store.TypeName() == "server" && canonicalSessionID(id) {
+		// The file UUID survives a lost acknowledgement and process restart.
+		if p.receipts == nil {
+			p.receipts = storage.NewCommandReceiptStorage(p.client)
+		}
+		_, eventID, _ := strings.Cut(strings.TrimSuffix(name, ".json"), "-")
+		stored, err = p.receipts.Save([]storage.CommandEvent{{Command: cmd, ID: eventID}})
+	} else {
+		result, uploadErr := storage.UploadCommands(p.client, store, []*model.Command{cmd})
+		stored, err = result.Stored > 0, uploadErr
+	}
+	if err != nil || !stored || !canonicalSessionID(id) {
+		return err
+	}
+	progress.Amount++
+	progress.LastFile = name
+	if err := p.spool.write(progressFile(id), envelope{Progress: progress}); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	if g := p.grants[id]; g != nil {
+		// The heartbeat carries live progress. Keep the checkpoint until
+		// flush sees the close, even if the grant goes away mid-flush.
+		p.spool.activeCommands.Store(progressFile(id), true)
+		g.commandAmount.Store(progress.Amount)
+	}
+	p.mu.RUnlock()
+	return nil
+}
+
+func (f *finishRequest) fields() map[string]any {
+	data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd)}
+	if f.CommandAmount != nil {
+		data["command_amount"] = *f.CommandAmount
+	}
+	if f.Recovered {
+		return data
+	}
+	data["is_success"] = f.Connected
+	if f.ConnectionFailed {
+		data["error_reason"] = model.SessionReplayErrConnectFailed
+	}
+	return data
 }
 
 type replayTransfer struct {
@@ -206,12 +274,22 @@ var (
 )
 
 type sessionAck struct {
-	ID        string `json:"id"`
-	HasReplay bool   `json:"has_replay"`
-	Size      *int64 `json:"replay_size"`
-	Finished  bool   `json:"is_finished"`
-	Message   string `json:"msg"`
-	Code      string `json:"code"`
+	ID         string `json:"id"`
+	HasCommand bool   `json:"has_command"`
+	Amount     *int64 `json:"command_amount,omitempty"`
+	HasReplay  bool   `json:"has_replay"`
+	Size       *int64 `json:"replay_size"`
+	Finished   bool   `json:"is_finished"`
+	Message    string `json:"msg"`
+	Code       string `json:"code"`
+}
+
+func (ack sessionAck) confirmsFinish(f *finishRequest) bool {
+	if ack.ID != f.SessionID || !ack.Finished {
+		return false
+	}
+	return f.CommandAmount == nil || ((*f.CommandAmount == 0 || ack.HasCommand) &&
+		(ack.Amount == nil || *ack.Amount >= *f.CommandAmount))
 }
 
 // The SDK convenience methods discard the HTTP status or the Core error
@@ -266,22 +344,47 @@ func (p *CoreProvider) finalizeSession(ctx context.Context, e *envelope, pending
 			e.Lifecycle = nil
 		}
 	}
-	if f := e.Finish; f != nil && (e.Replay == nil || e.Replay.Confirmed) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		data := map[string]any{"date_end": common.ParseUnixTime(f.DateEnd), "is_success": f.Connected, "is_finished": true}
-		ack, err := p.sessionMutation(http.MethodPatch, fmt.Sprintf(service.SessionDetailURL, f.SessionID), data,
-			map[string]string{"is_finished": "false"})
+	return p.finalizeFinish(ctx, e, pending)
+}
+
+func (p *CoreProvider) finalizeFinish(ctx context.Context, e *envelope, pending error) error {
+	f := e.Finish
+	if f == nil || (e.Replay != nil && !e.Replay.Confirmed) {
+		return pending
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	url := fmt.Sprintf(service.SessionDetailURL, f.SessionID)
+	if !f.AmountOnly {
+		data := f.fields()
+		data["is_finished"] = true
+		ack, err := p.sessionMutation(http.MethodPatch, url, data, map[string]string{"is_finished": "false"})
 		if err == errSessionMissing && pending == nil {
 			if err := p.checkMissingSession(ctx, f.SessionID, true); err != nil {
 				return err
 			}
-		} else if err != nil || ack.ID != f.SessionID || !ack.Finished {
+			if f.CommandAmount != nil {
+				// Core already closed this session. Replace the request so the
+				// outbox checkpoints the count-only retry if this PATCH fails.
+				e.Finish = new(*f)
+				e.Finish.AmountOnly = true
+			}
+		} else if err != nil || !ack.confirmsFinish(f) {
 			return errFinalizationDeferred
 		}
-		e.Finish = nil
 	}
+	if e.Finish.AmountOnly {
+		if f.CommandAmount == nil {
+			return errFinalizationDeferred
+		}
+		ack, err := p.sessionMutation(http.MethodPatch, url, map[string]int64{"command_amount": *f.CommandAmount},
+			map[string]string{"is_finished": "true"})
+		if err != nil || !ack.confirmsFinish(f) {
+			return errFinalizationDeferred
+		}
+	}
+	e.Finish = nil
 	return pending
 }
 

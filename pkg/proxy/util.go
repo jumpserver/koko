@@ -26,11 +26,6 @@ type FTPFileStorage interface {
 	Storage
 }
 
-type CommandStorage interface {
-	BulkSave(commands []*model.Command) error
-	StorageType
-}
-
 func GetStorage(conf *model.TerminalConfig) Storage {
 	cfg := conf.ReplayStorage
 	switch cfg.TypeName {
@@ -141,79 +136,6 @@ func NewFTPFileStorage(jmsService *service.JMService, conf *model.TerminalConfig
 		ftpStorage = storage.FTPServerStorage{StorageType: "server", JmsService: jmsService}
 	}
 	return ftpStorage
-}
-
-func NewCommandStorage(jmsService *service.JMService, conf *model.TerminalConfig) CommandStorage {
-	cf := conf.CommandStorage
-	tp := cf.TypeName
-	if tp == "" {
-		tp = "server"
-	}
-	/*
-		{
-		'DOC_TYPE': 'command',
-		  'HOSTS': ['http://172.16.10.122:9200'],
-		  'INDEX': 'jumpserver',
-		  'OTHER': {'IGNORE_VERIFY_CERTS': True, 'IS_INDEX_DATASTREAM': True},
-		  'TYPE': 'es'
-		}
-	*/
-	switch tp {
-	case "es", "elasticsearch":
-		var hosts = cf.Hosts
-		var skipVerify bool
-		var isDataStream bool
-		index := cf.Index
-		docType := cf.DocType
-		if cf.Other != nil {
-			skipVerify = cf.Other.IgnoreVerifyCerts
-			isDataStream = cf.Other.IsIndexDatastream
-		}
-
-		if index == "" {
-			index = "jumpserver"
-		}
-		if docType == "" {
-			docType = "_doc"
-		}
-		return storage.ESCommandStorage{
-			Hosts:              hosts,
-			Index:              index,
-			DocType:            docType,
-			IsDataStream:       isDataStream,
-			InsecureSkipVerify: skipVerify,
-		}
-	case "influxdb":
-		var (
-			serverURL   string
-			authToken   string
-			bucket      string
-			measurement string
-		)
-
-		serverURL = cf.ServerURL
-		authToken = cf.AuthToken
-		bucket = cf.Bucket
-		measurement = cf.Measurement
-
-		if bucket == "" {
-			bucket = "jumpserver"
-		}
-		if measurement == "" {
-			measurement = "commands"
-		}
-		return storage.InfluxdbStorage{
-			ServerURL:   serverURL,
-			AuthToken:   authToken,
-			Bucket:      bucket,
-			Measurement: measurement,
-		}
-
-	case "null":
-		return storage.NewNullStorage()
-	default:
-		return storage.ServerStorage{StorageType: "server", JmsService: jmsService}
-	}
 }
 
 func ParseEndpointRegion(s string) string {

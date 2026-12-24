@@ -16,6 +16,7 @@ func NewSession(s *model.Session, taskFunc TaskFunc) *Session {
 
 type Session struct {
 	*model.Session
+	CommandAmount  func() int64 `json:"-"`
 	handleTaskFunc func(task *model.TerminalTask) error
 }
 

@@ -9,31 +9,116 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
-
-	storage "github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 
 	"github.com/jumpserver/koko/pkg/asciinema"
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/x11"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
+// CommandCount is shared by the interactive and background recorders of one session.
+type CommandCount struct {
+	sessionID  string
+	jmsService *service.JMService
+	mu         sync.Mutex
+	amount     atomic.Int64
+	finished   bool
+}
+
+func NewCommandCount(client *service.JMService, id string) *CommandCount {
+	return &CommandCount{sessionID: id, jmsService: client}
+}
+
+// Amount lets the heartbeat read a snapshot without waiting on a close request.
+func (c *CommandCount) Amount() int64 {
+	return c.amount.Load()
+}
+
+func (c *CommandCount) Finish() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.finished = true
+	_, err := session.Finish(c.jmsService, c.sessionID, c.Amount())
+	return err
+}
+
+func (c *CommandCount) add(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	amount := c.amount.Add(int64(n))
+	if !c.finished {
+		session.SaveCommandAmount(c.sessionID, amount)
+		return
+	}
+	// A background command or a slow final upload can outlive the connection.
+	if err := session.CorrectCommandAmount(c.jmsService, c.sessionID, amount); err != nil {
+		logger.Errorf("Session %s: update command amount failed: %s", c.sessionID, err)
+	}
+}
+
 type CommandRecorder struct {
-	sessionID string
-	storage   CommandStorage
+	*CommandCount
+	storage storage.CommandStorage
 
 	queue  chan *model.Command
 	closed chan struct{}
+	done   chan struct{}
 
-	jmsService     *service.JMService
 	nativeDatabase bool
+}
+
+func (c *CommandCount) NewRecorder(store storage.CommandStorage, nativeDatabase bool) *CommandRecorder {
+	r := &CommandRecorder{
+		CommandCount: c, storage: store, nativeDatabase: nativeDatabase,
+		queue: make(chan *model.Command, 10), closed: make(chan struct{}), done: make(chan struct{}),
+	}
+	go r.record()
+	return r
+}
+
+// RecordOne gives SSH exec the same bounded wait and late correction as a shell.
+func (c *CommandCount) RecordOne(store storage.CommandStorage, cmd *model.Command) {
+	r := c.NewRecorder(store, false)
+	r.Record(cmd)
+	r.End()
+	r.Wait()
+}
+
+func (c *CommandRecorder) Wait() {
+	c.wait(nil, nil)
+}
+
+// Drain any pending parser writes so shutdown can emit the final command.
+func (c *CommandRecorder) wait(userOut, srvOut <-chan []byte) {
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-timeout:
+			logger.Warnf("Session %s: commands still saving at disconnect", c.sessionID)
+			return
+		case _, ok := <-userOut:
+			if !ok {
+				userOut = nil
+			}
+		case _, ok := <-srvOut:
+			if !ok {
+				srvOut = nil
+			}
+		}
+	}
 }
 
 func (c *CommandRecorder) Record(command *model.Command) {
@@ -75,14 +160,17 @@ func (c *CommandRecorder) sendDatabaseAlerts(batches <-chan []*model.Command) {
 func (c *CommandRecorder) record() {
 	logger.Infof("Session %s: Command recorder start", c.sessionID)
 	defer logger.Infof("Session %s: Command recorder close", c.sessionID)
-	cmdList := make([]*model.Command, 0, 10)
+	var cmdList []*model.Command
 	notificationList := make([]*model.Command, 0, 10)
 	var receipts *storage.CommandReceiptStorage
 	var alerts chan []*model.Command
+	// A gateway error can follow a committed write. Retry server uploads with
+	// the same event IDs, including interactive commands and SSH exec.
+	switch c.storage.(type) {
+	case storage.ServerStorage, *storage.ServerStorage:
+		receipts = storage.NewCommandReceiptStorage(c.jmsService)
+	}
 	if c.nativeDatabase {
-		if c.storage.TypeName() == "server" {
-			receipts = storage.NewCommandReceiptStorage(c.jmsService)
-		}
 		// Keep at most two waiting batches behind one in flight. An alert outage
 		// must not stall command storage or create a worker for every batch.
 		alerts = make(chan []*model.Command, 2)
@@ -93,11 +181,14 @@ func (c *CommandRecorder) record() {
 			worker.Wait()
 		}()
 	}
+	defer close(c.done)
 	var events []storage.CommandEvent
+	pending := func() int { return len(events) + len(cmdList) }
 	appendCommand := func(command *model.Command) {
-		cmdList = append(cmdList, command)
 		if receipts != nil {
 			events = append(events, storage.CommandEvent{Command: command, ID: common.UUID()})
+		} else {
+			cmdList = append(cmdList, command)
 		}
 		if canNotifyCommand(command) {
 			notificationList = append(notificationList, command)
@@ -115,7 +206,7 @@ func (c *CommandRecorder) record() {
 			for len(c.queue) > 0 {
 				appendCommand(<-c.queue)
 			}
-			if len(cmdList) == 0 {
+			if pending() == 0 {
 				return
 			}
 		case p, ok := <-c.queue:
@@ -123,11 +214,11 @@ func (c *CommandRecorder) record() {
 				return
 			}
 			appendCommand(p)
-			if len(cmdList) < 5 {
+			if pending() < 5 {
 				continue
 			}
 		case <-tick.C:
-			if len(cmdList) == 0 {
+			if pending() == 0 {
 				continue
 			}
 		}
@@ -146,33 +237,45 @@ func (c *CommandRecorder) record() {
 				logger.Errorf("Session %s: command notify err: %s", c.sessionID, err)
 			}
 		}
+		var stored int
 		var err error
 		if receipts != nil {
-			err = receipts.Save(events)
+			stored, events, err = receipts.SaveBatch(events)
 		} else {
-			err = c.storage.BulkSave(cmdList)
-			if err != nil && c.storage.TypeName() != "server" {
-				logger.Warnf("Session %s: Switch default command storage save.", c.sessionID)
-				err = c.jmsService.PushSessionCommand(cmdList)
+			var result storage.CommandUploadResult
+			result, err = storage.UploadCommands(c.jmsService, c.storage, cmdList)
+			stored = result.Stored
+			if err != nil {
+				cmdList = result.Retry
 			}
 		}
-		if err == nil {
+		if stored > 0 {
+			c.add(stored)
+		}
+		if err != nil {
+			logger.Errorf("Session %s: command bulk save err: %s", c.sessionID, err)
+		}
+		if err == nil || pending() == 0 {
 			cmdList = cmdList[:0]
 			events = events[:0]
 			maxRetry = 0
 			continue
 		}
-		if err != nil {
-			logger.Errorf("Session %s: command bulk save err: %s", c.sessionID, err)
-		}
 
-		if maxRetry > 5 {
-			cmdList = cmdList[1:]
-			if receipts != nil {
-				events = events[1:]
-			}
+		if maxRetry >= 5 {
+			logger.Errorf("Session %s: command upload retry limit reached, dropping %d unconfirmed commands", c.sessionID, pending())
+			cmdList, events = nil, nil
+			maxRetry = 0
+			continue
 		}
 		maxRetry++
+		// Once closed the select above is always ready. Space retries out so
+		// a gateway outage does not cause a burst of identical requests.
+		select {
+		case <-c.closed:
+			time.Sleep(100 * time.Millisecond << (maxRetry - 1))
+		default:
+		}
 	}
 }
 
@@ -315,7 +418,7 @@ func UploadCastReplay(client *service.JMService, backend ReplayStorage, dir stri
 	}
 	size, err := replay.Upload(dir, backend.Upload)
 	if err != nil && backend.TypeName() != "server" {
-		server := storage.ServerStorage{StorageType: "server", JmsService: client}
+		server := recorderstorage.ServerStorage{StorageType: "server", JmsService: client}
 		return replay.Upload(dir, server.Upload)
 	}
 	return size, err
@@ -546,7 +649,7 @@ func (r *FTPFileRecorder) UploadFile(maxRetry int, ftpLogId string) {
 				break
 			}
 			logger.Errorf("Session[%s] using server storage retry upload", info.ftpLog.ID)
-			r.storage = storage.FTPServerStorage{StorageType: "server", JmsService: r.jmsService}
+			r.storage = recorderstorage.FTPServerStorage{StorageType: "server", JmsService: r.jmsService}
 			r.UploadFile(3, info.ftpLog.ID)
 			break
 		}
