@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,7 @@ type binding struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	logger      *zap.Logger
+	requests    atomic.Uint32
 	retries     int
 	onRetry     func(attempt, maxRetries, status int) error
 	outputLimit error // guarded by gateway.mu
@@ -232,8 +234,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out := &responseWriter{ResponseWriter: w}
 	start := time.Now()
 	id := uuid.NewString()
+	logger := b.logger.With(zap.Uint32("request_index", b.requests.Add(1)))
 	defer func() {
-		out.log(b.logger, id, protocol, b.session.model, time.Since(start))
+		out.log(logger, id, protocol, b.session.model, time.Since(start))
 	}()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil {
@@ -249,6 +252,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out.stream = params.Stream
+	if protocol == Responses {
+		body, out.desktop = compactDesktopScreens(body)
+	}
 	converted := false
 	for {
 		if protocol == ChatCompletions && !converted {
@@ -259,7 +265,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			converted = true
 		}
-		fallback := b.forward(ctx, out, body, r.Header, protocol)
+		out.requestBytes = len(body)
+		fallback := b.forward(ctx, out, body, r.Header, protocol, id)
 		if out.errorCode == "" || out.errorCode == model.OutputLimitCode {
 			return // The response has already been delivered. Never replay it.
 		}
@@ -272,12 +279,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		out.log(b.logger, id, protocol, b.session.model, elapsed)
+		out.log(logger, id, protocol, b.session.model, elapsed)
 		if fallback {
 			protocol = ChatCompletions
 		}
 		clear(w.Header())
-		out = &responseWriter{ResponseWriter: w, stream: params.Stream, attempt: attempt}
+		out = &responseWriter{ResponseWriter: w, stream: params.Stream, attempt: attempt, desktop: out.desktop}
 		start = time.Now()
 	}
 }
@@ -303,7 +310,7 @@ func (b *binding) waitRetry(ctx context.Context, attempt, status int) bool {
 }
 
 // forward returns true only when auto detection should try Chat Completions.
-func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, headers http.Header, protocol string) bool {
+func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, headers http.Header, protocol, requestID string) bool {
 	s := b.session
 	path := "/responses"
 	if protocol == ChatCompletions {
@@ -316,6 +323,7 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 	}
 	req.Header.Set("Authorization", "Bearer "+s.key)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Request-Id", requestID)
 	if w.stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
@@ -340,17 +348,18 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 		return false
 	}
 	defer resp.Body.Close()
+	w.upstreamStatus = resp.StatusCode
+	w.upstreamID = upstreamRequestID(resp.Header, s)
 	var failure struct {
-		Error struct {
-			Code    string
-			Type    string
-			Param   string
-			Message string
-		}
+		Error upstreamFailure
 	}
 	if resp.StatusCode != http.StatusOK {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		const limit = 32 << 10
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		truncated := len(data) > limit || readErr != nil
+		data = data[:min(len(data), limit)]
 		_ = json.Unmarshal(data, &failure)
+		w.diagnostics = rejectionFields(data, truncated, failure.Error)
 		if failure.Error.Message == "" {
 			// Some providers use plain text or a top-level "detail" field.
 			failure.Error.Message = string(data)
@@ -367,24 +376,10 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		// Only retain known diagnostics. Provider bodies may echo credentials,
-		// prompts or tool arguments, even in the code and parameter fields.
-		switch param, _, _ := strings.Cut(failure.Error.Param, "["); param {
-		case "input", "messages", "model", "tools", "tool_choice", "reasoning", "previous_response_id":
-			w.errorParam = param
-		}
-		// Compatible providers often mention the field only in the message.
-		// A match is a diagnostic hint, never grounds for replaying a 400.
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-			message := strings.ToLower(failure.Error.Message)
-			for _, hint := range []string{"reasoning_content", "function_call_output", "tool_call_id", "parallel_tool_calls", "tool_calls", "previous_response_id", "encrypted_content"} {
-				if strings.Contains(message, hint) {
-					w.errorHint = hint
-					break
-				}
-			}
-		}
 		w.status, w.errorCode = resp.StatusCode, upstreamErrorCode(failure.Error.Code, failure.Error.Type)
+		if feature := RejectedFeature(resp.StatusCode, failure.Error.Message, failure.Error.Code, failure.Error.Param); feature != "" && w.errorCode != "context_length_exceeded" {
+			w.errorCode = feature
+		}
 		return false
 	}
 	var input io.Reader = resp.Body
@@ -445,6 +440,42 @@ func (b *binding) forward(ctx context.Context, w *responseWriter, body []byte, h
 		}
 	}
 	return false
+}
+
+// Match an explicit refusal of the feature. An HTTP status or the occurrence of
+// a feature name in an unrelated error or request URL provides no such evidence.
+func unsupportedFeature(feature string) *regexp.Regexp {
+	const refusal = `(?:not supported|unsupported|not implemented|not allowed)`
+	return regexp.MustCompile(`(?i)(?:\b(?:does not support|doesn't support|cannot accept|unsupported(?: (?:parameter|value|type|content type))?)[ :]+(?:the )?['"\x60]?` + feature + `(?:$|[\s'"\x60,:;!?)]|\.(?:\s|$))|` + feature + `['"\x60]? (?:is |are )?(?:currently )?` + refusal + `\b)`)
+}
+
+var desktopToolsRefused = unsupportedFeature(`\b(?:(?:custom |function )?tools?|tool calling|function calling)`)
+var desktopImageRefused = unsupportedFeature(`\b(?:input[_ ]images?|image[_ ]inputs?|image_url|images?|vision)`)
+var responsesRefused = unsupportedFeature(`(?:\bresponses (?:api|endpoint)|(?:/v1)?/responses)`)
+var responsesRouteMissing = regexp.MustCompile(`(?i)(?:\bcannot post (?:/v1)?/responses\b|(?:/v1)?/responses['"]? (?:endpoint )?(?:not found|does not exist)|\bunknown (?:endpoint|route)[: ]+['"]?(?:post )?(?:/v1)?/responses\b)`)
+var imageValueRejected = regexp.MustCompile(`(?i)\binvalid (?:value|content type)[: ]+['"\x60]input_image['"\x60]`)
+
+// RejectedFeature preserves only a known capability error when the gateway
+// redacts the provider body. Codex can also report these errors directly.
+func RejectedFeature(status int, text, code, param string) string {
+	switch status {
+	case 0, 400, 404, 405, 415, 422, 501:
+	default:
+		return ""
+	}
+	if code == "unsupported_responses" || responsesRefused.MatchString(text) || responsesRouteMissing.MatchString(text) {
+		return "unsupported_responses"
+	}
+	if status == 404 || status == 405 || status == 501 {
+		return ""
+	}
+	if code == "unsupported_images" || desktopImageRefused.MatchString(text) || imageValueRejected.MatchString(text) || code == "invalid_image" || code == "invalid_image_format" || code == "unsupported_image_media_type" {
+		return "unsupported_images"
+	}
+	if code == "unsupported_tools" || desktopToolsRefused.MatchString(text) || (param == "tools" && (code == "unsupported_parameter" || code == "unknown_parameter")) {
+		return "unsupported_tools"
+	}
+	return ""
 }
 
 func upstreamErrorCode(code, kind string) string {

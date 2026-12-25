@@ -1,0 +1,65 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["frame_id", "action"],
+  "properties": {
+    "frame_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "action": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "x", "y"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["click", "double_click"]},
+            "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "button": {"type": "string", "enum": ["left", "middle", "right"]}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "x", "y", "direction", "steps"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["scroll"]},
+            "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "direction": {"type": "string", "enum": ["up", "down"]},
+            "steps": {"type": "integer", "minimum": 1, "maximum": 10}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "x", "y", "to_x", "to_y"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["drag"]},
+            "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "to_x": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "to_y": {"type": "integer", "minimum": 0, "maximum": 1000}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "keys"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["key"]},
+            "keys": {"type": "array", "minItems": 1, "maxItems": 6, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 32}}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "text"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["type_text"]},
+            "text": {"type": "string", "minLength": 1, "maxLength": 2000}
+          }
+        }
+      ]
+    }
+  }
+}
