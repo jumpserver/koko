@@ -21,6 +21,7 @@ var (
 
 type Config struct {
 	Name                     string `mapstructure:"NAME"`
+	IsolateInstanceData      bool   `mapstructure:"ISOLATE_INSTANCE_DATA"`
 	CoreHost                 string `mapstructure:"CORE_HOST"`
 	BootstrapToken           string `mapstructure:"BOOTSTRAP_TOKEN"`
 	BindHost                 string `mapstructure:"BIND_HOST"`
@@ -152,15 +153,83 @@ var GlobalConfig *Config
 
 func Setup(configPath string) {
 	var conf = getDefaultConfig()
+	defaultName := conf.Name
 	loadConfigFromEnv(&conf)
 	loadConfigFromFile(configPath, &conf)
 	conf.EnsureConfigValid()
+	explicitName := strings.TrimSpace(conf.Name) != "" && conf.Name != defaultName
+	if err := conf.applyInstanceDataIsolation(explicitName); err != nil {
+		log.Fatalf("Configure isolated instance data directory failed: %s", err)
+	}
 	if err := conf.ValidateMCP(); err != nil {
 		log.Fatalf("Invalid MCP capacity configuration: %s", err)
 	}
 	GlobalConfig = &conf
-	log.Printf("Config loaded: name=%q bind=%s ssh_port=%s http_port=%s share_room_type=%s\n",
-		conf.Name, conf.BindHost, conf.SSHPort, conf.HTTPPort, conf.ShareRoomType)
+	log.Printf("Config loaded: name=%q bind=%s ssh_port=%s http_port=%s share_room_type=%s data=%s\n",
+		conf.Name, conf.BindHost, conf.SSHPort, conf.HTTPPort, conf.ShareRoomType, conf.DataFolderPath)
+}
+
+func (c *Config) applyInstanceDataIsolation(useName bool) error {
+	if !c.IsolateInstanceData {
+		return nil
+	}
+	var rawID string
+	if useName {
+		rawID = strings.TrimSpace(c.Name)
+	}
+	if rawID == "" {
+		rawID, _ = os.Hostname()
+	}
+	if strings.TrimSpace(rawID) == "" {
+		rawID = strings.TrimSpace(c.Name)
+	}
+	instanceID := sanitizeInstanceDirName(rawID)
+	if instanceID == "" {
+		return fmt.Errorf("cannot derive valid instance directory name from %q", rawID)
+	}
+	defaultDataDir := filepath.Join(c.RootPath, "data")
+	defaultChenDir := filepath.Join(defaultDataDir, "chen")
+	dataDir := filepath.Join(defaultDataDir, "instances", instanceID)
+	c.DataFolderPath = dataDir
+	c.ReplayFolderPath = filepath.Join(dataDir, "replays")
+	c.FTPFileFolderPath = filepath.Join(dataDir, "ftp_files")
+	c.DrivePath = filepath.Join(dataDir, "drive")
+	c.SessionFolderPath = filepath.Join(dataDir, "sessions")
+	c.LogDirPath = filepath.Join(dataDir, "logs")
+	c.KeyFolderPath = filepath.Join(dataDir, "keys")
+	c.AccessKeyFilePath = filepath.Join(c.KeyFolderPath, ".access_key")
+	c.RecordPath = c.ReplayFolderPath
+	c.FTPFilePath = c.FTPFileFolderPath
+	if c.ChenStateDir == "" || c.ChenStateDir == defaultChenDir {
+		c.ChenStateDir = filepath.Join(dataDir, "chen")
+	}
+	for _, folder := range []string{
+		dataDir, c.ReplayFolderPath, c.FTPFileFolderPath, c.DrivePath,
+		c.SessionFolderPath, c.KeyFolderPath, c.LogDirPath,
+	} {
+		if err := EnsureDirExist(folder); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sanitizeInstanceDirName(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	name := strings.Trim(b.String(), "._-")
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 func getDefaultConfig() Config {
