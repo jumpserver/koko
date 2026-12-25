@@ -32,6 +32,8 @@ type DomainGateway struct {
 	OnlyPeers                []netip.Addr
 	SVNCPassword             *string // Only set for an SVNC desktop, never for a jump host.
 	managedDesktop           bool
+	Confirmation             func(seconds int, viewOnly bool) error
+	Confirmed, ScreenOnly    bool
 	VerifyDestinationHostKey gossh.HostKeyCallback
 	BindHost                 string // Optional local address for clients in the same process namespace.
 
@@ -137,7 +139,13 @@ func (d *DomainGateway) StartContext(ctx context.Context) (err error) {
 		}
 	}()
 	if d.SVNCPassword != nil {
-		d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword)
+		d.Confirmed, d.ScreenOnly, err = confirmSVNC(ctx, sshClient, d.Confirmation)
+		if err != nil {
+			return err
+		}
+		if !d.Confirmed {
+			d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrSVNCDesktop, err)
 		}

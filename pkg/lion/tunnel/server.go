@@ -217,7 +217,14 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 		var stopForwarders func()
 		var forwardErr error
 		if tunnelSession.Protocol == session.TypeSVNC {
-			stopForwarders, forwardErr = forwardSVNC(ctx.Request.Context(), &tunnelSession, &conf, guacdAddr)
+			stopForwarders, forwardErr = forwardSVNCWithStatus(ctx.Request.Context(), &tunnelSession, &conf, guacdAddr, func(seconds int, view bool) error {
+				data, _ := json.Marshal(struct {
+					Seconds  int
+					ViewOnly bool
+				}{seconds, view})
+				event := NewJmsEventInstruction("svnc_confirmation", string(data))
+				return ws.WriteMessage(websocket.TextMessage, []byte(event.String()))
+			})
 		} else {
 			stopForwarders, forwardErr = forwardSession(ctx.Request.Context(), &tunnelSession, &conf)
 		}
