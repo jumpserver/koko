@@ -73,6 +73,7 @@ func (d *domainGateway) Start() (err error) {
 	d.ln, err = net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		_ = d.sshClient.Close()
+		d.sshClient = nil
 		return err
 	}
 	go d.run()
@@ -103,8 +104,14 @@ func (d *domainGateway) Stop() {
 
 func (d *domainGateway) closeOnce() {
 	d.once.Do(func() {
-		_ = d.ln.Close()
-		_ = d.sshClient.Close()
-		logger.Debugf("Domain Gateway %s close listen and gateway ssh client", d.selectedGateway.Name)
+		if d.ln != nil {
+			_ = d.ln.Close()
+		}
+		if d.sshClient != nil {
+			_ = d.sshClient.Close()
+		}
+		if d.selectedGateway != nil {
+			logger.Debugf("Domain Gateway %s close listen and gateway ssh client", d.selectedGateway.Name)
+		}
 	})
 }
