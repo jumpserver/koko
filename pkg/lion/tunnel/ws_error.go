@@ -1,11 +1,14 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
+	"net"
 	"strconv"
 
 	"github.com/jumpserver/koko/pkg/lion/gateway"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
+	"golang.org/x/crypto/ssh"
 )
 
 type JMSGuacamoleError struct {
@@ -34,9 +37,39 @@ func NewJMSGuacamoleError(code int, msg string) JMSGuacamoleError {
 
 func connectionError(err error, fallback JMSGuacamoleError) JMSGuacamoleError {
 	if errors.Is(err, gateway.ErrSVNCAuth) {
-		return NewJMSGuacamoleError(769, "Authentication failure (invalid credentials?)")
+		return NewJMSGuacamoleError(769, "SVNC-2001")
 	}
 	return fallback
+}
+
+// Only SVNC forwards carry a diagnostic identifier. Keep the native status
+// for older clients and never send the underlying SSH error to the browser.
+func svncConnectionError(err error) JMSGuacamoleError {
+	var rejected *ssh.OpenChannelError
+	var network *net.OpError
+	errors.As(err, &network)
+	switch {
+	case errors.Is(err, gateway.ErrSVNCGateway):
+		return NewJMSGuacamoleError(1007, "SVNC-1003")
+	case errors.Is(err, gateway.ErrSVNCHostKey):
+		return NewJMSGuacamoleError(769, "SVNC-2002")
+	case errors.Is(err, gateway.ErrSVNCRFBAuth):
+		return NewJMSGuacamoleError(769, "SVNC-3003")
+	case errors.Is(err, gateway.ErrSVNCAuth):
+		return connectionError(err, ErrAPIFailed)
+	case errors.Is(err, context.DeadlineExceeded), network != nil && network.Timeout():
+		return NewJMSGuacamoleError(514, "SVNC-1002")
+	case errors.Is(err, gateway.ErrSVNCHandshake):
+		return NewJMSGuacamoleError(515, "SVNC-1004")
+	case errors.Is(err, gateway.ErrSVNCLogin):
+		return NewJMSGuacamoleError(520, "SVNC-3002")
+	case errors.Is(err, gateway.ErrSVNCDesktop):
+		return NewJMSGuacamoleError(520, "SVNC-3001")
+	case network != nil && network.Op == "dial", errors.As(err, &rejected):
+		return NewJMSGuacamoleError(519, "SVNC-1001")
+	default:
+		return NewJMSGuacamoleError(515, "SVNC-0000")
+	}
 }
 
 func guacdErrorInstruction(err error) guacd.Instruction {

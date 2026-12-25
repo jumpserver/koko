@@ -70,6 +70,14 @@ func forwardSession(ctx context.Context, sess *session.TunnelSession, conf *guac
 	return stop, nil
 }
 
+func forwardingFailure(sess *session.TunnelSession, err error) (JMSGuacamoleError, string) {
+	if sess.Protocol != session.TypeSVNC {
+		return ErrGatewayFailed, fmt.Sprintf("Start domain gateway err: %+v", err)
+	}
+	ins := svncConnectionError(err)
+	return ins, fmt.Sprintf("Session %s: forwarding failed (%s): %v", sess.ID, ins.msg, err)
+}
+
 type GuacamoleTunnelServer struct {
 	JmsService     *service.JMService
 	Cache          *GuaTunnelCacheManager
@@ -214,8 +222,8 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 			stopForwarders, forwardErr = forwardSession(ctx.Request.Context(), &tunnelSession, &conf)
 		}
 		if err = forwardErr; err != nil {
-			logger.Errorf("Start domain gateway err: %+v", err)
-			errIns := connectionError(err, ErrGatewayFailed)
+			errIns, logMessage := forwardingFailure(&tunnelSession, err)
+			logger.Error(logMessage)
 			_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 			if err = tunnelSession.ConnectedFailedCallback(err); err != nil {
 				logger.Errorf("Update session connect status failed %+v", err)

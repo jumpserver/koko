@@ -1,8 +1,10 @@
 package tunnel
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"testing"
 
 	"github.com/jumpserver/koko/pkg/lion/gateway"
@@ -16,6 +18,28 @@ func TestSVNCConnectionError(t *testing.T) {
 		}
 		if got := connectionError(io.EOF, fallback); got != fallback {
 			t.Fatalf("expected %v, got %v", fallback, got)
+		}
+	}
+}
+
+func TestSVNCForwardErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&net.OpError{Op: "dial", Err: io.EOF}, "SVNC-1001"},
+		{context.DeadlineExceeded, "SVNC-1002"},
+		{fmt.Errorf("%w: %w", gateway.ErrSVNCGateway, gateway.ErrSVNCAuth), "SVNC-1003"},
+		{gateway.ErrSVNCHandshake, "SVNC-1004"},
+		{gateway.ErrSVNCAuth, "SVNC-2001"},
+		{gateway.ErrSVNCHostKey, "SVNC-2002"},
+		{gateway.ErrSVNCDesktop, "SVNC-3001"},
+		{fmt.Errorf("%w: %w", gateway.ErrSVNCDesktop, gateway.ErrSVNCLogin), "SVNC-3002"},
+		{gateway.ErrSVNCRFBAuth, "SVNC-3003"},
+		{io.EOF, "SVNC-0000"},
+	} {
+		if got := svncConnectionError(fmt.Errorf("private target: %w", tc.err)); got.msg != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.err, got.msg, tc.want)
 		}
 	}
 }
