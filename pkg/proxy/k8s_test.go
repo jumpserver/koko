@@ -35,6 +35,62 @@ type testSSHGateway struct {
 	closeFn    func()
 }
 
+func handleTestSSHChannel(newChan gossh.NewChannel) {
+	if newChan.ChannelType() != "direct-tcpip" {
+		_ = newChan.Reject(gossh.UnknownChannelType, "unsupported")
+		return
+	}
+	var payload directTCPIPPayload
+	if err := gossh.Unmarshal(newChan.ExtraData(), &payload); err != nil {
+		_ = newChan.Reject(gossh.ConnectionFailed, err.Error())
+		return
+	}
+	targetAddr := net.JoinHostPort(payload.DestAddr, strconv.Itoa(int(payload.DestPort)))
+	targetConn, dialErr := net.DialTimeout("tcp", targetAddr, 2*time.Second)
+	if dialErr != nil {
+		_ = newChan.Reject(gossh.ConnectionFailed, dialErr.Error())
+		return
+	}
+	ch, chReqs, acceptChErr := newChan.Accept()
+	if acceptChErr != nil {
+		_ = targetConn.Close()
+		return
+	}
+	go gossh.DiscardRequests(chReqs)
+	go func() {
+		defer ch.Close()
+		defer targetConn.Close()
+		done := make(chan struct{}, 2)
+		go func() {
+			_, _ = io.Copy(targetConn, ch)
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = io.Copy(ch, targetConn)
+			done <- struct{}{}
+		}()
+		<-done
+	}()
+}
+
+func handleTestSSHConn(c net.Conn, sshCfg *gossh.ServerConfig, connClosed chan<- struct{}) {
+	defer func() {
+		connClosed <- struct{}{}
+	}()
+	serverConn, chans, reqs, handshakeErr := gossh.NewServerConn(c, sshCfg)
+	if handshakeErr != nil {
+		_ = c.Close()
+		return
+	}
+	go gossh.DiscardRequests(reqs)
+	go func() {
+		for newChan := range chans {
+			handleTestSSHChannel(newChan)
+		}
+	}()
+	_ = serverConn.Wait()
+}
+
 func startTestSSHGateway(t *testing.T, username, password string) *testSSHGateway {
 	t.Helper()
 
@@ -75,55 +131,7 @@ func startTestSSHGateway(t *testing.T, username, password string) *testSSHGatewa
 			wg.Add(1)
 			go func(c net.Conn) {
 				defer wg.Done()
-				defer func() {
-					connClosed <- struct{}{}
-				}()
-				serverConn, chans, reqs, handshakeErr := gossh.NewServerConn(c, sshCfg)
-				if handshakeErr != nil {
-					_ = c.Close()
-					return
-				}
-				go gossh.DiscardRequests(reqs)
-				go func() {
-					for newChan := range chans {
-						if newChan.ChannelType() != "direct-tcpip" {
-							_ = newChan.Reject(gossh.UnknownChannelType, "unsupported")
-							continue
-						}
-						var payload directTCPIPPayload
-						if err := gossh.Unmarshal(newChan.ExtraData(), &payload); err != nil {
-							_ = newChan.Reject(gossh.ConnectionFailed, err.Error())
-							continue
-						}
-						targetAddr := net.JoinHostPort(payload.DestAddr, strconv.Itoa(int(payload.DestPort)))
-						targetConn, dialErr := net.DialTimeout("tcp", targetAddr, 2*time.Second)
-						if dialErr != nil {
-							_ = newChan.Reject(gossh.ConnectionFailed, dialErr.Error())
-							continue
-						}
-						ch, chReqs, acceptChErr := newChan.Accept()
-						if acceptChErr != nil {
-							_ = targetConn.Close()
-							continue
-						}
-						go gossh.DiscardRequests(chReqs)
-						go func() {
-							defer ch.Close()
-							defer targetConn.Close()
-							done := make(chan struct{}, 2)
-							go func() {
-								_, _ = io.Copy(targetConn, ch)
-								done <- struct{}{}
-							}()
-							go func() {
-								_, _ = io.Copy(ch, targetConn)
-								done <- struct{}{}
-							}()
-							<-done
-						}()
-					}
-				}()
-				_ = serverConn.Wait()
+				handleTestSSHConn(c, sshCfg, connClosed)
 			}(rawConn)
 		}
 	}()
@@ -189,7 +197,7 @@ func TestKubernetesClientInitAndCloseCleanup(t *testing.T) {
 	gw := startTestSSHGateway(t, "gwuser", "gwpass")
 	defer gw.closeFn()
 
-	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":true}}`))
@@ -368,5 +376,25 @@ func TestExtractNamespaceFromSATokenTrimsWhitespace(t *testing.T) {
 	}
 	if ns != "prod-ns" {
 		t.Fatalf("expected trimmed namespace %q, got %q", "prod-ns", ns)
+	}
+}
+
+func TestResolveKubectlBinaryPrefersTrustedPath(t *testing.T) {
+	dir := t.TempDir()
+	fakeKubectl := dir + "/kubectl"
+	if err := os.WriteFile(fakeKubectl, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write fake kubectl: %v", err)
+	}
+
+	origPaths := trustedKubectlPaths
+	trustedKubectlPaths = []string{dir + "/missing", fakeKubectl}
+	t.Cleanup(func() { trustedKubectlPaths = origPaths })
+
+	got, err := resolveKubectlBinary()
+	if err != nil {
+		t.Fatalf("resolveKubectlBinary failed: %v", err)
+	}
+	if got != fakeKubectl {
+		t.Fatalf("expected %q, got %q", fakeKubectl, got)
 	}
 }

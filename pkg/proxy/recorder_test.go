@@ -432,110 +432,124 @@ func TestFTPFileRecorderNilStorageIsSafe(t *testing.T) {
 	}
 }
 
-func TestFTPFileRecorderGuardsNilServiceAndInvalidIDs(t *testing.T) {
+func withTempFTPFolder(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
 	cfg := config.GetConf()
-	cfg.FTPFileFolderPath = t.TempDir()
+	cfg.FTPFileFolderPath = dir
 	previous := config.GlobalConfig
 	config.GlobalConfig = &cfg
 	t.Cleanup(func() { config.GlobalConfig = previous })
+	return dir
+}
 
-	t.Run("nil jmsService does not panic on upload success or fallback", func(t *testing.T) {
-		primary := &stubProxyFTPStorage{typeName: "s3", failIDs: map[string]bool{"nil-fail": true}}
-		recorder := NewFTPFileRecord(nil, primary, 1024*1024)
-		for _, id := range []string{"nil-ok", "nil-fail"} {
-			info, err := recorder.CreateFTPFileInfo(&model.FTPLog{
-				ID:        id,
-				DateStart: sdkcommon.NewUTCTime(time.Now()),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			absPath := info.absFilePath
-			_ = info.WriteFromReader(strings.NewReader("payload"))
-			_ = info.Close()
-			recorder.UploadFile(0, id)
-			if id == "nil-ok" {
-				if _, err := os.Stat(absPath); !os.IsNotExist(err) {
-					t.Fatalf("expected uploaded local file to be removed, stat err=%v", err)
-				}
-			} else {
-				if _, err := os.Stat(absPath); err != nil {
-					t.Fatalf("expected failed upload local file to be retained for recovery, stat err=%v", err)
-				}
-			}
+func waitForFTPMapRemoval(t *testing.T, recorder *FTPFileRecorder, id string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if recorder.getFTPFile(id) == nil {
+			return
 		}
-	})
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected ftpLogMap entry %q to be cleared", id)
+}
 
-	t.Run("rejects path traversal FTP file IDs", func(t *testing.T) {
-		recorder := NewFTPFileRecord(nil, &stubProxyFTPStorage{typeName: "s3"}, 1024)
-		for _, badID := range []string{"", ".", "..", "../escape", "sub/id", "..\\escape", "bad\x00id"} {
-			if _, err := recorder.CreateFTPFileInfo(&model.FTPLog{
-				ID:        badID,
-				DateStart: sdkcommon.NewUTCTime(time.Now()),
-			}); err == nil {
-				t.Fatalf("expected error for invalid FTP file ID %q", badID)
-			}
-		}
-	})
+func TestFTPFileRecorderNilServiceUploadAndFallback(t *testing.T) {
+	withTempFTPFolder(t)
+	primary := &stubProxyFTPStorage{typeName: "s3", failIDs: map[string]bool{"nil-fail": true}}
+	recorder := NewFTPFileRecord(nil, primary, 1024*1024)
 
-	t.Run("Record reader error discards file without uploading", func(t *testing.T) {
-		primary := &stubProxyFTPStorage{typeName: "s3"}
-		recorder := NewFTPFileRecord(nil, primary, 1024*1024)
-		ftpLog := &model.FTPLog{
-			ID:        "reader-err-id",
+	for _, tc := range []struct {
+		id            string
+		expectRemoved bool
+	}{
+		{id: "nil-ok", expectRemoved: true},
+		{id: "nil-fail", expectRemoved: false},
+	} {
+		info, err := recorder.CreateFTPFileInfo(&model.FTPLog{
+			ID:        tc.id,
 			DateStart: sdkcommon.NewUTCTime(time.Now()),
-		}
-		errReader := failingReader{err: errors.New("broken stream")}
-		if err := recorder.Record(ftpLog, errReader); err == nil {
-			t.Fatal("expected Record to return reader error")
-		}
-		if primary.uploads.Load() != 0 {
-			t.Fatalf("expected zero uploads on reader error, got %d", primary.uploads.Load())
-		}
-		if recorder.getFTPFile(ftpLog.ID) != nil {
-			t.Fatal("expected ftpLogMap entry to be removed on reader error")
-		}
-	})
-
-	t.Run("DiscardFTPFile during in-flight failing upload removes local file", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		blockingStore := &blockingFailingProxyFTPStorage{started: started, release: release}
-		recorder := NewFTPFileRecord(nil, blockingStore, 1024*1024)
-		ftpLog := &model.FTPLog{
-			ID:        "finish-then-discard",
-			DateStart: sdkcommon.NewUTCTime(time.Now()),
-		}
-		info, err := recorder.CreateFTPFileInfo(ftpLog)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		absPath := info.absFilePath
-		_ = info.WriteFromReader(strings.NewReader("partial-data"))
+		_ = info.WriteFromReader(strings.NewReader("payload"))
+		_ = info.Close()
+		recorder.UploadFile(0, tc.id)
+		_, statErr := os.Stat(absPath)
+		if tc.expectRemoved && !os.IsNotExist(statErr) {
+			t.Fatalf("expected uploaded local file to be removed, stat err=%v", statErr)
+		}
+		if !tc.expectRemoved && statErr != nil {
+			t.Fatalf("expected failed upload local file to be retained for recovery, stat err=%v", statErr)
+		}
+	}
+}
 
-		recorder.FinishFTPFile(ftpLog.ID)
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("upload did not start")
+func TestFTPFileRecorderRejectsInvalidIDs(t *testing.T) {
+	withTempFTPFolder(t)
+	recorder := NewFTPFileRecord(nil, &stubProxyFTPStorage{typeName: "s3"}, 1024)
+	for _, badID := range []string{"", ".", "..", "../escape", "sub/id", "..\\escape", "bad\x00id"} {
+		if _, err := recorder.CreateFTPFileInfo(&model.FTPLog{
+			ID:        badID,
+			DateStart: sdkcommon.NewUTCTime(time.Now()),
+		}); err == nil {
+			t.Fatalf("expected error for invalid FTP file ID %q", badID)
 		}
-		recorder.DiscardFTPFile(ftpLog.ID)
-		close(release)
+	}
+}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if recorder.getFTPFile(ftpLog.ID) == nil {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if recorder.getFTPFile(ftpLog.ID) != nil {
-			t.Fatal("expected ftpLogMap entry to be cleared after upload exit")
-		}
-		if _, err := os.Stat(absPath); !os.IsNotExist(err) {
-			t.Fatalf("expected discarded local file to be removed, stat err=%v", err)
-		}
-	})
+func TestFTPFileRecorderRecordErrorDiscardsWithoutUploading(t *testing.T) {
+	withTempFTPFolder(t)
+	primary := &stubProxyFTPStorage{typeName: "s3"}
+	recorder := NewFTPFileRecord(nil, primary, 1024*1024)
+	ftpLog := &model.FTPLog{
+		ID:        "reader-err-id",
+		DateStart: sdkcommon.NewUTCTime(time.Now()),
+	}
+	if err := recorder.Record(ftpLog, failingReader{err: errors.New("broken stream")}); err == nil {
+		t.Fatal("expected Record to return reader error")
+	}
+	if primary.uploads.Load() != 0 {
+		t.Fatalf("expected zero uploads on reader error, got %d", primary.uploads.Load())
+	}
+	if recorder.getFTPFile(ftpLog.ID) != nil {
+		t.Fatal("expected ftpLogMap entry to be removed on reader error")
+	}
+}
+
+func TestFTPFileRecorderDiscardDuringInFlightFailingUploadRemovesFile(t *testing.T) {
+	withTempFTPFolder(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blockingStore := &blockingFailingProxyFTPStorage{started: started, release: release}
+	recorder := NewFTPFileRecord(nil, blockingStore, 1024*1024)
+	ftpLog := &model.FTPLog{
+		ID:        "finish-then-discard",
+		DateStart: sdkcommon.NewUTCTime(time.Now()),
+	}
+	info, err := recorder.CreateFTPFileInfo(ftpLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absPath := info.absFilePath
+	_ = info.WriteFromReader(strings.NewReader("partial-data"))
+
+	recorder.FinishFTPFile(ftpLog.ID)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not start")
+	}
+	recorder.DiscardFTPFile(ftpLog.ID)
+	close(release)
+
+	waitForFTPMapRemoval(t, recorder, ftpLog.ID)
+	if _, err := os.Stat(absPath); !os.IsNotExist(err) {
+		t.Fatalf("expected discarded local file to be removed, stat err=%v", err)
+	}
 }
 
 type failingReader struct {

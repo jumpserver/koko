@@ -112,89 +112,90 @@ func TestLionFTPFileRecorderUsesLionPathAndFallbackPreservesPrimary(t *testing.T
 	}
 }
 
-func TestLionFTPFileRecorderConcurrentRecordWriteAndRemoveFtpLog(t *testing.T) {
-	lionDir := t.TempDir()
+func withTempLionFTPPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
 	cfg := config.GetConf()
-	cfg.FTPFilePath = lionDir
+	cfg.FTPFilePath = dir
 	previous := config.GlobalConfig
 	config.GlobalConfig = &cfg
 	t.Cleanup(func() { config.GlobalConfig = previous })
+	return dir
+}
 
-	t.Run("RemoveFtpLog cleans up after in-flight failing upload", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		recorder := NewFTPFileRecord(nil, &blockingLionFTPStorage{started: started, release: release}, 1024*1024)
-		ftpLog := &model.FTPLog{ID: "lion-inflight", DateStart: common.NewUTCTime(time.Now())}
-		if err := recorder.RecordWrite(ftpLog, []byte("partial")); err != nil {
-			t.Fatal(err)
+func dirHasFiles(dir string) bool {
+	found := false
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			found = true
 		}
-		recorder.FinishFTPFile(ftpLog.ID)
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatal("upload did not start")
-		}
-		recorder.RemoveFtpLog(ftpLog.ID)
-		close(release)
-
-		expectedPath := filepath.Join(lionDir, ftpLog.DateStart.UTC().Format("2006-01-02"), ftpLog.ID)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(expectedPath); os.IsNotExist(err) {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("expected removed local file %s to be deleted", expectedPath)
+		return nil
 	})
+	return found
+}
 
-	t.Run("concurrent RecordWrite, RemoveFtpLog, and FinishFTPFile leave no leftover files", func(t *testing.T) {
-		subDir := t.TempDir()
-		subCfg := config.GetConf()
-		subCfg.FTPFilePath = subDir
-		prevSub := config.GlobalConfig
-		config.GlobalConfig = &subCfg
-		t.Cleanup(func() { config.GlobalConfig = prevSub })
+func TestLionFTPFileRecorderRemoveFtpLogCleansUpInFlightUpload(t *testing.T) {
+	lionDir := withTempLionFTPPath(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	recorder := NewFTPFileRecord(nil, &blockingLionFTPStorage{started: started, release: release}, 1024*1024)
+	ftpLog := &model.FTPLog{ID: "lion-inflight", DateStart: common.NewUTCTime(time.Now())}
+	if err := recorder.RecordWrite(ftpLog, []byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	recorder.FinishFTPFile(ftpLog.ID)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not start")
+	}
+	recorder.RemoveFtpLog(ftpLog.ID)
+	close(release)
 
-		recorder := NewFTPFileRecord(nil, &stubLionFTPStorage{typeName: "s3"}, 1024*1024)
-		ftpLog := &model.FTPLog{ID: "lion-concurrent", DateStart: common.NewUTCTime(time.Now())}
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_ = recorder.RecordWrite(ftpLog, []byte("chunk"))
-			}()
+	expectedPath := filepath.Join(lionDir, ftpLog.DateStart.UTC().Format("2006-01-02"), ftpLog.ID)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(expectedPath); os.IsNotExist(err) {
+			return
 		}
-		for range 2 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				recorder.FinishFTPFile(ftpLog.ID)
-			}()
-		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected removed local file %s to be deleted", expectedPath)
+}
+
+func TestLionFTPFileRecorderConcurrentLifecycleLeavesNoLeftoverFiles(t *testing.T) {
+	subDir := withTempLionFTPPath(t)
+	recorder := NewFTPFileRecord(nil, &stubLionFTPStorage{typeName: "s3"}, 1024*1024)
+	ftpLog := &model.FTPLog{ID: "lion-concurrent", DateStart: common.NewUTCTime(time.Now())}
+	var wg sync.WaitGroup
+	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			recorder.RemoveFtpLog(ftpLog.ID)
+			_ = recorder.RecordWrite(ftpLog, []byte("chunk"))
 		}()
-		wg.Wait()
-		recorder.FinishFTPFile(ftpLog.ID)
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recorder.FinishFTPFile(ftpLog.ID)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		recorder.RemoveFtpLog(ftpLog.ID)
+	}()
+	wg.Wait()
+	recorder.FinishFTPFile(ftpLog.ID)
 
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			var leftover []string
-			_ = filepath.Walk(subDir, func(p string, info os.FileInfo, err error) error {
-				if err == nil && !info.IsDir() {
-					leftover = append(leftover, p)
-				}
-				return nil
-			})
-			if len(leftover) == 0 {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !dirHasFiles(subDir) {
+			return
 		}
-		t.Fatal("expected no orphaned local FTP files after concurrent lifecycle")
-	})
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected no orphaned local FTP files after concurrent lifecycle")
 }
