@@ -20,6 +20,10 @@ import (
 )
 
 func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.Configuration, guacdAddr string) (func(), error) {
+	return forwardSVNCWithStatus(ctx, sess, conf, guacdAddr, nil)
+}
+
+func forwardSVNCWithStatus(ctx context.Context, sess *session.TunnelSession, conf *guacd.Configuration, guacdAddr string, status func(int, bool) error) (func(), error) {
 	settings := sess.SVNC
 	sshPort := sess.Asset.ProtocolPort(session.TypeSVNC)
 	if settings == nil || settings.SSHUsername != "vncuser" || len(settings.VNCPassword) != 8 || sess.Account == nil || sess.Account.Username != settings.SSHUsername || sess.Account.Secret == "" || sshPort < 1 || sshPort > 65535 || settings.VNCPort < 1 || settings.VNCPort > 65535 {
@@ -63,8 +67,8 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	vncPassword := settings.VNCPassword
 	conf.SetParameter(guacd.VNCPassword, vncPassword)
 	desktop := &gateway.DomainGateway{
-		SVNCPassword: &vncPassword,
-		BindHost:     bindHost, OnlyPeers: peers, SelectedGateway: sess.Gateway, VerifyDestinationHostKey: verify,
+		SVNCPassword: &vncPassword, Confirmation: status,
+		BindHost: bindHost, OnlyPeers: peers, SelectedGateway: sess.Gateway, VerifyDestinationHostKey: verify,
 		DstAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(settings.VNCPort)),
 		Destination: &model.Gateway{
 			Name: sess.Asset.Name, Address: sess.Asset.Address,
@@ -80,6 +84,13 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	addr := desktop.GetListenAddr()
 	conf.SetParameter(guacd.Hostname, addr.IP.String())
 	conf.SetParameter(guacd.Port, strconv.Itoa(addr.Port))
+	if desktop.ScreenOnly {
+		for _, key := range []string{guacd.VNCReadOnly, guacd.DisableCopy, guacd.DisablePaste} {
+			conf.SetParameter(key, "true")
+		}
+		conf.SetParameter(guacd.EnableSftp, "false")
+		return desktop.Stop, nil
+	}
 	action := sess.ActionPerm
 	if !action.EnableDownload && !action.EnableUpload {
 		return desktop.Stop, nil
@@ -91,6 +102,14 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 
 	// guacd owns a second authenticated SSH session for file transfer. Across a
 	// domain gateway only the outer gateway forwards this connection to the Agent.
+	password := sess.Account.Secret
+	if desktop.Confirmed {
+		password, err = desktop.FileTicket(ctx)
+		if err != nil {
+			logger.Warnf("Session %s: file authorization unavailable", sess.ID)
+			return desktop.Stop, nil
+		}
+	}
 	sftpHost, sftpPort := sess.Asset.Address, sshPort
 	stop := desktop.Stop
 	if sess.Gateway != nil {
@@ -112,7 +131,7 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 	conf.SetParameter(guacd.SftpPort, strconv.Itoa(sftpPort))
 	conf.SetParameter(guacd.SftpHostKey, fmt.Sprintf("[%s]:%d %s", sftpHost, sftpPort, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey)))))
 	conf.SetParameter(guacd.SftpUsername, settings.SSHUsername)
-	conf.SetParameter(guacd.SftpPassword, sess.Account.Secret)
+	conf.SetParameter(guacd.SftpPassword, password)
 	conf.SetParameter(guacd.SftpRootDirectory, "/")
 	conf.SetParameter(guacd.SftpDisableDownload, session.ConvertBoolToString(!action.EnableDownload))
 	conf.SetParameter(guacd.SftpDisableUpload, session.ConvertBoolToString(!action.EnableUpload))
