@@ -201,11 +201,9 @@ var (
 	kubectlGetPodsAllArgs    = []string{"get", "pods", "--all-namespaces", "-o", kubectlPodsCustomColumns, kubectlNoHeadersFlag}
 	kubectlCurrentNSArgs     = []string{"config", "view", "--minify", "-o", "jsonpath={..namespace}"}
 
-	trustedKubectlPaths = []string{
-		"/opt/koko/bin/kubectl",
-		"/usr/local/bin/kubectl",
-		"/usr/bin/kubectl",
-		"/bin/kubectl",
+	isExecutableFile = func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0
 	}
 )
 
@@ -213,14 +211,23 @@ func kubectlGetPodsInNSArgs(ns string) []string {
 	return []string{"get", "pods", "-n", ns, "-o", kubectlPodsCustomColumns, kubectlNoHeadersFlag}
 }
 
-func resolveKubectlBinary() (string, error) {
-	for _, candidate := range trustedKubectlPaths {
-		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
-			return candidate, nil
-		}
+func newKubectlCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	switch {
+	case isExecutableFile("/opt/koko/bin/kubectl"):
+		return exec.CommandContext(ctx, "/opt/koko/bin/kubectl", args...), nil
+	case isExecutableFile("/usr/local/bin/kubectl"):
+		return exec.CommandContext(ctx, "/usr/local/bin/kubectl", args...), nil
+	case isExecutableFile("/usr/bin/kubectl"):
+		return exec.CommandContext(ctx, "/usr/bin/kubectl", args...), nil
+	case isExecutableFile("/bin/kubectl"):
+		return exec.CommandContext(ctx, "/bin/kubectl", args...), nil
+	case isExecutableFile("/snap/bin/kubectl"):
+		return exec.CommandContext(ctx, "/snap/bin/kubectl", args...), nil
+	case isExecutableFile("/opt/homebrew/bin/kubectl"):
+		return exec.CommandContext(ctx, "/opt/homebrew/bin/kubectl", args...), nil
+	default:
+		return nil, errors.New("kubectl binary not found in trusted paths")
 	}
-	return exec.LookPath("kubectl")
 }
 
 func (kc *KubernetesClient) GetTreeData() (string, error) {
@@ -487,14 +494,13 @@ func extractNamespaceFromSAToken(token string) (string, error) {
 }
 
 func runKubectl(parentCtx context.Context, env []string, args ...string) (string, error) {
-	binary, err := resolveKubectlBinary()
-	if err != nil {
-		return "", fmt.Errorf("resolve kubectl binary failed: %w", err)
-	}
 	ctx, cancel := context.WithTimeout(parentCtx, defaultK8sCmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd, err := newKubectlCommand(ctx, args...)
+	if err != nil {
+		return "", fmt.Errorf("resolve kubectl binary failed: %w", err)
+	}
 	cmd.Env = env
 
 	var stdout, stderr bytes.Buffer

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -379,22 +380,34 @@ func TestExtractNamespaceFromSATokenTrimsWhitespace(t *testing.T) {
 	}
 }
 
-func TestResolveKubectlBinaryPrefersTrustedPath(t *testing.T) {
-	dir := t.TempDir()
-	fakeKubectl := dir + "/kubectl"
-	if err := os.WriteFile(fakeKubectl, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatalf("write fake kubectl: %v", err)
+func TestNewKubectlCommandSelectsTrustedPath(t *testing.T) {
+	origCheck := isExecutableFile
+	t.Cleanup(func() { isExecutableFile = origCheck })
+
+	isExecutableFile = func(path string) bool {
+		return path == "/usr/local/bin/kubectl"
 	}
-
-	origPaths := trustedKubectlPaths
-	trustedKubectlPaths = []string{dir + "/missing", fakeKubectl}
-	t.Cleanup(func() { trustedKubectlPaths = origPaths })
-
-	got, err := resolveKubectlBinary()
+	cmd, err := newKubectlCommand(context.Background(), "version")
 	if err != nil {
-		t.Fatalf("resolveKubectlBinary failed: %v", err)
+		t.Fatalf("newKubectlCommand failed: %v", err)
 	}
-	if got != fakeKubectl {
-		t.Fatalf("expected %q, got %q", fakeKubectl, got)
+	if cmd.Path != "/usr/local/bin/kubectl" {
+		t.Fatalf("expected /usr/local/bin/kubectl, got %q", cmd.Path)
+	}
+
+	isExecutableFile = func(string) bool { return false }
+	if _, err := newKubectlCommand(context.Background(), "version"); err == nil {
+		t.Fatal("expected error when kubectl is missing from trusted paths")
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	if !origCheck(exePath) {
+		t.Fatalf("expected test executable %q to be detected as executable", exePath)
+	}
+	if origCheck(t.TempDir()) {
+		t.Fatal("expected directory not to be detected as executable")
 	}
 }
