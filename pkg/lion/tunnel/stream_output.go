@@ -18,7 +18,7 @@ import (
 type OutputStreamInterceptingFilter struct {
 	sync.Mutex
 	tunnel           *Connection
-	streams          map[string]OutStreamResource
+	streams          map[string]*OutStreamResource
 	acknowledgeBlobs bool
 }
 
@@ -61,7 +61,10 @@ func (filter *OutputStreamInterceptingFilter) handleBlob(unfilteredInstruction *
 		return unfilteredInstruction
 	}
 	index := args[0]
-	if stream, ok := filter.streams[index]; ok {
+	filter.Lock()
+	stream, ok := filter.streams[index]
+	filter.Unlock()
+	if ok {
 		// Decode blob
 		data := args[1]
 		blob, err := base64.StdEncoding.DecodeString(data)
@@ -70,9 +73,15 @@ func (filter *OutputStreamInterceptingFilter) handleBlob(unfilteredInstruction *
 			return nil
 		}
 
+		stream.mu.Lock()
+		if stream.closed {
+			stream.mu.Unlock()
+			return nil
+		}
 		_, err = stream.writer.Write(blob)
 		if err != nil {
 			stream.err = err
+			stream.mu.Unlock()
 			logger.Errorf("OutputStream filter stream %s write err: %+v", stream.streamIndex, err)
 			if err = filter.sendAck(index, "FAIL", guacd.StatusServerError); err != nil {
 				logger.Errorf("OutputStream filter sendAck err: %+v", err)
@@ -82,6 +91,7 @@ func (filter *OutputStreamInterceptingFilter) handleBlob(unfilteredInstruction *
 		if err1 := stream.recorder.RecordWrite(stream.ftpLog, blob); err1 != nil {
 			logger.Errorf("OutputStream filter stream %s record write err: %+v", stream.streamIndex, err1)
 		}
+		stream.mu.Unlock()
 		if !filter.acknowledgeBlobs {
 			filter.acknowledgeBlobs = true
 			ins := guacd.NewInstruction(guacd.InstructionStreamingBlob, index, "")
@@ -135,21 +145,22 @@ func (filter *OutputStreamInterceptingFilter) sendAck(index, msg string, status 
 
 func (filter *OutputStreamInterceptingFilter) closeInterceptedStream(index string) {
 	filter.Lock()
-	defer filter.Unlock()
-	if outStream, ok := filter.streams[index]; ok {
-		close(outStream.done)
-	}
+	outStream, ok := filter.streams[index]
 	delete(filter.streams, index)
+	filter.Unlock()
+	if ok && outStream != nil {
+		outStream.close()
+	}
 }
 
-func (filter *OutputStreamInterceptingFilter) addOutStream(out OutStreamResource) {
+func (filter *OutputStreamInterceptingFilter) addOutStream(out *OutStreamResource) {
 	filter.Lock()
 	defer filter.Unlock()
 	err := filter.sendAck(out.streamIndex, "OK", guacd.StatusSuccess)
 	if err != nil {
 		logger.Errorf("OutputStream filter sendAck index %s err: %+v", out.streamIndex, err)
 		out.err = err
-		close(out.done)
+		out.close()
 		return
 	}
 	filter.streams[out.streamIndex] = out
@@ -158,6 +169,8 @@ func (filter *OutputStreamInterceptingFilter) addOutStream(out OutStreamResource
 // 下载文件的对象
 
 type OutStreamResource struct {
+	mu          sync.Mutex
+	closed      bool
 	streamIndex string
 	mediaType   string // application/octet-stream
 	writer      http.ResponseWriter
@@ -167,6 +180,15 @@ type OutStreamResource struct {
 
 	ftpLog   *model.FTPLog
 	recorder *proxy.FTPFileRecorder
+}
+
+func (r *OutStreamResource) close() {
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		close(r.done)
+	}
+	r.mu.Unlock()
 }
 
 func (r *OutStreamResource) Wait() error {

@@ -283,7 +283,7 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 	outFilter := OutputStreamInterceptingFilter{
 		acknowledgeBlobs: true,
 		tunnel:           &conn,
-		streams:          map[string]OutStreamResource{},
+		streams:          map[string]*OutStreamResource{},
 	}
 	inputFilter := InputStreamInterceptingFilter{
 		write:    conn.WriteTunnelMessage,
@@ -361,7 +361,7 @@ func (g *GuacamoleTunnelServer) DownloadFile(ctx *gin.Context) {
 			Session:    tun.Sess.ID,
 		}
 		ctx.Writer.Header().Set("content-disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
-		out := OutStreamResource{
+		out := &OutStreamResource{
 			streamIndex: index,
 			mediaType:   "",
 			writer:      ctx.Writer,
@@ -372,6 +372,7 @@ func (g *GuacamoleTunnelServer) DownloadFile(ctx *gin.Context) {
 		}
 		tun.outputFilter.addOutStream(out)
 		if err := out.Wait(); err != nil {
+			tun.outputFilter.closeInterceptedStream(index)
 			logger.Errorf("Session[%s] download file %s err: %s", tun, filename, err)
 			ctx.JSON(http.StatusBadRequest, ErrorResponse(err))
 			g.SessionService.AuditFileOperation(fileLog)
