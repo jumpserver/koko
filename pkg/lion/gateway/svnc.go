@@ -30,7 +30,7 @@ func prepareManagedDesktop(parent context.Context, client *ssh.Client, password 
 		return false, err
 	}
 	if string(account) != managedAccount {
-		return false, errors.New("SVNC Agent offered an unexpected managed account")
+		return false, fmt.Errorf("%w: SVNC Agent offered an unexpected managed account", ErrSVNCLogin)
 	}
 	ch, err := authenticatedDesktop(client, nil, password)
 	if err != nil {
@@ -46,11 +46,11 @@ func prepareManagedDesktop(parent context.Context, client *ssh.Client, password 
 	}
 	ready, err := ch.SendRequest("windows-login-ready@jumpvnc", true, nil)
 	if err != nil || !ready {
-		return false, errors.New("SVNC Agent is not ready to switch the Windows console to its managed account")
+		return false, fmt.Errorf("%w: SVNC Agent is not ready to switch the Windows console to its managed account", ErrSVNCLogin)
 	}
 	ok, submitErr := ch.SendRequest("windows-managed-login@jumpvnc", true, nil)
 	if submitErr == nil && !ok {
-		return false, errors.New("SVNC Agent declined managed Windows login")
+		return false, fmt.Errorf("%w: SVNC Agent declined managed Windows login", ErrSVNCLogin)
 	}
 	// A lost reply during a console switch is ambiguous. Only confirm on fresh
 	// authenticated channels; never submit a second login.
@@ -107,7 +107,15 @@ func openConfirmedDesktop(client *ssh.Client, peer net.Conn) (io.ReadWriteCloser
 	return ch, nil
 }
 
-var ErrSVNCAuth = errors.New("SVNC authentication failed")
+var (
+	ErrSVNCAuth      = errors.New("SVNC authentication failed")
+	ErrSVNCGateway   = errors.New("SVNC gateway connection failed")
+	ErrSVNCHandshake = errors.New("SVNC SSH handshake failed")
+	ErrSVNCHostKey   = errors.New("SVNC host verification failed")
+	ErrSVNCLogin     = errors.New("SVNC managed Windows login failed")
+	ErrSVNCDesktop   = errors.New("SVNC desktop unavailable")
+	ErrSVNCRFBAuth   = errors.New("SVNC desktop authentication failed")
+)
 
 func authenticatedDesktop(client *ssh.Client, peer io.ReadWriter, password string) (ssh.Channel, error) {
 	ch, requests, err := client.OpenChannel("session", nil)
@@ -190,7 +198,7 @@ func authenticateRFB(agent io.ReadWriter, peer io.ReadWriter, password string) e
 		return err
 	}
 	if result != [4]byte{} {
-		return ErrSVNCAuth
+		return errors.Join(ErrSVNCAuth, ErrSVNCRFBAuth)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -138,7 +139,7 @@ func (d *DomainGateway) StartContext(ctx context.Context) (err error) {
 	if d.SVNCPassword != nil {
 		d.managedDesktop, err = prepareManagedDesktop(ctx, sshClient, *d.SVNCPassword)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrSVNCDesktop, err)
 		}
 	}
 	localIP := d.BindHost
@@ -187,6 +188,9 @@ func (d *DomainGateway) createDestinationSSHClient(ctx context.Context) (_ *goss
 	}
 	jumpClient, err := d.createGatewaySSHClient(ctx, d.SelectedGateway)
 	if err != nil {
+		if d.SVNCPassword != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrSVNCGateway, err)
+		}
 		return nil, nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, miniTimeout)
@@ -244,6 +248,9 @@ func (d *DomainGateway) newSSHClient(ctx context.Context, conn net.Conn, addr st
 		if d.SVNCPassword != nil && gateway == d.Destination &&
 			strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate,") {
 			return nil, ErrSVNCAuth
+		}
+		if d.SVNCPassword != nil && gateway == d.Destination {
+			return nil, fmt.Errorf("%w: %w", ErrSVNCHandshake, err)
 		}
 		return nil, err
 	}

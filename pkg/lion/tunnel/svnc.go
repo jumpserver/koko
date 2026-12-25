@@ -34,7 +34,7 @@ func forwardSVNC(ctx context.Context, sess *session.TunnelSession, conf *guacd.C
 			return ssh.FixedHostKey(hostKey)(host, remote, key)
 		}
 		if err := trust(host, remote, key); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", gateway.ErrSVNCHostKey, err)
 		}
 		hostKey = key
 		return nil

@@ -214,8 +214,11 @@ func (g *GuacamoleTunnelServer) Connect(ctx *gin.Context) {
 			stopForwarders, forwardErr = forwardSession(ctx.Request.Context(), &tunnelSession, &conf)
 		}
 		if err = forwardErr; err != nil {
-			logger.Errorf("Start domain gateway err: %+v", err)
-			errIns := connectionError(err, ErrGatewayFailed)
+			errIns := ErrGatewayFailed
+			if tunnelSession.Protocol == session.TypeSVNC {
+				errIns = svncConnectionError(err)
+			}
+			logger.Errorf("Session %s: forwarding failed (%s): %v", tunnelSession.ID, errIns.msg, err)
 			_ = ws.WriteMessage(websocket.TextMessage, []byte(errIns.String()))
 			if err = tunnelSession.ConnectedFailedCallback(err); err != nil {
 				logger.Errorf("Update session connect status failed %+v", err)
