@@ -85,7 +85,15 @@ Kael 内置的模型网关只在 `127.0.0.1` 随机端口提供 `POST /v1/respon
 - Codex 的请求和流式重试均关闭。智能体使用网关统一重试网络故障和 HTTP 408、500、502、503、504，每次模型请求最多重试 5 次，含首次共 6 次。各次重试前依次等待 0.5、1、2、4、4 秒，取消或达到 Run 时限时停止。终端命令补全不启用此重试。
 - Responses 流仅收到启动事件就断开时按 502 处理，等待输出超时按 504 处理。转发正文、工具或错误事件后不重放流，也不重新执行整个 Run。
 
-网关在 Kael 本地服务日志中按请求记录身份与会话关联、请求 ID、上游协议、模型、状态、耗时和可用的 token 用量。一次请求中的协议切换和重试共享请求 ID，`retry_attempt` 标识重试次数。失败时可通过 `error_code`、`error_param` 和 `error_hint` 排查。`error_hint` 仅表示上游错误信息中提到了该字段。网关不记录上游错误原文、密钥、令牌、提示词、回答或工具参数，不新增集中审计存储。
+网关在本地服务日志中记录每次模型请求的协议、模型、状态、耗时和可用的 token 用量。排查时按以下顺序核对。
+
+1. 按 `run_id` 聚合同一轮请求，再按 `request_index` 查看顺序。每次桌面模型检查都有独立的 `run_id`，其 `conversation_id` 为 `synthetic`。
+2. 用 `request_id` 匹配上游收到的 `X-Client-Request-Id`。同一次请求的协议切换和重试共用此 ID，`retry_attempt` 标识重试次数。上游响应头中符合已知格式的请求 ID 记为 `upstream_request_id`，各次尝试独立记录。
+3. 比较 `status` 和 `upstream_status`。未收到上游 HTTP 响应时没有后者。失败时 `failure_stage` 区分本地校验、传输、上游 HTTP 拒绝和响应处理。HTTP 200 仍需检查 `success` 和 `stream_event`，流式错误可能带有 `stream_error_code`。
+4. 比较 `request_bytes` 和桌面工具历史。匹配完整时，`desktop_screens_before` 和 `desktop_screens_sent` 分别表示精简前和转发的桌面截图数，`input_items` 和 `tool_outputs` 为输入项数和工具回执数。末项是工具结果时，`last_tool` 只区分读屏、桌面操作和其他工具。400 日志中的 `desktop_screens_before=0` 也可能表示无法确认。
+5. 核对 `error_code`、`error_format` 和已知参数路径 `error_param`。`error_hint` 与 `error_reason_hint` 只表示上游文本中出现了对应词语，不能据此判定根因或重放请求。错误体超过 32 KiB 或读取中断时标记 `error_body_truncated`。
+
+日志不保存上游错误原文、密钥、令牌、提示词、回答、截图或工具参数，不新增集中审计存储。
 
 Luna 终端补全调用 `POST /kael/api/v1/command-suggestions`。Kael 为每次补全创建临时网关会话，可用 `COMMAND_SUGGESTION_MODEL` 覆盖默认模型。请求包含 `question`、`environment` 和可选的 `history`（最多六条 user/assistant 消息）。Luna 还传入 `session_id`，供 Core 核对会话归属并匹配命令 ACL。返回数组最多包含三个 `{command, description, risk}` 对象。模型输出上限为 512 tokens，建议处理时限为 8 秒，用户问题经脱敏后进入 kael 审计记录。
 
@@ -99,7 +107,9 @@ Luna 终端补全调用 `POST /kael/api/v1/command-suggestions`。Kael 为每次
 
 Luna 的 `desktop_read_screen` 和 `desktop_act` 操作用户发起请求时绑定的图形会话。Panel 将截图上传到对应工具调用，再提交含 `frame_ref`、`frame_id`、宽高的回执。Kael 校验绑定和尺寸，将截图作为同一工具结果的图像输入发送给模型。Kael Journal 只保存回执元数据。Harness 在单个 turn 的重投缓存中保留最近四张截图。更早的调用重投时返回原结果和重新读屏提示，已经执行的动作不会再次分发。
 
-在已连接的桌面窗格打开工作区助手，选择「检查桌面模型」，可以验证当前模型和网关是否支持桌面工具。Kael 使用独立的临时会话，生成带随机六位数和输入框的测试图。模型须读图、点中输入框、输入图中的数字，并读出结果图上新出现的确认码。整个检查只使用合成图片和模拟输入，用户桌面与聊天历史不参与。每次点击都检查当前配置，限时两分钟。
+Codex 重发完整 Responses 历史时，网关仅保留最新的桌面工具截图，用过期提示替换旧图，保留文字回执和用户附件。增量请求和调用对应关系不明确的请求原样转发。Luna 在输入前抽样复核画面，发现大范围变化或目标区域明显变化时要求重新读屏。输入可能已送达但未取得结果画面时，本轮允许重新读屏，继续输入需要用户发起新请求。
+
+在已连接的桌面窗格打开工作区助手，选择「检查桌面模型」，可以验证当前模型和网关是否支持桌面工具。Kael 使用独立的临时会话，生成带随机六位数和输入框的测试图。模型须读图、点中输入框、输入图中的数字，并读出结果图上新出现的确认码。已正确输入但未确认结果时返回 `desktop_model_confirmation_unverified`。整个检查只使用合成图片和模拟输入，用户桌面与聊天历史不参与。每次点击都检查当前配置，限时两分钟。
 
 如果提示未调用工具，检查模型和网关是否启用了自定义函数调用。如果未识别测试图，检查模型的视觉输入能力，以及网关能否将 `function_call_output` 中的 `input_image` 原样送达模型。配置凭据、限流和超时有单独提示。通过表示本次工具和图片传输校验成功，桌面上的控件定位精度取决于模型和画面。
 

@@ -127,8 +127,8 @@ func TestCheckDesktopModel(t *testing.T) {
 		{"read, locate, enter and verify", DesktopModelReady, 4},
 		{"wrong click", DesktopModelTargetUnverified, 2},
 		{"cannot see screen", DesktopModelImageUnverified, 2},
-		{"skips confirmation", DesktopModelImageUnverified, 4},
-		{"fourth tool call", DesktopModelImageUnverified, 4},
+		{"skips confirmation", DesktopModelConfirmationUnverified, 4},
+		{"fourth tool call", DesktopModelConfirmationUnverified, 4},
 		{"no tool", string(DesktopModelToolsUnverified), 1},
 		{"wrong digits", DesktopModelImageUnverified, 3},
 		{"image refused", string(DesktopModelImageRejected), 2},
@@ -173,6 +173,13 @@ func TestCheckDesktopModel(t *testing.T) {
 						writeProbeReply(w, n, "kael_desktop_read_screen", "{}")
 					}
 					return
+				}
+				for _, previous := range body.Input[:len(body.Input)-1] {
+					if parts, ok := previous["output"].([]any); ok && len(parts) == 2 {
+						if part, _ := parts[1].(map[string]any); part["type"] == "input_image" {
+							t.Error("expired desktop image sent with the latest screen")
+						}
+					}
 				}
 				last := body.Input[len(body.Input)-1]
 				parts, ok := last["output"].([]any)

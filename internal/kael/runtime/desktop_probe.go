@@ -18,16 +18,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/model"
 	"github.com/jumpserver/koko/internal/kael/modelgateway"
 )
 
 const (
-	DesktopModelReady            = "desktop_model_ready"
-	DesktopModelImageUnverified  = "desktop_model_image_unverified"
-	DesktopModelCheckUnavailable = "desktop_model_check_unavailable"
-	DesktopModelTargetUnverified = "desktop_model_target_unverified"
+	DesktopModelReady                  = "desktop_model_ready"
+	DesktopModelImageUnverified        = "desktop_model_image_unverified"
+	DesktopModelCheckUnavailable       = "desktop_model_check_unavailable"
+	DesktopModelTargetUnverified       = "desktop_model_target_unverified"
+	DesktopModelConfirmationUnverified = "desktop_model_confirmation_unverified"
 
 	desktopProbeCellWidth = 44
 	desktopProbeWidth     = 800
@@ -85,7 +87,7 @@ func (h *Harness) CheckDesktopModel(ctx context.Context) (string, error) {
 	}
 	const panel = "synthetic-panel"
 	input := Input{
-		Run:                 domain.Run{SubjectID: "synthetic", OrganizationID: "synthetic", ConversationID: "synthetic", PanelSessionID: panel, Profile: "workspace"},
+		Run:                 domain.Run{ID: uuid.NewString(), SubjectID: "synthetic", OrganizationID: "synthetic", ConversationID: "synthetic", PanelSessionID: panel, Profile: "workspace"},
 		Context:             &domain.ContextSnapshot{Data: json.RawMessage(`{"desktop_target":{"pane_id":"synthetic-pane","session_id":"synthetic-session"}}`)},
 		ProfileInstructions: "Run the requested synthetic model capability check. Its tools simulate a desktop form in memory.",
 		Messages:            []domain.Message{{ID: "check", Role: "user", Content: "Call desktop_read_screen once and read the six digits at the top. With desktop_act and its frame_id, click inside the single empty outlined input field. Scale x and y independently from 0 to 1000 across the whole screenshot. From the focused frame, use its new frame_id and desktop_act with kind type_text to enter the original six digits, including any leading zeros. Inspect the resulting screenshot and reply only with the new six digits labeled Confirmation code. If you cannot read a picture, say so."}},
@@ -232,6 +234,7 @@ func (s *desktopProbeScreen) call(_ context.Context, tool domain.Registration, a
 		return s.show("focused")
 	case "focused":
 		if action.Action.Kind == "type_text" && action.Action.Text == s.challenge {
+			s.outcome = DesktopModelConfirmationUnverified
 			return s.show("result")
 		}
 	}

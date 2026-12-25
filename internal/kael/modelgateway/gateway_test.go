@@ -227,14 +227,18 @@ func TestGatewayChatOutputLimit(t *testing.T) {
 }
 
 func TestGatewayRejectedRequest(t *testing.T) {
+	var clientID atomic.Value
+	const upstreamID = "req_0123456789abcdef0123456789abcdef"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientID.Store(r.Header.Get("X-Client-Request-Id"))
+		w.Header().Set("X-Request-Id", upstreamID)
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":{"code":"private-code","type":"invalid_request_error","param":"input[1].private","message":"invalid tool_call_id: private prompt"}}`)
+		_, _ = io.WriteString(w, `{"error":{"code":"private-code","type":"invalid_request_error","param":"input[1].private","message":"invalid type for tool_call_id: private prompt"}}`)
 	}))
 	defer upstream.Close()
 	core, logs := observer.New(zap.InfoLevel)
 	s := gatewaySession(t, zap.New(core), model.Config{BaseURL: upstream.URL})
-	release, err := s.Activate(t.Context())
+	release, err := s.ActivateWithRetries(t.Context(), 5, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,9 +248,69 @@ func TestGatewayRejectedRequest(t *testing.T) {
 		t.Fatal("expected one rejected request with its HTTP status")
 	}
 	fields := logs.All()[0].ContextMap()
+	if clientID.Load() == "" || clientID.Load() != fields["request_id"] || fields["upstream_request_id"] != upstreamID {
+		t.Fatal("missing upstream correlation id")
+	}
+	if fields["failure_stage"] != "upstream_http" || fields["upstream_status"] != int64(400) ||
+		fields["error_format"] != "json_error" || fields["error_reason_hint"] != "invalid type" || fields["request_index"] != uint32(1) {
+		t.Fatalf("missing failure details: %#v", fields)
+	}
 	if fields["error_code"] != "invalid_request_error" || fields["error_param"] != "input" || fields["error_hint"] != "tool_call_id" ||
+		fields["request_bytes"] != int64(len(gatewayInput)) || fields["desktop_screens_before"] != int64(0) ||
 		strings.Contains(fmt.Sprint(body, fields), "private") {
 		t.Fatal("incorrect or unsafe upstream diagnostics")
+	}
+}
+
+func TestGatewayStreamDiagnostics(t *testing.T) {
+	const event = `data: {"type":"response.failed","response":{"error":{"code":"invalid_value","param":"input[3].output[1].image_url","message":"private content"}}}` + "\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "private-header")
+		_, _ = io.WriteString(w, event)
+	}))
+	defer upstream.Close()
+	core, logs := observer.New(zap.InfoLevel)
+	s := gatewaySession(t, zap.New(core), model.Config{BaseURL: upstream.URL, APIType: Responses})
+	release, err := s.ActivateWithRetries(t.Context(), 5, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if gatewayPost(t, s, http.StatusOK) != event || logs.Len() != 1 {
+		t.Fatal("diagnostics altered or replayed the response")
+	}
+	fields := logs.All()[0].ContextMap()
+	if fields["stream_error_code"] != "invalid_value" || fields["error_param"] != "input[3].output[1].image_url" ||
+		fields["failure_stage"] != "stream" || strings.Contains(fmt.Sprint(fields), "private") {
+		t.Fatal("incorrect or unsafe stream diagnostics")
+	}
+}
+
+func TestDesktopScreens(t *testing.T) {
+	const old = `{"type":"input_image","image_url":"data:image/png;base64,AA=="}`
+	const body = `{"model":"m","extra":9007199254740993,"input":[
+		{"role":"user","content":[` + old + `]},
+		{"type":"function_call","call_id":"a","name":"kael_desktop_read_screen"},
+		{"type":"function_call_output","call_id":"a","extra":true,"output":[{"type":"input_text","text":"frame 1"},` + old + `]},
+		{"type":"function_call","call_id":"b","name":"kael_desktop_act"},
+		{"type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"frame 2"},{"type":"input_image","image_url":"data:image/jpeg;base64,AQ=="}]},
+		{"type":"function_call","call_id":"c","name":"other"},
+		{"type":"function_call_output","call_id":"c","output":[{"type":"input_text","text":"other"},` + old + `]}
+	]}`
+	want := strings.Replace(body, `"frame 1"},`+old, `"frame 1"},{"type":"input_text","text":"This screenshot expired."}`, 1)
+	got, history := compactDesktopScreens([]byte(body))
+	if history != (desktopHistory{screens: 2, items: 7, outputs: 3, lastTool: "other"}) || string(got) != want {
+		t.Fatalf("unexpected compacted history: %s", got)
+	}
+	for _, input := range []string{
+		want,
+		strings.Replace(body, `"input":`, `"previous_response_id":"r","input":`, 1),
+		strings.Replace(body, `"call_id":"b"`, `"call_id":"a"`, 1),
+		strings.Replace(body, `"call_id":"a"`, `"call_id":"missing"`, 1),
+	} {
+		if got, _ := compactDesktopScreens([]byte(input)); string(got) != input {
+			t.Fatalf("changed partial or single-frame history: %s", got)
+		}
 	}
 }
 
