@@ -3,7 +3,6 @@ package sqlservice
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/jumpserver/koko/pkg/chen/dialect"
@@ -51,51 +50,6 @@ func AnalyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions) (*Q
 	return analyzeQueryPage(d, document, options, false, nil)
 }
 
-// A mode-independent lookup hint, never a statement classifier. No quoted
-// text, expressions, comments, parameters or scripts. The live parser, policy
-// and replay checks must still agree on the exact source before using it.
-const mysqlHintName = "[a-zA-Z_][a-zA-Z_0-9]*"
-
-var mysqlDirectHint = regexp.MustCompile(`^(?i:select)\s+` + mysqlHintName + `(?:\s*,\s*` + mysqlHintName + `)*\s+(?i:from)\s+` +
-	`(?:(` + mysqlHintName + `)\.)?(` + mysqlHintName + `)` +
-	`(?:\s+(?i:where)\s+` + mysqlHintName + `\s*(?:=|<=?|>=?)\s*[0-9]+)?` +
-	`(?:\s+(?i:order\s+by)\s+` + mysqlHintName + `(?:\s+(?i:asc|desc))?)?(?:\s+(?i:limit)\s+[0-9]+)?;?$`)
-
-func MySQLDirectHint(document string) (QueryPageRelation, bool) {
-	if len(document) > 4096 {
-		return QueryPageRelation{}, false
-	}
-	match := mysqlDirectHint.FindStringSubmatch(document)
-	if match == nil {
-		return QueryPageRelation{}, false
-	}
-	return QueryPageRelation{Schema: match[1], Name: match[2]}, true
-}
-
-// This preliminary parse selects only a possible catalog lookup. Execution
-// must parse the original SQL again with the physical connection's SQL mode.
-func MySQLStarHint(document string) (QueryPageRelation, bool) {
-	text := strings.TrimSpace(document)
-	if len(text) < len("SELECT") || !strings.EqualFold(text[:len("SELECT")], "SELECT") || !strings.Contains(text, "*") {
-		return QueryPageRelation{}, false
-	}
-	nodes, _, err := parser.New().ParseSQL(text)
-	if err != nil || len(nodes) != 1 {
-		return QueryPageRelation{}, false
-	}
-	sel, ok := nodes[0].(*ast.SelectStmt)
-	if !ok || sel.Fields == nil || len(sel.Fields.Fields) != 1 || sel.Fields.Fields[0].WildCard == nil {
-		return QueryPageRelation{}, false
-	}
-	q := &QueryPageSQL{CTEs: map[string]bool{}}
-	guard := &queryPageGuard{query: q}
-	sel.Accept(guard)
-	if guard.unsafe || guard.selects != 1 || len(q.Relations) != 1 || len(q.CTEs) != 0 {
-		return QueryPageRelation{}, false
-	}
-	return q.Relations[0], true
-}
-
 // Explicit reexecution retains the old console's paging semantics for views,
 // functions and other server-resolved sources. It still requires one SELECT
 // with no nested DML, locking, INTO, parameters or executable comments. Callers
@@ -118,15 +72,20 @@ func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, ree
 	}
 	source := document
 	if syntax == nil {
-		a, err := AnalyzeWithOptions(d, document, options)
+		a, err := AnalyzeForExecution(d, document, options)
 		if err != nil {
 			return nil, err
 		}
 		if len(a.Statements) != 1 || a.Statements[0].MayWrite || !a.Statements[0].ReturnsRows || (a.Statements[0].Kind != "select" && a.Statements[0].Kind != "setopr") {
 			return nil, bad
 		}
-		source = a.Statements[0].SQL
-		syntax = &querySyntax{}
+		stmt := a.Statements[0]
+		source = stmt.SQL
+		if source == document && stmt.HasQuerySyntax(d, options) {
+			syntax = stmt.query
+		} else {
+			syntax = &querySyntax{}
+		}
 	}
 	p := &QueryPageSQL{Dialect: d, CTEs: map[string]bool{}, PositionalAliases: d == dialect.MySQL && options.MySQLVersion >= 80031}
 	mode, err := mysql.GetSQLMode(options.MySQLSQLMode)

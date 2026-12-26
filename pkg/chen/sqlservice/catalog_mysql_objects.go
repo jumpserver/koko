@@ -212,7 +212,6 @@ func (p MySQLObjectProfile) Actions(kind ObjectKind) []string {
 }
 
 func (p MySQLObjectProfile) addCollections(result *CatalogCapabilities) {
-	all := []ObjectKind{"table", "view"}
 	for _, g := range []struct {
 		name  string
 		kinds []ObjectKind
@@ -226,10 +225,6 @@ func (p MySQLObjectProfile) addCollections(result *CatalogCapabilities) {
 			actions = append(p.Actions(ProcedureKind), "procedureSourceEditor", "functionSourceEditor")
 		}
 		result.Collections[g.name] = CatalogCollection{Kinds: g.kinds, Actions: actions}
-		all = append(all, g.kinds...)
-	}
-	if len(all) > 2 {
-		result.Collections["all"] = CatalogCollection{Kinds: all, Actions: []string{"list"}}
 	}
 }
 

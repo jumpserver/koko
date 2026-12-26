@@ -43,7 +43,6 @@ type catalogRequest struct {
 	scope    catalogScope
 	after    catalogPosition
 	done     func()
-	offer    func([]sqlservice.CatalogRelation)
 }
 
 func (v *Server) beginCatalog(w http.ResponseWriter, r *http.Request, operation string) *catalogRequest {
@@ -143,8 +142,6 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 	}
 	var conn *sql.Conn
 	var current sqlservice.Context
-	var reader *browseLease
-	var releaseSlots func()
 	consoleID := r.PathValue("cid")
 	if editor != nil {
 		consoleID = editor.ConsoleID
@@ -194,10 +191,6 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 			db, err = catalogPool.openDatabase(cfg, 1)
 			if err == nil {
 				db.SetMaxIdleConns(0)
-				if editor == nil {
-					reader = s.catalogReader(db, scope)
-					releaseSlots = finish
-				}
 				poolFinish := finish
 				finish = func() { _ = db.Close(); poolFinish() }
 			}
@@ -298,20 +291,6 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		}
 	}
 	request := &catalogRequest{session: s, resource: resource, conn: conn, ctx: ctx, database: database, schema: current.Schema, scope: scope, done: finish}
-	if reader != nil {
-		reader.conn = conn
-		transferred := false
-		request.offer = func(items []sqlservice.CatalogRelation) {
-			transferred = s.offerCatalogReader(ctx, reader, items)
-		}
-		request.done = func() {
-			if transferred {
-				releaseSlots()
-				return
-			}
-			finish()
-		}
-	}
 	request.describeCatalogOperation()
 	if scope.cursor != "" {
 		after, err := request.decodeCursor(scope.cursor)
@@ -521,9 +500,6 @@ func (v *Server) catalogObjects(w http.ResponseWriter, r *http.Request) {
 	}
 	if v.finishCatalog(w, r, req, len(result.Items), err) {
 		writeJSON(w, 200, result)
-		if req.offer != nil {
-			req.offer(result.Items)
-		}
 	}
 }
 func (v *Server) catalogColumns(w http.ResponseWriter, r *http.Request) {

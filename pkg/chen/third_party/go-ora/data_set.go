@@ -97,14 +97,7 @@ func (dataSet *DataSet) Err() error {
 
 // Next implement method need for sql.Rows interface
 func (dataSet *DataSet) Next(dest []driver.Value) error {
-	rs := dataSet.currentResultSet()
-	err := rs.Next(dest)
-	if err == io.EOF && len(dataSet.resultSets) == 1 {
-		if stmt, ok := rs.parent.(*defaultStmt); ok && stmt.chenSlot != nil {
-			stmt.chenEOF = true
-		}
-	}
-	return err
+	return dataSet.currentResultSet().Next(dest)
 }
 
 // Columns return a string array that represent columns names

@@ -231,8 +231,6 @@ func terminal(s string) bool {
 }
 
 type console struct {
-	pointLease          *pointSlot       // prior scalar read, protected by mu
-	pointHistory        pointHistory     // guarded by mu, never an authorization or provenance cache
 	objectBindings      string           // fixed output variable namespace on this connection, protected by mu
 	sockets             *databaseSockets // current physical transports, held through cancellation handoff
 	manual              bool             // protected by mu
@@ -254,6 +252,7 @@ type console struct {
 	backendID           int64
 	ownedDB             *sql.DB
 	browse              *browseUse // immutable purpose, current physical connection and sockets held through cancellation handoff
+	documentBusy        bool       // one local parser per console, protected by session.mu
 	catalogAuditMu      sync.Mutex
 	catalogAuditAt      map[string]time.Time // protected by catalogAuditMu
 }

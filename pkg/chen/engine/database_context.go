@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
@@ -15,75 +16,44 @@ import (
 
 // The SQL parser and result paging must see the same physical session settings.
 type mysqlSessionState struct {
-	server      string
 	scope       sqlservice.Context
 	options     sqlservice.AnalyzeOptions
 	fingerprint string
 	backendID   int64
 }
 
-func readMySQLSession(ctx context.Context, conn *sql.Conn) (mysqlSessionState, error) {
-	return scanMySQLSession(conn.QueryRowContext(ctx, "SELECT "+sqlservice.MySQLSessionFields))
-}
+// Older servers and compatible proxies can omit an optional session variable.
+// Only an immediate server response is a capability signal. A failed scan,
+// cancellation or a partially read result is a failure of this operation.
+var errMySQLSettingsUnavailable = errors.New("optional MySQL session settings are unavailable")
 
-func scanMySQLSession(row interface{ Scan(...any) error }, suffix ...any) (mysqlSessionState, error) {
+func readMySQLSession(ctx context.Context, conn *sql.Conn) (mysqlSessionState, error) {
+	row := conn.QueryRowContext(ctx, "SELECT "+sqlservice.MySQLSessionFields)
+	if err := row.Err(); err != nil {
+		if server, ok := err.(*mysql.MySQLError); ok && ctx.Err() == nil {
+			switch server.Number {
+			case 1193, 1142, 1143, 1227: // Unknown variable or insufficient privileges.
+				return mysqlSessionState{}, errMySQLSettingsUnavailable
+			}
+		}
+		return mysqlSessionState{}, err
+	}
 	var values [6]string
 	var version string
 	var backend int64
-	dest := []any{&values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &version, &backend}
-	err := row.Scan(append(dest, suffix...)...)
-	if err != nil {
+	if err := row.Scan(&values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &version, &backend); err != nil {
 		return mysqlSessionState{}, err
+	}
+	if version == "" || backend <= 0 {
+		return mysqlSessionState{}, errors.New("invalid MySQL session identity")
 	}
 	fingerprint, _ := json.Marshal(values)
 	return mysqlSessionState{
 		scope:       sqlservice.Context{Database: values[0], Schema: values[0]},
 		options:     mysqlAnalyzeOptions(values[2], version),
-		server:      version,
 		fingerprint: string(fingerprint),
 		backendID:   backend,
 	}, nil
-}
-
-func readMySQLStarSession(ctx context.Context, conn *sql.Conn, hint sqlservice.QueryPageRelation) (mysqlSessionState, *resultProjection, error) {
-	rows, err := sqlservice.MySQLStarSessionRows(ctx, conn, hint)
-	if err != nil {
-		return mysqlSessionState{}, nil, err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return mysqlSessionState{}, nil, err
-		}
-		return mysqlSessionState{}, nil, sql.ErrNoRows
-	}
-	var discard any
-	var ordinal int
-	state, err := scanMySQLSession(rows, &discard, &discard, &ordinal)
-	if err != nil || ordinal != 0 {
-		if err == nil {
-			err = errors.New("missing MySQL session row")
-		}
-		return mysqlSessionState{}, nil, err
-	}
-	schema := hint.Schema
-	if schema == "" {
-		schema = state.scope.Database
-	}
-	projection := &resultProjection{source: sqlservice.EditableSource{Schema: schema, Table: hint.Name}}
-	for rows.Next() {
-		var name string
-		var safe bool
-		if err := rows.Scan(&discard, &discard, &discard, &discard, &discard, &discard, &discard, &discard, &name, &safe, &ordinal); err != nil {
-			return mysqlSessionState{}, nil, err
-		}
-		if !safe {
-			projection.columns = nil
-			return state, projection, nil
-		}
-		projection.columns = append(projection.columns, name)
-	}
-	return state, projection, rows.Err()
 }
 
 func mysqlAnalyzeOptions(mode, version string) sqlservice.AnalyzeOptions {
@@ -91,9 +61,8 @@ func mysqlAnalyzeOptions(mode, version string) sqlservice.AnalyzeOptions {
 }
 
 func closeConsoleConnection(conn *sql.Conn) {
-	// Java Chen gives each query a fresh physical connection. Driver pool
-	// resets do not consistently restore USE, search_path, CURRENT_SCHEMA or
-	// other session settings, so closed consoles must never be reused.
+	// Pool resets do not consistently restore USE, search_path or
+	// CURRENT_SCHEMA. Never hand a closed console to a new owner.
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	_ = conn.Close()
 }
@@ -115,7 +84,11 @@ func connectionContext(ctx context.Context, conn *sql.Conn, d dialect.ID, config
 	case d == dialect.DB2:
 		err = conn.QueryRowContext(ctx, "VALUES (CURRENT SERVER, CURRENT SCHEMA)").Scan(&current.Database, &current.Schema)
 	case d.UsesOracleSyntax():
-		err = conn.QueryRowContext(ctx, sqlservice.OracleCurrentSchemaSQL).Scan(&current.Schema)
+		query := sqlservice.OracleCurrentSchemaSQL
+		if d == dialect.Oracle {
+			query = "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM SYS.DUAL"
+		}
+		err = conn.QueryRowContext(ctx, query).Scan(&current.Schema)
 		if current.Database == "" {
 			current.Database = current.Schema
 		}
@@ -143,30 +116,7 @@ func initializeConsole(ctx context.Context, c *console, cfg core.ConnectionConfi
 		requested.Schema = cfg.Schema
 	}
 	if d == dialect.MySQL {
-		// The driver already selects its configured database during authentication.
-		// Read its effective settings and cancellation ID together. These
-		// session-local settings remain valid until the first user execution.
-		selectDatabase := func() error {
-			_, err := conn.ExecContext(ctx, "USE "+quoteDatabaseIdentifier(requested.Database, d))
-			return err
-		}
-		if requested.Database != "" && requested.Database != cfg.Database {
-			if err := selectDatabase(); err != nil {
-				return requested, 0, err
-			}
-		}
-		state, err := readMySQLSession(ctx, conn)
-		if err == nil && requested.Database != "" && requested.Database == cfg.Database && requested.Database != state.scope.Database {
-			if err = selectDatabase(); err == nil {
-				state, err = readMySQLSession(ctx, conn)
-			}
-		}
-		if err == nil {
-			c.initialMySQL = &state
-			return state.scope, state.backendID, nil
-		}
-		// Some MySQL-compatible proxies expose the database and connection ID
-		// but omit optional paging settings. Keep their original initialization.
+		return initializeMySQL(ctx, c, cfg.Database, requested)
 	}
 	if requested.Database != "" {
 		switch {
@@ -242,4 +192,48 @@ func initializeConsole(ctx context.Context, c *console, cfg core.ConnectionConfi
 		current, err = connectionContext(ctx, conn, d, requested)
 	}
 	return current, backend, err
+}
+
+// initializeMySQL accounts for the database selected by the handshake. A
+// successful USE is never repeated, even on the restricted metadata path.
+func initializeMySQL(ctx context.Context, c *console, configured string, requested sqlservice.Context) (sqlservice.Context, int64, error) {
+	selected := false
+	selectDatabase := func() error {
+		if selected || requested.Database == "" {
+			return nil
+		}
+		_, err := c.conn.ExecContext(ctx, "USE "+quoteDatabaseIdentifier(requested.Database, dialect.MySQL))
+		selected = err == nil
+		return err
+	}
+	if requested.Database != configured {
+		if err := selectDatabase(); err != nil {
+			return requested, 0, err
+		}
+	}
+	state, err := readMySQLSession(ctx, c.conn)
+	if err == nil && !selected && requested.Database != "" && requested.Database != state.scope.Database {
+		if err = selectDatabase(); err != nil {
+			return requested, 0, err
+		}
+		state, err = readMySQLSession(ctx, c.conn)
+	}
+	if err == errMySQLSettingsUnavailable {
+		if err = selectDatabase(); err != nil {
+			return requested, 0, err
+		}
+		err = c.conn.QueryRowContext(ctx, "SELECT COALESCE(DATABASE(),''), CONNECTION_ID()").Scan(&state.scope.Database, &state.backendID)
+		state.scope.Schema = state.scope.Database
+	} else if err == nil {
+		c.initialMySQL = &state
+	}
+	if err != nil {
+		return requested, 0, err
+	}
+	if state.backendID <= 0 {
+		return requested, 0, sourceContextChanged()
+	}
+	// Return the server's canonical name. Logical table checkout verifies
+	// the exact leased scope, while SQL consoles display the effective name.
+	return state.scope, state.backendID, nil
 }

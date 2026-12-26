@@ -49,9 +49,6 @@ type defaultStmt struct {
 	_hasMoreRows      bool
 	_hasReturnClause  bool
 	_noOfRowsToFetch  int
-	chenFetch         chenFetchPlan
-	chenSlot          *chenCursorSlot
-	chenEOF           bool
 	stmtType          StmtType
 	cursorID          int
 	queryID           uint64
@@ -89,7 +86,7 @@ func (stmt *defaultStmt) basicWrite(exeOp int, parse, define bool) error {
 	session.PutBytes(3, 0x5E, 0)
 	session.PutUint(exeOp, 4, true, true)
 	session.PutUint(stmt.cursorID, 2, true, true)
-	if stmt.cursorID == 0 || parse && stmt.chenSlot != nil {
+	if stmt.cursorID == 0 {
 		session.PutBytes(1)
 	} else {
 		session.PutBytes(0)
@@ -104,7 +101,7 @@ func (stmt *defaultStmt) basicWrite(exeOp int, parse, define bool) error {
 	session.PutUint(13, 2, true, true)
 	session.PutBytes(0, 0)
 	if exeOp&0x40 == 0 && exeOp&0x20 != 0 && exeOp&0x1 != 0 && stmt.stmtType == SELECT {
-		session.PutUint(stmt.chenFetch.prefetchBytes, 4, true, true)
+		session.PutBytes(0)
 		session.PutUint(stmt._noOfRowsToFetch, 4, true, true)
 	} else {
 		session.PutBytes(0, 0)
@@ -835,9 +832,6 @@ func (stmt *defaultStmt) read(resultSet *ResultSet) (err error) {
 						newRow[index] = col.oPrimValue
 					}
 					resultSet.rows = append(resultSet.rows, newRow)
-					if stmt.chenFetch.remaining > 0 {
-						stmt.chenFetch.remaining--
-					}
 				}
 			}
 		case 8:
@@ -1225,20 +1219,6 @@ func (stmt *defaultStmt) calculateParameterValue(param *ParameterInfo) error {
 
 // Close stmt cursor in the server
 func (stmt *defaultStmt) Close() error {
-	if stmt.chenSlot == nil {
-		return stmt.closeCursor()
-	}
-	if stmt.returnChenCursor() {
-		return nil
-	}
-	err := stmt.closeCursor()
-	if err != nil {
-		stmt.connection.setBad()
-	}
-	return err
-}
-
-func (stmt *defaultStmt) closeCursor() error {
 	if stmt.connection.State != Opened {
 		stmt.connection.setBad()
 		return driver.ErrBadConn
@@ -1972,7 +1952,7 @@ func (stmt *Stmt) query(ctx context.Context, namedArgs []driver.NamedValue) (*Da
 		return nil, driver.ErrBadConn
 	}
 	tracer := stmt.connection.tracer
-	stmt.startFetch(ctx)
+	stmt.startFetch()
 	stmt._hasMoreRows = true
 	useNamedPars := len(namedArgs) > 0
 	for x := 0; x < len(namedArgs); x++ {

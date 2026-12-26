@@ -17,9 +17,8 @@ import (
 // Table tabs own their result versions, queue and cancellation, not a login.
 // Only the current operation may attach a physical connection under console.mu.
 type browseUse struct {
-	lease            *browseLease
-	worker           bool
-	postgresSettings string // captured with SET for this metadata or save lease only
+	lease  *browseLease
+	worker bool
 }
 
 type browseLease struct {
@@ -29,8 +28,6 @@ type browseLease struct {
 	grant          *core.Grant
 	epoch          uint64
 	settings       string
-	catalogReader  bool // newly transferred PostgreSQL reader, reset before first use
-	legacyMySQL    bool // a non-native banner on this physical connection
 	backend        int64
 	created, until time.Time
 }
@@ -232,11 +229,7 @@ func (p *browsePool) current(l *browseLease) bool {
 }
 
 func (c *console) checkoutBrowse(parent context.Context, s *session, save bool) error {
-	return c.checkoutTable(parent, s, save, nil)
-}
-
-func (c *console) checkoutTable(parent context.Context, s *session, save bool, first *browseRequest) error {
-	if c.conn != nil || c.browse.lease != nil || c.manual || c.manualTx != nil || c.pointLease != nil {
+	if c.conn != nil || c.browse.lease != nil || c.manual || c.manualTx != nil {
 		return errors.New("table operation already owns a connection")
 	}
 	ctx, cancel := context.WithTimeout(parent, databaseCheckoutTimeout)
@@ -246,7 +239,7 @@ func (c *console) checkoutTable(parent context.Context, s *session, save bool, f
 		return err
 	}
 	c.browse.lease = l
-	if err = c.attachBrowse(ctx, s, l, first); err != nil || ctx.Err() != nil || !s.browsers.current(l) || s.grant.Check() != nil || c.closed.Load() || c.lost.Load() {
+	if err = c.attachBrowse(ctx, s, l); err != nil || ctx.Err() != nil || !s.browsers.current(l) || s.grant.Check() != nil || c.closed.Load() || c.lost.Load() {
 		c.releaseBrowse(s, false)
 		if err != nil {
 			return err
@@ -256,7 +249,7 @@ func (c *console) checkoutTable(parent context.Context, s *session, save bool, f
 	return nil
 }
 
-func (c *console) attachBrowse(ctx context.Context, s *session, l *browseLease, first *browseRequest) error {
+func (c *console) attachBrowse(ctx context.Context, s *session, l *browseLease) error {
 	d := s.grant.Dialect()
 	cfg := s.grant.Config
 	fresh := l.conn == nil
@@ -285,37 +278,14 @@ func (c *console) attachBrowse(ctx context.Context, s *session, l *browseLease, 
 	}); err != nil {
 		return err
 	}
-	if d == dialect.Oracle && fresh && first != nil {
-		if handled, err := c.prepareOracleLease(ctx, s, l, first); handled || err != nil {
-			return err
-		}
-	}
-	if d == dialect.MySQL && !l.legacyMySQL && l.scope.Database == cfg.Database && first != nil && first.Action == "page" &&
-		first.SourceResultID == "" && first.Schema == l.scope.Schema && first.Table != "" {
-		// This read uses only the qualified table. Conditions and sort keys
-		// are validated against its columns later, never sent to the catalog.
-		ready, err := c.prepareMySQLLease(ctx, l, first)
-		if ready || err != nil {
-			return err
-		}
-	}
-	if d == dialect.PostgreSQL {
-		if l.catalogReader {
-			if err := l.resetCatalogReader(ctx); err != nil {
-				return err
-			}
-		}
-		sent, err := c.preparePostgresLease(ctx, l, first)
-		if sent || err != nil {
-			return err
-		}
-	}
+	// New readers and private writers use the same session setup as SQL
+	// consoles. DISCARD ALL also resets a returning PostgreSQL reader.
 	if fresh || d == dialect.PostgreSQL {
 		scope, id, err := initializeConsole(ctx, c, cfg, l.scope)
 		if err != nil {
 			return err
 		}
-		if scope != l.scope || !fresh && id != l.backend {
+		if scope != l.scope || !fresh && id != l.backend || d == dialect.PostgreSQL && id <= 0 {
 			return sourceContextChanged()
 		}
 		l.backend = id
@@ -328,6 +298,13 @@ func (c *console) attachBrowse(ctx context.Context, s *session, l *browseLease, 
 			return sourceContextChanged()
 		}
 		c.initialMySQL = &state
+	}
+	if d == dialect.MySQL {
+		// No table operation may inherit a transaction. A successful
+		// namespace read alone does not establish the server's state.
+		if state, err := driverTransactionState(c); err != nil || state != editTxIdle {
+			return sourceContextChanged()
+		}
 	}
 	// Oracle's return probe captures the full identity and settings. The
 	// next catalog read or source-bound guard compares them again before
@@ -358,7 +335,7 @@ func (c *console) finishBrowse(s *session, e *execution) {
 	ok := false
 	defer func() { c.releaseBrowse(s, ok) }()
 	if e.browse == nil || e.browse.plan == nil || e.export != nil || e.cancelRequested.Load() || e.deadlineExpired.Load() ||
-		c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil || s.grant.Check() != nil || c.manual || c.manualTx != nil || c.pointLease != nil ||
+		c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil || s.grant.Check() != nil || c.manual || c.manualTx != nil ||
 		c.currentContext() != l.scope || c.sockets != nil && !c.sockets.valid() {
 		return
 	}

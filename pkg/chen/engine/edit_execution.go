@@ -15,7 +15,6 @@ import (
 // Never replay a save after an uncertain commit or a nontransactional failure.
 func (v *Server) runEdits(s *session, c *console, e *execution) {
 	c.mu.Lock()
-	c.pointHistory = pointOpaque
 	var touched, attempted, rolledBack, nontransactional bool
 	applied := 0
 	defer func() {
@@ -129,13 +128,8 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	startAudit := audit
 	// Show the masked SQL on the start frame only, before execution or policy rejection.
 	startAudit.ReplayOutput = e.edit.replaySQL
-	closeErr := c.releasePointLease(s)
 	if err := core.StartReplay(v.provider, s.grant, &startAudit); err != nil {
 		failEdit(editError("audit_persistence_failed", "Save intent could not be recorded; no changes were sent"))
-		return
-	}
-	if closeErr != nil {
-		failEdit(editError("connection_lost", "Reconnect before saving"))
 		return
 	}
 	if err := e.ctx.Err(); err != nil {

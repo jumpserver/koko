@@ -858,11 +858,6 @@ func (v *Server) closeConsole(s *session, c *console) {
 			return
 		}
 		if c.conn != nil {
-			if err := c.releasePointLease(s); err != nil {
-				v.mu.Lock()
-				v.cleanupErr = errors.Join(v.cleanupErr, err)
-				v.mu.Unlock()
-			}
 			v.closeManualTransaction(s, c)
 			closeConsoleConnection(c.conn)
 		}

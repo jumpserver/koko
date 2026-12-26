@@ -245,13 +245,11 @@ type resultProjection struct {
 	source  sqlservice.EditableSource
 	columns []string
 	context string // Captured with the verified projection on the same connection.
-	batch   *postgresReadBatch
-	proof   *pointProof
 }
 
 // Only the original statement uses this column list; a later query page must
 // validate its own result, whose wrapper may explicitly alias old labels.
-func (v *Server) captureQuerySQLSource(s *session, c *console, e *execution, opts sqlservice.AnalyzeOptions, statement sqlservice.Statement, mysqlState *mysqlSessionState, hint *resultProjection) *resultProjection {
+func (v *Server) captureQuerySQLSource(s *session, c *console, e *execution, opts sqlservice.AnalyzeOptions, statement sqlservice.Statement, mysqlState *mysqlSessionState) *resultProjection {
 	d := s.grant.Dialect()
 	statementSQL := statement.SQL
 	editableSource := func() (sqlservice.EditableSource, error) {
@@ -296,10 +294,6 @@ func (v *Server) captureQuerySQLSource(s *session, c *console, e *execution, opt
 			(d == dialect.MySQL || d == dialect.PostgreSQL || d == dialect.Oracle && source.Schema != "")
 		if sourceErr == nil && (source.Star && d != dialect.Oracle || direct) && source.Schema == q.Relations[0].Schema && source.Table == q.Relations[0].Name {
 			projection = &resultProjection{source: source}
-			if direct && d == dialect.PostgreSQL && canBatchPostgresRead(c, e, statement, q, source) {
-				projection.batch = &postgresReadBatch{query: q, sql: statementSQL}
-				return projection
-			}
 		}
 	}
 	if projection != nil && d.UsesMySQLSyntax() {
@@ -308,9 +302,7 @@ func (v *Server) captureQuerySQLSource(s *session, c *console, e *execution, opt
 			source.Schema = scope.Database
 		}
 		source.Database = source.Schema
-		if hint != nil && source.Schema == hint.source.Schema && source.Table == hint.source.Table {
-			projection.columns = hint.columns
-		} else if columns, err := sqlservice.MySQLQueryStarColumns(e.ctx, c.conn, source.Schema, source.Table); err == nil {
+		if columns, err := sqlservice.MySQLQueryStarColumns(e.ctx, c.conn, source.Schema, source.Table); err == nil {
 			projection.columns = columns
 		}
 	}

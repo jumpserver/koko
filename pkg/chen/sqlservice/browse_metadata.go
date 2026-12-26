@@ -316,19 +316,6 @@ const mysqlPageEngines = " IN ('InnoDB','MyISAM','MEMORY','Aria')"
 const MySQLPageSettings = "COALESCE(DATABASE(), ''), CURRENT_USER(), @@session.sql_mode, @@session.time_zone, @@session.character_set_connection, @@session.collation_connection"
 const MySQLSessionFields = MySQLPageSettings + ", VERSION(), CONNECTION_ID()"
 
-// The first row always contains the live session, even for a missing table
-// or a view. Following rows stream the base table's visible column names.
-func MySQLStarSessionRows(ctx context.Context, conn *sql.Conn, hint QueryPageRelation) (*sql.Rows, error) {
-	target, args := mysqlCatalogTarget(hint.Schema, hint.Name)
-	if hint.Schema == "" {
-		target = "(SELECT DATABASE() AS db, tbl FROM " + target + ") AS target"
-	}
-	query := "SELECT " + MySQLSessionFields + ", NULL AS column_name, NULL AS safe, 0 AS ordinal " +
-		"UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.COLUMN_NAME,t.ENGINE" + mysqlPageEngines +
-		",c.ORDINAL_POSITION" + mysqlVisibleColumnsFrom(target, false) + " ORDER BY ordinal"
-	return conn.QueryContext(ctx, query, args...)
-}
-
 // For a direct SELECT *, validate the same base table and engine as query
 // paging and retain just its visible column names, in physical order.
 func MySQLQueryStarColumns(ctx context.Context, conn *sql.Conn, schema, table string) ([]string, error) {

@@ -81,7 +81,6 @@ type NLSData struct {
 	Charset         string
 }
 type Connection struct {
-	chenCursor        chenCursorSlot
 	State             ConnectionState
 	LogonMode         LogonMode
 	autoCommit        bool
@@ -405,7 +404,7 @@ func (conn *Connection) Open() error {
 // }
 
 // OpenWithContext open the connection with timeout context
-func (conn *Connection) OpenWithContext(ctx context.Context) error {
+func (conn *Connection) OpenWithContext(ctx context.Context) (openErr error) {
 	if len(conn.connOption.TraceDir) > 0 {
 		if err := os.MkdirAll(conn.connOption.TraceDir, os.ModePerm); err == nil {
 			now := time.Now()
@@ -464,6 +463,15 @@ func (conn *Connection) OpenWithContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A connection belongs to the caller only after all startup work has
+	// finished. In particular, late version and timezone errors must not
+	// leave a live, unowned socket.
+	defer func() {
+		if openErr != nil {
+			conn.State = Closed
+			session.Disconnect()
+		}
+	}()
 	// advanced negotiation
 	if session.Context.ACFL0&1 != 0 && session.Context.ACFL0&4 == 0 && session.Context.ACFL1&8 == 0 {
 		tracer.Print("Advance Negotiation")
@@ -489,6 +497,7 @@ func (conn *Connection) OpenWithContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	conn.dbTimeZone = nil
 	err = conn.dataTypeNegotiation()
 	if err != nil {
 		return err
@@ -502,9 +511,11 @@ func (conn *Connection) OpenWithContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn.dBVersion, err = conn.loginVersion(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn.dBVersion, err = GetDBVersion(session)
 	if err != nil {
-		session.Disconnect()
 		return err
 	}
 	conn.State = Opened
@@ -532,11 +543,24 @@ func (conn *Connection) OpenWithContext(ctx context.Context) error {
 			tracer.Print("Error getting NLS: ", err)
 		}
 	}
-	conn.getDBServerTimeZone()
-	return nil
+	// A query cannot run before authentication and the Opened transition.
+	if conn.dbTimeZone == nil {
+		if err := conn.getDBTimeZone(ctx); err != nil {
+			conn.tracer.Print("Error getting DB timezone, using UTC: ", err)
+			conn.dbTimeZone = time.UTC
+		}
+	}
+	if conn.bad {
+		return driver.ErrBadConn
+	}
+	conn.getDBServerTimeZone(ctx)
+	if conn.bad {
+		return driver.ErrBadConn
+	}
+	return ctx.Err()
 }
 
-func (conn *Connection) getDBServerTimeZone() {
+func (conn *Connection) getDBServerTimeZone(ctx context.Context) {
 
 	if conn.connOption.DatabaseInfo.Location != "" {
 		loc, err := time.LoadLocation(conn.connOption.DatabaseInfo.Location)
@@ -553,45 +577,71 @@ func (conn *Connection) getDBServerTimeZone() {
 	}
 
 	var current time.Time
-	err := conn.QueryRowContext(context.Background(), "SELECT SYSTIMESTAMP FROM DUAL", nil).Scan(&current)
-	if err != nil {
+	if err := conn.timeZoneValue(ctx, "SELECT SYSTIMESTAMP FROM DUAL", &current); err != nil {
 		conn.dbServerTimeZone = time.UTC
+		return
 	}
 	conn.dbServerTimeZone = current.Location()
 }
 
-func (conn *Connection) getDBTimeZone() error {
-	var result string
-	err := conn.QueryRowContext(context.Background(), "SELECT DBTIMEZONE FROM DUAL", nil).Scan(&result)
-	// var current time.Time
-	// err := conn.QueryRowContext(context.Background(), "SELECT SYSTIMESTAMP FROM DUAL", nil).Scan(&current)
+// DataSet.Scan does not close a driver cursor as database/sql.Row.Scan does.
+// Only a successful query transfers ownership of the cursor to this method.
+func (conn *Connection) timeZoneValue(ctx context.Context, query string, dest interface{}) error {
+	rows, err := conn.QueryContext(ctx, query, nil)
 	if err != nil {
 		return err
 	}
-	var tzHours, tzMin int
-	_, err = fmt.Sscanf(result, "%03d:%02d", &tzHours, &tzMin)
-	if err != nil {
-		return err
-	}
-	conn.dbTimeZone = time.FixedZone(result, tzHours*60*60+tzMin*60)
+	return conn.scanTimeZone(rows, dest)
+}
 
+func (conn *Connection) scanTimeZone(rows driver.Rows, dest interface{}) (err error) {
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			conn.setBad()
+			err = closeErr
+		}
+	}()
+	ds, ok := rows.(*DataSet)
+	if !ok {
+		return fmt.Errorf("expected DataSet, got %T", rows)
+	}
+	if !ds.Next_() {
+		if err := ds.Err(); err != nil {
+			return err
+		}
+		return sql.ErrNoRows
+	}
+	return ds.Scan(dest)
+}
+
+func (conn *Connection) getDBTimeZone(ctx context.Context) error {
+	var result string
+	err := conn.timeZoneValue(ctx, "SELECT DBTIMEZONE FROM DUAL", &result)
+	if err != nil {
+		return err
+	}
+	return conn.setDBTimeZone(result)
+}
+
+func (conn *Connection) setDBTimeZone(result string) error {
+	// The sign applies to both hours and minutes, including -00:30.
+	parsed, err := time.Parse("-07:00", result)
+	if err != nil {
+		return err
+	}
+	_, offset := parsed.Zone()
+	conn.dbTimeZone = time.FixedZone(result, offset)
 	return nil
 }
 
 // Begin a transaction
 func (conn *Connection) Begin() (driver.Tx, error) {
-	if conn.chenCursor.owner != nil {
-		return nil, errChenCursorBusy
-	}
 	conn.tracer.Print("Begin transaction")
 	conn.autoCommit = false
 	return &Transaction{conn: conn, ctx: context.Background()}, nil
 }
 
 func (conn *Connection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if conn.chenCursor.owner != nil {
-		return nil, errChenCursorBusy
-	}
 	if opts.ReadOnly {
 		return nil, errors.New("readonly transaction is not supported")
 	}
@@ -643,14 +693,6 @@ func (conn *Connection) Close() (err error) {
 	tracer.Print("Close")
 	// var err error = nil
 	if conn.session != nil {
-		if conn.chenCursor.owner != nil {
-			closeErr := conn.closeChenCursor()
-			defer func() {
-				if closeErr != nil {
-					err = closeErr
-				}
-			}()
-		}
 		err = conn.Logoff()
 		if err != nil {
 			tracer.Print("Logoff with error: ", err)
@@ -1156,9 +1198,6 @@ func (conn *Connection) BulkInsert(sqlText string, rowNum int, columns ...[]driv
 }
 
 func (conn *Connection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if conn.chenCursor.owner != nil {
-		return nil, errChenCursorBusy
-	}
 	stmt := NewStmt(query, conn)
 	stmt.autoClose = true
 	result, err := stmt.ExecContext(ctx, args)
@@ -1205,11 +1244,6 @@ func WrapRefCursor(ctx context.Context, q Querier, cursor *RefCursor) (*sql.Rows
 }
 
 func (conn *Connection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if ctx != nil {
-		if cursor, ok := ctx.Value(chenCursorKey{}).(*ChenReadCursor); ok {
-			return conn.queryChenCursor(ctx, cursor, query, args)
-		}
-	}
 	if query == wrapResultset {
 		return args[0].Value.(driver.Rows), nil
 	}
@@ -1217,7 +1251,11 @@ func (conn *Connection) QueryContext(ctx context.Context, query string, args []d
 	stmt.autoClose = true
 	rows, err := stmt.QueryContext(ctx, args)
 	if err != nil {
-		_ = stmt.Close()
+		// Keep the query error. An independent cleanup failure makes
+		// this session unsuitable for another statement.
+		if closeErr := stmt.Close(); closeErr != nil {
+			conn.setBad()
+		}
 	}
 	return rows, err
 }
@@ -1376,6 +1414,9 @@ func (conn *Connection) setBad() {
 	conn.bad = true
 }
 
+// database/sql must discard a connection after a fatal protocol error.
+func (conn *Connection) IsValid() bool { return !conn.bad }
+
 func (conn *Connection) ResetSession(_ context.Context) error {
 	if conn.bad {
 		return driver.ErrBadConn
@@ -1395,21 +1436,14 @@ func (conn *Connection) dataTypeNegotiation() error {
 	if err != nil {
 		return err
 	}
-	conn.dbTimeZone, err = conn.dataNego.read(conn.session)
+	zone, err := conn.dataNego.read(conn.session)
 	if err != nil {
 		return err
 	}
-	if conn.dbTimeZone == nil {
-		conn.tracer.Print("DB timezone not retrieved in data type negotiation")
-		conn.tracer.Print("try to query DB timezone")
-		err = conn.getDBTimeZone()
-		if err != nil {
-			conn.tracer.Print("error during get DB timezone: ", err)
-			conn.tracer.Print("set DB timezone to: UTC(+00:00)")
-			conn.dbTimeZone = time.UTC
-		}
+	// Renegotiation must not start a nested query while reading a response.
+	if zone != nil {
+		conn.dbTimeZone = zone
 	}
-	conn.tracer.Print("DB timezone: ", conn.dbTimeZone)
 	conn.session.TTCVersion = conn.dataNego.CompileTimeCaps[7]
 	conn.session.UseBigScn = conn.tcpNego.ServerCompileTimeCaps[7] >= 8
 	if conn.tcpNego.ServerCompileTimeCaps[7] < conn.session.TTCVersion {

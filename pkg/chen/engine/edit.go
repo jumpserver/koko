@@ -107,10 +107,6 @@ func (v *Server) editConsole(w http.ResponseWriter, r *http.Request) (*session, 
 // Status and close use only the logical handle. Wait through cleanup, but
 // reject an active or queued execution even before it owns the console lock.
 func (c *console) lockTableOperation(w http.ResponseWriter, r *http.Request, s *session, needsConnection bool) (*session, *console, context.Context, func()) {
-	return c.lockTableRequest(w, r, s, needsConnection, nil)
-}
-
-func (c *console) lockTableRequest(w http.ResponseWriter, r *http.Request, s *session, needsConnection bool, first *browseRequest) (*session, *console, context.Context, func()) {
 	if c.browse != nil && !needsConnection {
 		s.mu.Lock()
 		busy := c.executionConflictLocked(true)
@@ -150,7 +146,7 @@ func (c *console) lockTableRequest(w http.ResponseWriter, r *http.Request, s *se
 	if c.browse != nil && needsConnection {
 		checkout, finish := context.WithCancel(r.Context())
 		detach := context.AfterFunc(c.ctx, finish)
-		err := c.checkoutTable(checkout, s, false, first)
+		err := c.checkoutBrowse(checkout, s, false)
 		detach()
 		finish()
 		if err != nil {
@@ -268,8 +264,6 @@ func (v *Server) resolveSource(ctx context.Context, s *session, c *console, r *R
 			}
 			settings = pageContextJSON(facts)
 			publishedColumns = &table
-		} else if c.browse.postgresSettings != "" {
-			settings = c.browse.postgresSettings
 		} else if current != nil {
 			settings = current.fingerprint
 		} else {

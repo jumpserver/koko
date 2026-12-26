@@ -31,21 +31,20 @@ type browseFilter struct {
 	Children []browseFilter `json:"children,omitempty"`
 }
 type browseRequest struct {
-	opened             *sqlservice.BrowseSnapshot // consumed within this request, never decoded from the client
-	ConfirmReexecution bool                       `json:"confirm_reexecution,omitempty"`
-	Schema             string                     `json:"schema"`
-	Table              string                     `json:"table"`
-	SourceResultID     string                     `json:"source_result_id,omitempty"`
-	Action             string                     `json:"action,omitempty"` // page (default), refresh, append, count, export
-	Where              string                     `json:"where,omitempty"`
-	Filter             *browseFilter              `json:"filter,omitempty"`
-	Sort               []browseOrder              `json:"sort,omitempty"`
-	Offset             int                        `json:"offset"`
-	PageSize           int                        `json:"page_size"`
-	Format             string                     `json:"format,omitempty"`
-	RequestID          string                     `json:"request_id"`
-	SubmitReview       bool                       `json:"submit_review"`
-	ConfirmWarnings    bool                       `json:"confirm_warnings"`
+	ConfirmReexecution bool          `json:"confirm_reexecution,omitempty"`
+	Schema             string        `json:"schema"`
+	Table              string        `json:"table"`
+	SourceResultID     string        `json:"source_result_id,omitempty"`
+	Action             string        `json:"action,omitempty"` // page (default), refresh, append, count, export
+	Where              string        `json:"where,omitempty"`
+	Filter             *browseFilter `json:"filter,omitempty"`
+	Sort               []browseOrder `json:"sort,omitempty"`
+	Offset             int           `json:"offset"`
+	PageSize           int           `json:"page_size"`
+	Format             string        `json:"format,omitempty"`
+	RequestID          string        `json:"request_id"`
+	SubmitReview       bool          `json:"submit_review"`
+	ConfirmWarnings    bool          `json:"confirm_warnings"`
 }
 type BrowsePage struct {
 	RequiresReexecution bool          `json:"requires_reexecution_confirmation,omitempty"`
@@ -73,10 +72,10 @@ type BrowseCount struct {
 	Total          string `json:"total"`
 }
 type browsePlan struct {
-	context                             string // captured session semantics for source-bound reads
-	reexecutionConfirmed                bool
-	oraclePreview                       bool // only for this initial bounded page
-	fetchSize                           int  // final append may be smaller than the selected batch size
+	context              string // captured session semantics for source-bound reads
+	reexecutionConfirmed bool
+
+	fetchSize                           int // final append may be smaller than the selected batch size
 	view                                BrowsePage
 	serverVersion                       sqlservice.MySQLServerVersion
 	table                               sqlservice.EditTable
@@ -190,7 +189,7 @@ func (v *Server) browseTable(w http.ResponseWriter, r *http.Request) {
 	}
 	// The authenticated handle above is pinned under console.mu through
 	// admission. A logical PG open can include its catalog read in checkout.
-	s, c, ctx, done := c.lockTableRequest(w, r, s, true, &req)
+	s, c, ctx, done := c.lockTableOperation(w, r, s, true)
 	if s == nil {
 		return
 	}
@@ -262,7 +261,6 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			return nil, errors.New("A result-bound request cannot replace its filter or target")
 		}
 		*p = *previous
-		p.oraclePreview = false
 		p.reexecutionConfirmed = req.ConfirmReexecution
 		p.action = req.Action
 		p.sourceResultID = req.SourceResultID
@@ -291,29 +289,8 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 		var scope sqlservice.Context
 		var opened sqlservice.BrowseSnapshot
 		open := func(scope sqlservice.Context) error {
-			if req.opened != nil {
-				opened = *req.opened
-				if len(opened.Columns) > 0 {
-					return nil
-				}
-				// As in OpenBrowseTable, restricted optional catalogs and an
-				// empty exact-case match need the original visibility checks.
-				t, err := sqlservice.LoadBrowseTable(ctx, c.conn, d, scope, req.Schema, req.Table)
-				if err != nil {
-					return errors.New("This table is unavailable for authorized browsing; open it as a normal query")
-				}
-				opened = sqlservice.BrowseSnapshot{EditTable: t}
-				return nil
-			}
 			var err error
-			if d == dialect.Oracle && c.browse != nil && c.browse.lease != nil && c.browse.lease.settings != "" &&
-				c.browse.lease.scope == scope && req.Schema == scope.Schema && req.Offset == 0 &&
-				(req.PageSize == 0 || req.PageSize == 50) && req.Where == "" && req.Filter == nil &&
-				len(req.Sort) == 0 && !req.SubmitReview && !req.ConfirmWarnings && !s.grant.Config.OracleSYSDBA {
-				opened, err = sqlservice.ReopenOracleBrowseTable(ctx, c.conn, scope, req.Table)
-			} else {
-				opened, err = sqlservice.OpenBrowseTable(ctx, c.conn, d, scope, req.Schema, req.Table)
-			}
+			opened, err = sqlservice.OpenBrowseTable(ctx, c.conn, d, scope, req.Schema, req.Table)
 			if err != nil {
 				return errors.New("This table is unavailable for authorized browsing; open it as a normal query")
 			}
@@ -332,6 +309,9 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			scope, p.options, p.context = state.scope, state.options, state.fingerprint
 		} else if d == dialect.MySQL {
 			state, err := readMySQLSession(ctx, c.conn)
+			if err != nil && err != errMySQLSettingsUnavailable {
+				return nil, err
+			}
 			if err == nil {
 				scope, p.options, p.context = state.scope, state.options, state.fingerprint
 			}
@@ -368,8 +348,6 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 		}
 		table := opened.EditTable
 		p.table = table
-		p.oraclePreview = opened.NarrowOraclePage && req.Action == "page" && req.Offset == 0 &&
-			req.Where == "" && req.Filter == nil && len(req.Sort) == 0
 		p.serverVersion = version
 		p.view = BrowsePage{Supported: reason == "", Reason: reason, ServerVersion: version.Product, Database: table.Database, Schema: table.Schema, Table: table.Table, Where: strings.TrimSpace(req.Where), Filter: req.Filter, Sort: append([]browseOrder{}, req.Sort...), Offset: req.Offset, PageSize: req.PageSize, MaxPageSize: min(1000, v.opts.MaxRows), MaxOffset: browseMaxOffset, MaxLoadedRows: v.opts.MaxRows}
 		p.view.RequiresReexecution = table.View
