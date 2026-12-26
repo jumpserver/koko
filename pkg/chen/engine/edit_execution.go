@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jumpserver/koko/pkg/chen/core"
@@ -14,7 +15,8 @@ import (
 // Never replay a save after an uncertain commit or a nontransactional failure.
 func (v *Server) runEdits(s *session, c *console, e *execution) {
 	c.mu.Lock()
-	var touched bool
+	var touched, attempted, rolledBack, nontransactional bool
+	applied := 0
 	defer func() {
 		e.finishDatabaseWork()
 		e.stopDeadline()
@@ -24,6 +26,16 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		}
 		if touched && c.manualTx != nil {
 			c.transactionActivity = time.Now()
+		}
+		// Only the receipt and masked audit text survive a terminal save.
+		// Never retain raw binds or full policy SQL in console history.
+		s.mu.Lock()
+		delete(s.editPlans, e.edit.id)
+		e.edit.commands, e.edit.schemaFingerprint, e.edit.replaySQL = nil, "", ""
+		e.policyWarnings = nil
+		s.mu.Unlock()
+		if c.browse != nil && c.browse.lease != nil && !c.browse.worker {
+			c.releaseBrowse(s, false)
 		}
 		c.mu.Unlock()
 	}()
@@ -42,6 +54,9 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		outcome := "pending"
 		if view.Edit != nil {
 			outcome = view.Edit.Outcome
+			if view.Edit.NotSent && outcome == "pending" {
+				outcome = "not_sent"
+			}
 			event.Detail += fmt.Sprintf("\nOutcome: %s · affected rows: %d", outcome, view.Edit.AffectedRows)
 		}
 		audit.Output = fmt.Sprintf("execution_id=%s edit_plan=%s state=%s outcome=%s", view.ID, e.edit.id, view.Status, outcome)
@@ -75,17 +90,15 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 				status = "failed"
 			}
 		}
-		end := time.Now()
-		v.update(s, e, func(x *ExecutionView) { x.AuditStatus = status; x.FinishedAt = &end })
-		if v.journal(s, e, "finished") != nil {
-			v.update(s, e, func(x *ExecutionView) { x.AuditStatus = "failed" })
-		}
+		v.finishReceipt(s, c, e, status, statementReceipt{})
 	}()
 	failEdit := func(err error) {
 		e.finishDatabaseWork()
 		if c.manual && touched && c.manualTx != nil {
 			if cleanupErr := v.finishManualTransaction(s, c, e, false); cleanupErr != nil {
 				err = cleanupErr
+			} else {
+				rolledBack = true
 			}
 		}
 		status := "failed"
@@ -93,14 +106,24 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 			status = "canceled"
 		}
 		api := editSafeFailure(err)
-		if api.Code == "transaction_outcome_unknown" || api.Code == "edit_nontransactional_failed" {
+		if api.Code == "transaction_outcome_unknown" || api.Code == "edit_rollback_unknown" || nontransactional {
 			status = "unknown"
-			v.update(s, e, func(x *ExecutionView) { x.Edit.Outcome = "unknown"; x.Edit.RefreshRequired = true })
 		}
 		if status == "canceled" && e.deadlineExpired.Load() {
 			api = safeDatabaseError(context.DeadlineExceeded)
 		}
-		v.update(s, e, func(x *ExecutionView) { x.Status = status; x.Error = api })
+		v.update(s, e, func(x *ExecutionView) {
+			x.Status, x.Error = status, api
+			x.Edit.NotSent = !attempted
+			if status == "unknown" {
+				x.Edit.Outcome, x.Edit.RefreshRequired = "unknown", true
+				if nontransactional {
+					x.Edit.AffectedRows, x.Edit.DatabaseCommitted = applied, applied > 0
+				}
+			} else if rolledBack {
+				x.Edit.Outcome, x.Edit.RefreshRequired = "rolled_back", c.manual
+			}
+		})
 	}
 	startAudit := audit
 	// Show the masked SQL on the start frame only, before execution or policy rejection.
@@ -131,7 +154,13 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	for _, command := range e.edit.commands {
 		policy = append(policy, command.policySQL)
 	}
-	if err := v.authorizeExecution(s, e, policy, &audit); err != nil {
+	// Keep the exact policy identities for this dispatch only. An approval
+	// cannot cover a different rule after the wait or between commands.
+	approved, err := v.objectPolicies(e.ctx, s, policy)
+	if err == nil {
+		err = v.authorizeExecution(s, e, policy, &audit)
+	}
+	if err != nil {
 		var pe *core.PolicyError
 		if errors.As(err, &pe) {
 			audit.RiskLevel, audit.ACLID, audit.GroupID = pe.RiskLevel, pe.ACLID, pe.GroupID
@@ -151,7 +180,7 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	p := e.edit
 	s.mu.Lock()
 	result := s.results[p.resultID]
-	unavailable := p.used || time.Now().After(p.expires) || result == nil || result.editStale || s.closed
+	unavailable := !p.claimed || p.used || time.Now().After(p.expires) || !p.matchesTransaction(c) || !s.editResultLiveLocked(c, result)
 	if !unavailable {
 		p.used = true
 	}
@@ -163,6 +192,14 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	if p.source == "csv" && !s.grant.Permissions.Upload {
 		failEdit(editError("upload_permission_denied", "CSV import is not permitted"))
 		return
+	}
+	// Approval may take arbitrarily long. Acquire a fresh, private writer
+	// only now and never return it to the read pool, even on rollback.
+	if c.browse != nil {
+		if err := c.checkoutBrowse(e.ctx, s, true); err != nil {
+			failEdit(editError("browse_unavailable", "Could not acquire a private edit connection"))
+			return
+		}
 	}
 	// Revalidate table metadata immediately before touching data. Existing
 	// previews cannot outlive changed PK/type/generated-column definitions.
@@ -177,6 +214,14 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		failEdit(editError("edit_schema_changed", "Table metadata changed; refresh and preview the changes again"))
 		return
 	}
+	if e.ctx.Err() != nil || e.cancelRequested.Load() || time.Now().After(p.expires) || !p.matchesTransaction(c) || !s.editResultLive(c, result) {
+		failEdit(editError("edit_plan_expired", "Refresh this result and create a new preview"))
+		return
+	}
+	if err := v.recheckObjectPolicies(e.ctx, s, approved, policy...); err != nil {
+		failEdit(editError("command_policy_changed", "Command policy changed. Review the changes again before saving."))
+		return
+	}
 	started := time.Now()
 	v.update(s, e, func(x *ExecutionView) { x.Status = "running"; x.StartedAt = &started })
 	if err := v.beginManualTransaction(s, c, e); err != nil {
@@ -186,44 +231,28 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	if c.manual {
 		touched = true
 	}
-	boundary, err := beginEditBoundary(e.ctx, c, s.grant.Dialect())
+	boundary, err := beginEditBoundary(e.ctx, c, s.grant.Dialect(), resolved.table.Transactional)
 	if err != nil {
 		failEdit(err)
 		return
 	}
 	touched = true
-	attempted := false
-	applied := 0
-	markNontransactionalFailure := func() {
-		s.mu.Lock()
-		result.editStale = true
-		s.mu.Unlock()
-		v.update(s, e, func(x *ExecutionView) {
-			x.Status = "unknown"
-			x.Error = editError("edit_nontransactional_failed", "The save failed on a nontransactional table. Some changes may already be saved; refresh and verify the data before saving again.")
-			x.Edit.Outcome = "unknown"
-			x.Edit.AffectedRows = applied
-			x.Edit.DatabaseCommitted = applied > 0
-			x.Edit.RefreshRequired = true
-		})
-	}
 	rollback := func(cause error) {
 		e.finishDatabaseWork()
 		// A successful ROLLBACK does not undo changes to a nontransactional
 		// table. Do not report those changes as rolled back.
-		nontransactional := attempted && !resolved.table.Transactional
+		nontransactional = attempted && !resolved.table.Transactional
 		if nontransactional {
 			cause = editError("edit_nontransactional_failed", "The save failed on a nontransactional table. Some changes may already be saved; refresh and verify the data before saving again.")
-			defer markNontransactionalFailure()
+			s.mu.Lock()
+			result.editStale = true
+			s.mu.Unlock()
 		}
 		if c.manual {
 			// A manual-mode error rolls back the entire user transaction, not
 			// just the grid savepoint. A doomed SQL Server transaction can no
 			// longer roll back to a savepoint but can still roll back in full.
 			boundary.restoreOracleTransaction()
-			if !nontransactional {
-				v.update(s, e, func(x *ExecutionView) { x.Edit.Outcome = "rolled_back" })
-			}
 			failEdit(cause)
 			return
 		}
@@ -232,17 +261,13 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		done()
 		if rollbackErr != nil {
 			invalidateEditConnection(s, c)
-			v.update(s, e, func(x *ExecutionView) {
-				x.Status = "unknown"
-				x.Error = editError("edit_rollback_unknown", "Rollback could not be confirmed. Reconnect and verify the data before repeating this save")
-				x.Edit.Outcome = "unknown"
-				x.Edit.RefreshRequired = true
-			})
+			s.mu.Lock()
+			result.editStale = true
+			s.mu.Unlock()
+			failEdit(editError("edit_rollback_unknown", "Rollback could not be confirmed. Reconnect and verify the data before repeating this save"))
 			return
 		}
-		if !nontransactional {
-			v.update(s, e, func(x *ExecutionView) { x.Edit.Outcome = "rolled_back" })
-		}
+		rolledBack = !nontransactional
 		failEdit(cause)
 	}
 	for _, command := range p.commands {
@@ -250,8 +275,16 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 			rollback(editError("edit_canceled", "Save was canceled and its changes were rolled back"))
 			return
 		}
-		if err := s.grant.Check(); err != nil {
+		if err := s.grant.Check(); err != nil || p.source == "csv" && !s.grant.Permissions.Upload {
 			rollback(editError("session_unavailable", "Session changed; this save was rolled back"))
+			return
+		}
+		if !attempted && (time.Now().After(p.expires) || !s.editResultLive(c, result)) {
+			rollback(editError("edit_plan_expired", "Refresh this result and create a new preview"))
+			return
+		}
+		if err := v.recheckObjectPolicies(e.ctx, s, approved, command.policySQL); err != nil {
+			rollback(editError("command_policy_changed", "Command policy changed. Review the changes again before saving."))
 			return
 		}
 		if warning, ok := e.policyWarnings[command.policySQL]; ok {
@@ -274,6 +307,9 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		}
 		count, countErr := result.RowsAffected()
 		if countErr != nil || count != 1 {
+			if !resolved.table.Transactional && countErr == nil && count > 0 && count <= int64(math.MaxInt-applied) {
+				applied += int(count)
+			}
 			rollback(editError("edit_conflict", "The primary-key row was not found, or the operation did not affect exactly one row. This save was rolled back; refresh the data and try again."))
 			return
 		}
@@ -284,7 +320,7 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 		rollback(editError("edit_canceled", "Save was canceled and its changes were rolled back"))
 		return
 	}
-	if err := s.grant.Check(); err != nil {
+	if err := s.grant.Check(); err != nil || p.source == "csv" && !s.grant.Permissions.Upload {
 		rollback(editError("session_unavailable", "Session changed; this save was rolled back"))
 		return
 	}
@@ -311,6 +347,9 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 			x.Error = editError("edit_commit_unknown", "Commit was sent but not confirmed. Verify the data before repeating this save")
 			x.Edit.Outcome = "unknown"
 			x.Edit.RefreshRequired = true
+			if !resolved.table.Transactional {
+				x.Edit.AffectedRows, x.Edit.DatabaseCommitted = applied, applied > 0
+			}
 		})
 		return
 	}
@@ -320,7 +359,8 @@ func (v *Server) runEdits(s *session, c *console, e *execution) {
 	if c.manual {
 		v.publishTransaction(s, c, e, "")
 	}
-	v.update(s, e, func(x *ExecutionView) {
+	// The SQL outcome is final. The deferred audit emits this receipt.
+	e.updateView(func(x *ExecutionView) {
 		x.Status = "succeeded"
 		x.Edit.ChangesApplied = true
 		x.Edit.DatabaseCommitted = boundary.tx != nil || !resolved.table.Transactional

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
@@ -71,18 +72,70 @@ type BrowseCount struct {
 	Total          string `json:"total"`
 }
 type browsePlan struct {
-	context                                                          string // captured session semantics for source-bound reads
-	reexecutionConfirmed                                             bool
-	fetchSize                                                        int // final append may be smaller than the selected batch size
-	view                                                             BrowsePage
-	serverVersion                                                    sqlservice.MySQLServerVersion
-	table                                                            sqlservice.EditTable
-	options                                                          sqlservice.AnalyzeOptions
-	sql, policySQL, fullSQL, fullPolicySQL, countSQL, countPolicySQL string
-	pageBaseSQL, pageBasePolicySQL, orderSQL                         string
-	replayPredicate                                                  string // Only validated identifiers, operators and placeholders.
-	args                                                             []any
-	fingerprint, action, sourceResultID                              string
+	context              string // captured session semantics for source-bound reads
+	reexecutionConfirmed bool
+
+	fetchSize                           int // final append may be smaller than the selected batch size
+	view                                BrowsePage
+	serverVersion                       sqlservice.MySQLServerVersion
+	table                               sqlservice.EditTable
+	options                             sqlservice.AnalyzeOptions
+	sql, policySQL, fullSQL, orderSQL   string
+	fromSQL, fromPolicySQL              string // validated FROM and predicate, without ordering
+	replayPredicate                     string // Only validated identifiers, operators and placeholders.
+	args                                []any
+	fingerprint, action, sourceResultID string
+}
+
+func browseSourceChanged() *APIError {
+	return &APIError{"browse_source_changed", "The table or view changed; reopen it before browsing"}
+}
+
+// The worker must validate the live connection after queuing. A subsequent
+// namespace switch invalidates the table check, even for a qualified name.
+func (e *execution) prepareReadContext(c *console, d dialect.ID, source string) (*sourceReadContext, bool, error) {
+	if d == dialect.PostgreSQL && e.browse != nil && e.browse.plan != nil {
+		p := e.browse.plan
+		if p.view.Schema != "" && p.view.Table != "" {
+			return e.postgresBrowseContext(c, p, source)
+		}
+	}
+	if d == dialect.Oracle && e.browse != nil && e.browse.plan != nil {
+		p := e.browse.plan
+		if !p.table.View && p.view.Schema != "" && p.view.Table != "" {
+			current, err := oracleBrowseTableContext(e.ctx, c.conn, p.view.Schema, p.view.Table)
+			if err != nil {
+				return nil, false, err
+			}
+			guard, err := compareSourceReadContext(e.ctx, c, d, source, current)
+			return guard, guard == nil && err == nil, err
+		}
+	}
+	guard, err := prepareSourceReadContext(e.ctx, c, d, source)
+	return guard, false, err
+}
+
+// Read the worker's settings and object kind on one snapshot. A namespace
+// change must still be restored and the target rechecked after the switch.
+func (e *execution) postgresBrowseContext(c *console, p *browsePlan, source string) (*sourceReadContext, bool, error) {
+	var v [7]string
+	var view sql.NullBool
+	const q = "SELECT " + postgresPageSettings + ", (" + sqlservice.PostgresBrowseKindSQL + ")"
+	err := c.conn.QueryRowContext(e.ctx, q, p.view.Schema, p.view.Table).Scan(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &view)
+	if err != nil {
+		return nil, false, err
+	}
+	if v[3] != "on" {
+		return nil, false, sourceContextChanged()
+	}
+	guard, err := compareSourceReadContext(e.ctx, c, dialect.PostgreSQL, source, pageContextJSON(v[:]))
+	if err != nil || guard != nil {
+		return guard, false, err
+	}
+	if !view.Valid || view.Bool != p.table.View || view.Bool && !p.reexecutionConfirmed {
+		return nil, false, browseSourceChanged()
+	}
+	return nil, true, nil
 }
 
 func (v *Server) browseTable(w http.ResponseWriter, r *http.Request) {
@@ -134,15 +187,39 @@ func (v *Server) browseTable(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_browse", "Page size or offset exceeds the browse limit")
 		return
 	}
-	s, c, ctx, done := v.editConsole(w, r)
+	// The authenticated handle above is pinned under console.mu through
+	// admission. A logical PG open can include its catalog read in checkout.
+	s, c, ctx, done := c.lockTableOperation(w, r, s, true)
 	if s == nil {
 		return
 	}
+	var first *firstPageRequest
+	if c.browse != nil {
+		if req.Action == "page" && req.SourceResultID == "" && req.Offset == 0 && req.Where == "" &&
+			req.Filter == nil && len(req.Sort) == 0 && !req.SubmitReview && !req.ConfirmWarnings {
+			first = requestedFirstPage(r)
+			if first != nil {
+				// On acceptance the worker needs this lock before we wait for
+				// its receipt. Rejected requests still release the reader here.
+				done = sync.OnceFunc(done)
+				first.handoff = done
+			}
+		}
+		defer done()
+	}
 	p, err := v.resolveBrowse(ctx, s, c, req)
+	if err == nil && c.browse != nil {
+		l := c.browse.lease
+		if p.table.Schema != l.scope.Schema || p.table.Database != l.scope.Database || l.settings != "" && p.context != l.settings || !s.browsers.current(l) {
+			err = sourceContextChanged()
+		}
+	}
 	if err == nil {
 		err = v.auditCatalog(ctx, s, c, "table-browse")
 	}
-	done()
+	if c.browse == nil {
+		done()
+	}
 	if err != nil {
 		var api *APIError
 		if errors.As(err, &api) {
@@ -153,9 +230,13 @@ func (v *Server) browseTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.fingerprint = string(fingerprint)
+	if p.table.View || !p.view.Supported || p.view.RequiresReexecution {
+		first = nil
+	}
 	v.submitExecution(w, r, executionIntent{
-		export: req.Action == "export",
-		browse: &editBrowse{Schema: p.view.Schema, Table: p.view.Table, plan: p},
+		firstPage: first,
+		export:    req.Action == "export",
+		browse:    &editBrowse{Schema: p.view.Schema, Table: p.view.Table, plan: p},
 	}, &executionRequest{
 		SQL: p.policySQL, RequestID: req.RequestID, Format: req.Format,
 		SubmitReview: req.SubmitReview, ConfirmWarnings: req.ConfirmWarnings,
@@ -173,7 +254,7 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			return nil, errors.New("Browse result does not belong to this console")
 		}
 		previous := result.browse.plan
-		if !previous.view.Supported {
+		if !previous.view.Supported || previous.context == "" {
 			return nil, errors.New("This result supports cached browsing only: " + previous.view.Reason)
 		}
 		if req.Where != "" || req.Filter != nil || len(req.Sort) != 0 || req.Schema != "" || req.Table != "" {
@@ -206,10 +287,31 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			return nil, errors.New("Select a table to browse")
 		}
 		var scope sqlservice.Context
-		if state := c.initialMySQL; state != nil {
+		var opened sqlservice.BrowseSnapshot
+		open := func(scope sqlservice.Context) error {
+			var err error
+			opened, err = sqlservice.OpenBrowseTable(ctx, c.conn, d, scope, req.Schema, req.Table)
+			if err != nil {
+				return errors.New("This table is unavailable for authorized browsing; open it as a normal query")
+			}
+			return nil
+		}
+		// PostgreSQL pins the database at login. On Oracle the database is the
+		// service alias. A fully qualified target needs no namespace lookup.
+		if req.Schema != "" && c.context.Database != "" && (d == dialect.PostgreSQL || d == dialect.Oracle) {
+			if err := open(c.context); err != nil {
+				return nil, err
+			}
+			if len(opened.Settings) != 0 {
+				p.context = pageContextJSON(opened.Settings)
+			}
+		} else if state := c.initialMySQL; state != nil {
 			scope, p.options, p.context = state.scope, state.options, state.fingerprint
 		} else if d == dialect.MySQL {
 			state, err := readMySQLSession(ctx, c.conn)
+			if err != nil && err != errMySQLSettingsUnavailable {
+				return nil, err
+			}
 			if err == nil {
 				scope, p.options, p.context = state.scope, state.options, state.fingerprint
 			}
@@ -234,10 +336,17 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 		if err != nil {
 			return nil, err
 		}
-		table, err := sqlservice.LoadBrowseTable(ctx, c.conn, d, scope, req.Schema, req.Table)
-		if err != nil {
-			return nil, errors.New("This table is unavailable for authorized browsing; open it as a normal query")
+		if p.context == "" && reason == "" {
+			// The live namespace is enough to open a table once. It cannot
+			// replace the original settings, role and identity on later reads.
+			reason = "Session settings could not be verified; reopen this table to continue"
 		}
+		if len(opened.Columns) == 0 {
+			if err := open(scope); err != nil {
+				return nil, err
+			}
+		}
+		table := opened.EditTable
 		p.table = table
 		p.serverVersion = version
 		p.view = BrowsePage{Supported: reason == "", Reason: reason, ServerVersion: version.Product, Database: table.Database, Schema: table.Schema, Table: table.Table, Where: strings.TrimSpace(req.Where), Filter: req.Filter, Sort: append([]browseOrder{}, req.Sort...), Offset: req.Offset, PageSize: req.PageSize, MaxPageSize: min(1000, v.opts.MaxRows), MaxOffset: browseMaxOffset, MaxLoadedRows: v.opts.MaxRows}
@@ -250,21 +359,7 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			p.view.PageSize = min(50, p.view.MaxPageSize)
 		}
 		if !p.view.Supported {
-			if p.view.Where != "" || p.view.Filter != nil || len(p.view.Sort) > 0 || p.view.Offset != 0 {
-				return nil, errors.New("This connection supports cached browsing only: " + p.view.Reason)
-			}
-			// Initial page_size is a preference; legacy browsing retains its cache bound.
-			p.policySQL = "SELECT * FROM " + editQualified(table.Schema, table.Table, d)
-			switch d {
-			case dialect.MariaDB, dialect.OceanBaseMySQL:
-				p.policySQL += " LIMIT " + strconv.Itoa(v.opts.MaxRows+1)
-			case dialect.SQLServer:
-				p.policySQL = "SELECT TOP (" + strconv.Itoa(v.opts.MaxRows+1) + ") * FROM " + editQualified(table.Schema, table.Table, d)
-			default:
-				p.policySQL += " FETCH FIRST " + strconv.Itoa(v.opts.MaxRows+1) + " ROWS ONLY"
-			}
-			p.sql = p.policySQL
-			return p, nil
+			return p.openCached(d)
 		}
 		if p.view.Where != "" && p.view.Filter != nil {
 			return nil, errors.New("Choose structured conditions or a handwritten WHERE")
@@ -334,28 +429,26 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 			predicate = " WHERE " + predicate
 			policy = " WHERE " + policy
 		}
-		p.fullSQL = "SELECT *" + base + predicate
-		p.fullPolicySQL = "SELECT *" + base + policy
-		count := "SELECT COUNT(*)"
-		switch d {
-		case dialect.PostgreSQL:
-			count = "SELECT pg_catalog.count(*)"
-		case dialect.DB2:
-			count = "SELECT SYSIBM.COUNT_BIG(*)"
-		case dialect.SQLServer:
-			count = "SELECT COUNT_BIG(*)"
+		p.orderSQL = strings.Join(order, ", ")
+		suffix := ""
+		if p.orderSQL != "" {
+			suffix = " ORDER BY " + p.orderSQL
+		}
+		p.fullSQL = "SELECT *" + base + predicate + suffix
+		p.view.FullSQL = p.fullSQL
+		if policy != predicate {
+			p.view.FullSQL = "SELECT *" + base + policy + suffix
+		}
+		if d == dialect.SQLServer {
 			// Another console may hold an uncommitted write. Report the lock
 			// before the driver's socket timeout discards this browse connection.
 			base += " WITH (NOWAIT)"
 		}
-		p.countSQL, p.countPolicySQL = count+base+predicate, count+base+policy
-		p.pageBaseSQL, p.pageBasePolicySQL = "SELECT *"+base+predicate, "SELECT *"+base+policy
-		p.orderSQL = strings.Join(order, ", ")
-		if len(order) > 0 {
-			p.fullSQL += " ORDER BY " + strings.Join(order, ", ")
-			p.fullPolicySQL += " ORDER BY " + strings.Join(order, ", ")
+		p.fromSQL = base + predicate
+		p.fromPolicySQL = p.fromSQL
+		if policy != predicate {
+			p.fromPolicySQL = base + policy
 		}
-		p.view.FullSQL = p.fullPolicySQL
 	}
 	if p.view.RequiresReexecution && !p.reexecutionConfirmed {
 		return nil, &APIError{"query_reexecution_confirmation_required", "This operation reruns the applied filter; confirm before continuing"}
@@ -367,27 +460,71 @@ func (v *Server) resolveBrowse(ctx context.Context, s *session, c *console, req 
 		}
 		p.fetchSize = min(p.view.PageSize, v.opts.MaxRows-len(previous.Rows))
 	}
-	switch req.Action {
+	p.sql = p.statement(d, p.fullSQL, p.fromSQL)
+	p.policySQL = p.sql
+	if p.fromPolicySQL != p.fromSQL {
+		p.policySQL = p.statement(d, p.view.FullSQL, p.fromPolicySQL)
+	}
+	return p, nil
+}
+
+func (p *browsePlan) openCached(d dialect.ID) (*browsePlan, error) {
+	if p.view.Where != "" || p.view.Filter != nil || len(p.view.Sort) > 0 || p.view.Offset != 0 {
+		return nil, errors.New("This connection supports cached browsing only: " + p.view.Reason)
+	}
+	// Without a replayable plan, refreshing means opening the table anew.
+	// Don't let a post-save refresh silently choose a new namespace.
+	p.view.RequiresReexecution = true
+	target := editQualified(p.table.Schema, p.table.Table, d)
+	limit := strconv.Itoa(p.view.MaxLoadedRows + 1)
+	switch d {
+	case dialect.MySQL, dialect.MariaDB, dialect.OceanBaseMySQL, dialect.PostgreSQL, dialect.ClickHouse:
+		p.sql = "SELECT * FROM " + target + " LIMIT " + limit
+	case dialect.SQLServer:
+		p.sql = "SELECT TOP (" + limit + ") * FROM " + target
+	default:
+		p.sql = "SELECT * FROM " + target + " FETCH FIRST " + limit + " ROWS ONLY"
+	}
+	p.policySQL = p.sql
+	return p, nil
+}
+
+// Construct only the requested action. A normal window uses one lookahead
+// row and never needs an exact count, even on the first or last page.
+func (p *browsePlan) statement(d dialect.ID, full, from string) string {
+	switch p.action {
 	case "count":
-		p.sql, p.policySQL = p.countSQL, p.countPolicySQL
+		switch d {
+		case dialect.PostgreSQL:
+			return "SELECT pg_catalog.count(*)" + from
+		case dialect.DB2:
+			return "SELECT SYSIBM.COUNT_BIG(*)" + from
+		case dialect.SQLServer:
+			return "SELECT COUNT_BIG(*)" + from
+		}
+		return "SELECT COUNT(*)" + from
 	case "export":
-		p.sql, p.policySQL = p.fullSQL, p.fullPolicySQL
+		return full
 	default:
 		size := p.view.PageSize
 		if p.fetchSize > 0 {
 			size = p.fetchSize
 		}
-		p.sql = browsePageSQL(d, p.fullSQL, p.pageBaseSQL, p.orderSQL, p.table.Columns, p.view.Offset, size+1)
-		p.policySQL = browsePageSQL(d, p.fullPolicySQL, p.pageBasePolicySQL, p.orderSQL, p.table.Columns, p.view.Offset, size+1)
+		base := ""
+		if d == dialect.SQLServer || d == dialect.DB2 {
+			base = "SELECT *" + from
+		}
+		return browsePageSQL(d, full, base, p.orderSQL, p.table.Columns, p.view.Offset, size+1)
 	}
-	return p, nil
 }
 
 func validateBrowseWhere(ctx context.Context, c *console, d dialect.ID, p *browsePlan) error {
 	if p.view.Where == "" {
 		return nil
 	}
-	if d == dialect.PostgreSQL {
+	// PostgreSQL fingerprints are issued only with standard_conforming_strings
+	// on, and are verified on the worker before this predicate is used.
+	if d == dialect.PostgreSQL && p.context == "" {
 		var standard string
 		if err := c.conn.QueryRowContext(ctx, "SHOW standard_conforming_strings").Scan(&standard); err != nil {
 			return err
@@ -500,7 +637,7 @@ func (v *Server) browseAppendSource(s *session, consoleID string, p *browsePlan)
 	return result, nil
 }
 
-func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) error {
+func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows, receipt *statementReceipt) error {
 	defer rows.Close()
 	p := e.browse.plan
 	previous, err := v.browseAppendSource(s, e.view.ConsoleID, p)
@@ -513,9 +650,9 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 	if err != nil {
 		return err
 	}
-	published := false
+	staged := false
 	defer func() {
-		if !published {
+		if !staged {
 			s.mu.Lock()
 			s.resultBytes -= batch.memoryBytes
 			s.mu.Unlock()
@@ -540,14 +677,14 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 		return err
 	}
 	recordResultReplay(e, []*Result{batch}, s.grant)
-	// Publish a new snapshot under the same ID. Existing readers and cached
+	// Prepare a new snapshot under the same ID. Existing readers and cached
 	// exports keep immutable prefix slices; cells and opaque row refs never move.
 	merged := *previous
-	merged.Rows = append(slices.Clone(previous.Rows), batch.Rows...)
-	merged.original = append(slices.Clone(previous.original), batch.original...)
-	merged.masked = append(slices.Clone(previous.masked), batch.masked...)
-	merged.copyLossy = append(slices.Clone(previous.copyLossy), batch.copyLossy...)
-	merged.rowRefs = append(slices.Clone(previous.rowRefs), batch.rowRefs...)
+	merged.Rows = slices.Concat(previous.Rows, batch.Rows)
+	merged.original = slices.Concat(previous.original, batch.original)
+	merged.masked = slices.Concat(previous.masked, batch.masked)
+	merged.copyLossy = slices.Concat(previous.copyLossy, batch.copyLossy)
+	merged.rowRefs = slices.Concat(previous.rowRefs, batch.rowRefs)
 	merged.TotalRows = len(merged.Rows)
 	merged.memoryBytes += batch.memoryBytes
 	merged.Truncated = batch.Truncated
@@ -565,13 +702,10 @@ func (v *Server) collectBrowseAppend(s *session, e *execution, rows *sql.Rows) e
 		s.mu.Unlock()
 		return errors.New("Browse result was released or changed; restart continuous scrolling")
 	}
-	s.results[merged.ID] = &merged
 	s.mu.Unlock()
-	published = true
-	v.update(s, e, func(x *ExecutionView) {
-		x.ResultIDs = append(x.ResultIDs, merged.ID)
-		x.StatementResults = append(x.StatementResults, StatementResult{ResultID: merged.ID, SourceSQL: merged.SourceSQL})
-	})
+	receipt.prefix = previous
+	receipt.add([]*Result{&merged})
+	staged = true
 	return nil
 }
 

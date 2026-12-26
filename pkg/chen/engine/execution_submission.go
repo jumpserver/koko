@@ -30,6 +30,7 @@ type executionRequest struct {
 
 // Internal plans are server-owned and never decoded from the HTTP body.
 type executionIntent struct {
+	firstPage  *firstPageRequest
 	objectPlan *objectPlan
 	export     bool
 	browse     *editBrowse
@@ -72,11 +73,21 @@ func (v *Server) submitExecution(w http.ResponseWriter, r *http.Request, intent 
 	if req.RequestID == "" {
 		req.RequestID = r.Header.Get("Idempotency-Key")
 	}
+	if prepared == nil && !intent.export && req.TransactionAction == "" && req.PlanMode == "" && !req.ConsoleMode && !req.SubmitReview && !req.ConfirmWarnings {
+		intent.firstPage = requestedFirstPage(r)
+	}
 	v.admitExecution(w, s, c, req, intent)
 }
 
 func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, req executionRequest, intent executionIntent) {
 	isExport, browse, queryPage := intent.export, intent.browse, intent.queryPage
+	if c.browse != nil {
+		if browse == nil || browse.plan == nil || queryPage != nil || intent.objectPlan != nil || req.ConsoleMode || req.TransactionAction != "" || req.PlanMode != "" {
+			fail(w, 409, "browse_only", "Use a SQL console for this operation")
+			return
+		}
+		req.Exclusive = true
+	}
 	if req.ConsoleMode && (req.PlanMode != "" || req.TransactionAction != "" || isExport || browse != nil || queryPage != nil) {
 		fail(w, 400, "invalid_console_mode", "Raw console mode requires an ordinary execution request")
 		return
@@ -145,6 +156,9 @@ func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, r
 	ctx, cancel := context.WithCancel(c.ctx)
 	e := &execution{view: ExecutionView{ID: newID("exe_"), ConsoleID: c.id, Status: "queued", ResultIDs: []string{}, StatementResults: []StatementResult{}, AuditStatus: "pending"}, sql: req.SQL, documentVersion: req.DocumentVersion, ctx: ctx, cancel: cancel, cancelDone: make(chan struct{}), submitReview: req.SubmitReview, confirmWarnings: req.ConfirmWarnings}
 	e.exclusive = req.Exclusive
+	if intent.firstPage != nil || c.browse != nil {
+		e.view.RequestID = req.RequestID
+	}
 	e.objectPlan = intent.objectPlan
 	if e.objectPlan != nil {
 		e.view.ObjectPlan = e.objectPlan.outcome()
@@ -177,6 +191,11 @@ func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, r
 	e.startDeadline(s, v.opts.QueryTimeout)
 	select {
 	case c.queue <- e:
+		if c.browse != nil {
+			// browseTable holds console.mu through admission. Only the accepted
+			// execution inherits this connection, never a retry or rejected request.
+			c.browse.worker = true
+		}
 		if e.objectPlan != nil {
 			e.objectPlan.used = true
 		}
@@ -195,5 +214,8 @@ func (v *Server) admitExecution(w http.ResponseWriter, s *session, c *console, r
 	s.mu.Unlock()
 	s.grant.Touch()
 	s.emit("execution.updated", e.snapshot())
+	if intent.firstPage != nil && intent.firstPage.respond(w, s, c, e) {
+		return
+	}
 	writeJSON(w, 202, e.snapshot())
 }

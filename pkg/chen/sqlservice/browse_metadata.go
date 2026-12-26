@@ -43,6 +43,15 @@ func LoadBrowseTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Co
 		// The exact name was not visible. Use the regular access checks
 		// and lower_case_table_names resolution for this less common case.
 	}
+	if d == dialect.PostgreSQL && schema != "" {
+		if err := postgresBrowseColumns(ctx, conn, &out); err != nil {
+			return out, err
+		}
+		if len(out.Columns) > 0 {
+			return withBrowseKey(ctx, conn, d, out, true)
+		}
+		// Preserve the original database, schema and missing-object errors on a miss.
+	}
 	if err := catalogDatabaseAccess(ctx, conn, d, out.Database); err != nil {
 		return out, err
 	}
@@ -68,6 +77,12 @@ func LoadBrowseTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Co
 		}
 	}
 	out.Schema = schema
+	if d == dialect.Oracle {
+		if err := oracleBrowseColumns(ctx, conn, &out); err != nil {
+			return out, err
+		}
+		return withBrowseKey(ctx, conn, d, out, true)
+	}
 	r := CatalogColumnRequest{Database: out.Database, Schema: schema, Table: table}
 	// The same visible catalog row proves both object access and the kind
 	// used to decide if the user must confirm reading a view.
@@ -108,6 +123,46 @@ func LoadBrowseTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Co
 	return withBrowseKey(ctx, conn, d, out, true)
 }
 
+const postgresBrowseColumnsSQL = `SELECT c.relkind IN ('v','m'), a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+NOT (a.attnotnull OR t.typnotnull), a.attnum
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+WHERE pg_catalog.current_database()=$1 AND n.nspname=$2 AND c.relname=$3 AND c.relkind IN ('r','p','v','m')
+AND n.nspname IN (SELECT schema_name FROM information_schema.schemata)
+AND a.attnum>0 AND NOT a.attisdropped`
+
+// A qualified browse needs the same database and schema visibility as
+// BrowseRelationIsView and tableColumnRows. Resolve both on one snapshot.
+// Unqualified names still go through the connection's search_path lookup.
+func postgresBrowseColumns(ctx context.Context, conn *sql.Conn, table *EditTable) error {
+	query := catalogQuery{
+		SQL:  postgresBrowseColumnsSQL + " ORDER BY a.attnum",
+		Args: []any{table.Database, table.Schema, table.Table},
+	}
+	rows, err := conn.QueryContext(ctx, query.SQL, query.Args...)
+	if err != nil {
+		return fmt.Errorf("read browse columns: %w", err)
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var previous int
+	for rows.Next() {
+		var col EditColumn
+		var ordinal int
+		var view bool
+		if err := rows.Scan(&view, &col.Name, &col.DataType, &col.Nullable, &ordinal); err != nil {
+			return err
+		}
+		if ordinal <= previous || col.Name == "" || seen[col.Name] || previous != 0 && table.View != view {
+			return errors.New("column metadata changed while reading the table")
+		}
+		seen[col.Name], previous, table.View = true, ordinal, view
+		col.Supported = EditTypeSupported(dialect.PostgreSQL, col.DataType)
+		table.Columns = append(table.Columns, col)
+	}
+	return rows.Err()
+}
+
 // Read the authenticated account's visible table kind and columns together.
 // Every usable unique key has an indexed leading column. COLUMN_KEY is only
 // a hint to inspect STATISTICS; it never establishes uniqueness on its own.
@@ -139,35 +194,50 @@ func mysqlVisibleColumnsSQL(schema, table string, includeViews bool) (string, []
 }
 
 func mysqlVisibleColumnsFrom(target string, includeViews bool) string {
-	kind := "t.TABLE_TYPE='BASE TABLE'"
-	if includeViews {
-		kind = "t.TABLE_TYPE IN ('BASE TABLE','VIEW','SYSTEM VIEW')"
-	}
-	// Ordinary equality permits dictionary index lookups. The extra binary
-	// comparisons keep names exact even on case-insensitive catalog collations.
-	return ` FROM information_schema.TABLES t
-JOIN information_schema.COLUMNS c USING (TABLE_SCHEMA, TABLE_NAME)
-JOIN information_schema.SCHEMATA s ON s.SCHEMA_NAME=t.TABLE_SCHEMA
-CROSS JOIN ` + target + `
-WHERE t.TABLE_SCHEMA=target.db AND t.TABLE_NAME=target.tbl AND ` + kind + `
+	return mysqlVisibleColumnsBase(target, includeViews) + `
 AND BINARY t.TABLE_SCHEMA=BINARY target.db AND BINARY t.TABLE_NAME=BINARY target.tbl
 AND BINARY c.TABLE_SCHEMA=BINARY t.TABLE_SCHEMA AND BINARY c.TABLE_NAME=BINARY t.TABLE_NAME
 AND BINARY s.SCHEMA_NAME=BINARY t.TABLE_SCHEMA`
 }
 
+// Callers must also check each resolved name byte-for-byte. Ordinary
+// equality permits index lookups but catalog collations may fold case.
+func mysqlVisibleColumnsBase(target string, includeViews bool) string {
+	kind := "t.TABLE_TYPE='BASE TABLE'"
+	if includeViews {
+		kind = "t.TABLE_TYPE IN ('BASE TABLE','VIEW','SYSTEM VIEW')"
+	}
+	return ` FROM information_schema.TABLES t
+JOIN information_schema.COLUMNS c USING (TABLE_SCHEMA, TABLE_NAME)
+JOIN information_schema.SCHEMATA s ON s.SCHEMA_NAME=t.TABLE_SCHEMA
+CROSS JOIN ` + target + `
+WHERE t.TABLE_SCHEMA=target.db AND t.TABLE_NAME=target.tbl AND ` + kind
+}
+
+// Preserve exact name bytes even when the connection character set differs.
+const mysqlBoundTableTarget = "(SELECT BINARY ? AS db, BINARY ? AS tbl) AS target"
+
 // The only data embedded into these fixed catalog reads is the hexadecimal
 // encoding of ASCII names. Exact catalog lookups compare other names as
 // bound bytes: an implicit string conversion in the derived table could
 // truncate UTF-8 bytes when the session uses a different character set.
-func mysqlCatalogTarget(schema, table string) (string, []any) {
+func mysqlCatalogLiterals(schema, table string) (string, string) {
 	for _, name := range []string{schema, table} {
 		for i := 0; i < len(name); i++ {
 			if name[i] >= utf8.RuneSelf {
-				return "(SELECT BINARY ? AS db, BINARY ? AS tbl) AS target", []any{schema, table}
+				return "", ""
 			}
 		}
 	}
-	return "(SELECT _ascii X'" + hex.EncodeToString([]byte(schema)) + "' AS db, _ascii X'" + hex.EncodeToString([]byte(table)) + "' AS tbl) AS target", nil
+	return "_ascii X'" + hex.EncodeToString([]byte(schema)) + "'", "_ascii X'" + hex.EncodeToString([]byte(table)) + "'"
+}
+
+func mysqlCatalogTarget(schema, table string) (string, []any) {
+	db, tbl := mysqlCatalogLiterals(schema, table)
+	if db == "" {
+		return mysqlBoundTableTarget, []any{schema, table}
+	}
+	return "(SELECT " + db + " AS db, " + tbl + " AS tbl) AS target", nil
 }
 
 func withBrowseKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out EditTable, indexed bool) (EditTable, error) {
@@ -188,6 +258,11 @@ func withBrowseKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out EditTa
 	out.PrimaryKey = keys
 	return out, nil
 }
+
+// PostgresBrowseKindSQL checks object kind and the current user’s schema visibility.
+const PostgresBrowseKindSQL = `SELECT c.relkind IN ('v','m') FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2
+AND c.relkind IN ('r','p','v','m') AND n.nspname IN (SELECT schema_name FROM information_schema.schemata)`
 
 // BrowseRelationIsView also detects a table replaced by a view between pages.
 // Reads never infer that a sorting key or view projection is a writable identity.
@@ -217,9 +292,7 @@ WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE
 	}
 	if d == dialect.PostgreSQL {
 		var view bool
-		err := conn.QueryRowContext(ctx, `SELECT c.relkind IN ('v','m') FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2
-AND c.relkind IN ('r','p','v','m') AND n.nspname IN (SELECT schema_name FROM information_schema.schemata)`, r.Schema, r.Table).Scan(&view)
+		err := conn.QueryRowContext(ctx, PostgresBrowseKindSQL, r.Schema, r.Table).Scan(&view)
 		return view, err
 	}
 	b := &catalogBinder{dialect: d}
@@ -249,19 +322,7 @@ const mysqlPageEngines = " IN ('InnoDB','MyISAM','MEMORY','Aria')"
 
 const MySQLPageSettings = "COALESCE(DATABASE(), ''), CURRENT_USER(), @@session.sql_mode, @@session.time_zone, @@session.character_set_connection, @@session.collation_connection"
 const MySQLSessionFields = MySQLPageSettings + ", VERSION(), CONNECTION_ID()"
-
-// The first row always contains the live session, even for a missing table
-// or a view. Following rows stream the base table's visible column names.
-func MySQLStarSessionRows(ctx context.Context, conn *sql.Conn, hint QueryPageRelation) (*sql.Rows, error) {
-	target, args := mysqlCatalogTarget(hint.Schema, hint.Name)
-	if hint.Schema == "" {
-		target = "(SELECT DATABASE() AS db, tbl FROM " + target + ") AS target"
-	}
-	query := "SELECT " + MySQLSessionFields + ", NULL AS column_name, NULL AS safe, 0 AS ordinal " +
-		"UNION ALL SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,c.COLUMN_NAME,t.ENGINE" + mysqlPageEngines +
-		",c.ORDINAL_POSITION" + mysqlVisibleColumnsFrom(target, false) + " ORDER BY ordinal"
-	return conn.QueryContext(ctx, query, args...)
-}
+const MySQLSessionSQL = "SELECT " + MySQLSessionFields
 
 // For a direct SELECT *, validate the same base table and engine as query
 // paging and retain just its visible column names, in physical order.
@@ -324,17 +385,16 @@ func browseUniqueKey(ctx context.Context, conn *sql.Conn, d dialect.ID, table Ed
 		return nil, fmt.Errorf("read browse ordering keys: %w", err)
 	}
 	defer rows.Close()
-	type key struct {
-		columns []string
-		count   int
-		invalid bool
-	}
-	keys := map[string]*key{}
+	keys := make(browseKeys)
 	count := 0
 	for rows.Next() {
 		count++
 		if count > 4096 {
-			return nil, fmt.Errorf("browse key metadata exceeds its limit")
+			// An incomplete key set never establishes a stable order.
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			return nil, ctx.Err()
 		}
 		var name string
 		var column sql.NullString
@@ -342,41 +402,55 @@ func browseUniqueKey(ctx context.Context, conn *sql.Conn, d dialect.ID, table Ed
 		if err := rows.Scan(&name, &column, &ordinal, &total); err != nil {
 			return nil, err
 		}
-		k := keys[name]
-		if k == nil {
-			k = &key{count: total}
-			keys[name] = k
-		}
-		if name == "" || total < 1 || total > len(table.Columns) || k.count != total || ordinal != len(k.columns)+1 || !column.Valid {
-			k.invalid = true
-		}
-		col := column.String
-		if d == dialect.DB2 {
-			col = strings.TrimRight(col, " ")
-		}
-		found := false
-		for _, c := range table.Columns {
-			if c.Name == col {
-				found = true
-				if c.Nullable || !c.Supported {
-					k.invalid = true
-				}
-				break
-			}
-		}
-		if !found {
-			k.invalid = true
-		}
-		for _, old := range k.columns {
-			if old == col {
-				k.invalid = true
-			}
-		}
-		k.columns = append(k.columns, col)
+		keys.add(d, table, name, column, ordinal, total)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return keys.best(), nil
+}
+
+type browseKey struct {
+	columns []string
+	count   int
+	invalid bool
+}
+type browseKeys map[string]*browseKey
+
+func (keys browseKeys) add(d dialect.ID, table EditTable, name string, column sql.NullString, ordinal, total int) {
+	k := keys[name]
+	if k == nil {
+		k = &browseKey{count: total}
+		keys[name] = k
+	}
+	if name == "" || total < 1 || total > len(table.Columns) || k.count != total || ordinal != len(k.columns)+1 || !column.Valid {
+		k.invalid = true
+	}
+	col := column.String
+	if d == dialect.DB2 {
+		col = strings.TrimRight(col, " ")
+	}
+	found := false
+	for _, c := range table.Columns {
+		if c.Name == col {
+			found = true
+			if c.Nullable || !c.Supported {
+				k.invalid = true
+			}
+			break
+		}
+	}
+	if !found {
+		k.invalid = true
+	}
+	for _, old := range k.columns {
+		if old == col {
+			k.invalid = true
+		}
+	}
+	k.columns = append(k.columns, col)
+}
+func (keys browseKeys) best() []string {
 	names := make([]string, 0, len(keys))
 	for name := range keys {
 		names = append(names, name)
@@ -389,10 +463,15 @@ func browseUniqueKey(ctx context.Context, conn *sql.Conn, d dialect.ID, table Ed
 			best = k.columns
 		}
 	}
-	return best, nil
+	return best
 }
+
 func browseUniqueKeySQL(d dialect.ID, schema, table string) (string, []any) {
-	b := catalogBinder{dialect: d}
+	return browseUniqueKeyQuery(d, schema, table, nil)
+}
+
+func browseUniqueKeyQuery(d dialect.ID, schema, table string, prefix []any) (string, []any) {
+	b := catalogBinder{dialect: d, args: prefix}
 	s, t := b.bind(schema), b.bind(table)
 	var q string
 	switch {
@@ -405,14 +484,24 @@ func browseUniqueKeySQL(d dialect.ID, schema, table string) (string, []any) {
 		// ~100k tables this took over 5 s and exceeded the catalog timeout. The
 		// binary comparisons keep names exact on case-insensitive collations.
 		b = catalogBinder{dialect: d}
+		// Use the same ASCII-only encoding as the MySQL column query so the
+		// driver can issue this one-off lookup without a separate PREPARE.
+		var db, tbl string
+		if d == dialect.MySQL {
+			db, tbl = mysqlCatalogLiterals(schema, table)
+		}
 		exact := func(alias string) string {
-			return alias + ".TABLE_SCHEMA=" + b.bind(schema) + " AND " + alias + ".TABLE_NAME=" + b.bind(table) +
-				" AND BINARY " + alias + ".TABLE_SCHEMA=BINARY " + b.bind(schema) + " AND BINARY " + alias + ".TABLE_NAME=BINARY " + b.bind(table)
+			s, t, binaryS, binaryT := db, tbl, db, tbl
+			if db == "" {
+				s, t, binaryS, binaryT = b.bind(schema), b.bind(table), b.bind(schema), b.bind(table)
+			}
+			return alias + ".TABLE_SCHEMA=" + s + " AND " + alias + ".TABLE_NAME=" + t +
+				" AND BINARY " + alias + ".TABLE_SCHEMA=BINARY " + binaryS + " AND BINARY " + alias + ".TABLE_NAME=BINARY " + binaryT
 		}
 		count := `(SELECT COUNT(*) FROM information_schema.STATISTICS y WHERE ` + exact("y") + ` AND BINARY y.INDEX_NAME=BINARY x.INDEX_NAME)`
 		where := exact("x")
 		partial := `NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS z WHERE ` + exact("z") + ` AND BINARY z.INDEX_NAME=BINARY x.INDEX_NAME AND (z.SUB_PART IS NOT NULL OR z.COLUMN_NAME IS NULL))`
-		q = `SELECT x.INDEX_NAME,x.COLUMN_NAME,x.SEQ_IN_INDEX,` + count + ` FROM information_schema.STATISTICS x WHERE ` + where + ` AND x.NON_UNIQUE=0 AND ` + partial + ` ORDER BY BINARY x.INDEX_NAME,x.SEQ_IN_INDEX`
+		q = `SELECT x.INDEX_NAME,x.COLUMN_NAME,x.SEQ_IN_INDEX,` + count + ` AS key_size FROM information_schema.STATISTICS x WHERE ` + where + ` AND x.NON_UNIQUE=0 AND ` + partial + ` ORDER BY BINARY x.INDEX_NAME,x.SEQ_IN_INDEX`
 	case d == dialect.PostgreSQL:
 		q = `SELECT ix.relname,a.attname,u.ord,COALESCE((to_jsonb(i)->>'indnkeyatts')::int,i.indnatts) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace JOIN pg_catalog.pg_class ix ON ix.oid=i.indexrelid CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY u(attnum,ord) LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=u.attnum JOIN pg_catalog.pg_opclass op ON op.oid=i.indclass[(u.ord-1)::int] WHERE n.nspname=` + s + ` AND t.relname=` + t + ` AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL AND op.opcdefault AND i.indcollation[(u.ord-1)::int]=a.attcollation AND u.ord<=COALESCE((to_jsonb(i)->>'indnkeyatts')::int,i.indnatts) ORDER BY ix.relname,u.ord`
 	case d == dialect.SQLServer:
@@ -422,7 +511,13 @@ func browseUniqueKeySQL(d dialect.ID, schema, table string) (string, []any) {
 		// indexes as well as enforced constraints. Hidden/function key columns
 		// and nullable columns are rejected against the visible column set.
 		s2, t2 := b.bind(schema), b.bind(table)
-		q = `SELECT 'I:'||i.OWNER||'.'||i.INDEX_NAME,k.COLUMN_NAME,k.COLUMN_POSITION,COUNT(*) OVER(PARTITION BY i.OWNER,i.INDEX_NAME) FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS k ON k.INDEX_OWNER=i.OWNER AND k.INDEX_NAME=i.INDEX_NAME AND k.TABLE_OWNER=i.TABLE_OWNER AND k.TABLE_NAME=i.TABLE_NAME WHERE i.TABLE_OWNER=` + s + ` AND i.TABLE_NAME=` + t + ` AND i.UNIQUENESS='UNIQUE' AND i.STATUS='VALID' AND i.PARTITIONED='NO' UNION ALL SELECT 'C:'||c.OWNER||'.'||c.CONSTRAINT_NAME,k.COLUMN_NAME,k.POSITION,COUNT(*) OVER(PARTITION BY c.OWNER,c.CONSTRAINT_NAME) FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS k ON k.OWNER=c.OWNER AND k.CONSTRAINT_NAME=c.CONSTRAINT_NAME AND k.TABLE_NAME=c.TABLE_NAME WHERE c.OWNER=` + s2 + ` AND c.TABLE_NAME=` + t2 + ` AND c.CONSTRAINT_TYPE IN ('P','U') AND c.STATUS='ENABLED' AND c.VALIDATED='VALIDATED' AND c.DEFERRABLE='NOT DEFERRABLE' ORDER BY 1,3`
+		dictionary := ""
+		if d == dialect.Oracle && len(prefix) != 0 {
+			// A combined read must resolve every dictionary view before
+			// the schema row can be checked.
+			dictionary = "SYS."
+		}
+		q = `SELECT 'I:'||i.OWNER||'.'||i.INDEX_NAME,k.COLUMN_NAME,k.COLUMN_POSITION,COUNT(*) OVER(PARTITION BY i.OWNER,i.INDEX_NAME) FROM ` + dictionary + `ALL_INDEXES i JOIN ` + dictionary + `ALL_IND_COLUMNS k ON k.INDEX_OWNER=i.OWNER AND k.INDEX_NAME=i.INDEX_NAME AND k.TABLE_OWNER=i.TABLE_OWNER AND k.TABLE_NAME=i.TABLE_NAME WHERE i.TABLE_OWNER=` + s + ` AND i.TABLE_NAME=` + t + ` AND i.UNIQUENESS='UNIQUE' AND i.STATUS='VALID' AND i.PARTITIONED='NO' UNION ALL SELECT 'C:'||c.OWNER||'.'||c.CONSTRAINT_NAME,k.COLUMN_NAME,k.POSITION,COUNT(*) OVER(PARTITION BY c.OWNER,c.CONSTRAINT_NAME) FROM ` + dictionary + `ALL_CONSTRAINTS c JOIN ` + dictionary + `ALL_CONS_COLUMNS k ON k.OWNER=c.OWNER AND k.CONSTRAINT_NAME=c.CONSTRAINT_NAME AND k.TABLE_NAME=c.TABLE_NAME WHERE c.OWNER=` + s2 + ` AND c.TABLE_NAME=` + t2 + ` AND c.CONSTRAINT_TYPE IN ('P','U') AND c.STATUS='ENABLED' AND c.VALIDATED='VALIDATED' AND c.DEFERRABLE='NOT DEFERRABLE' ORDER BY 1,3`
 
 	case d == dialect.DB2:
 		q = `SELECT i.INDSCHEMA||'.'||i.INDNAME,RTRIM(c.COLNAME),c.COLSEQ,i.COLCOUNT FROM SYSCAT.INDEXES i JOIN SYSCAT.INDEXCOLUSE c ON c.INDSCHEMA=i.INDSCHEMA AND c.INDNAME=i.INDNAME WHERE i.TABSCHEMA=` + s + ` AND i.TABNAME=` + t + ` AND i.UNIQUERULE IN ('P','U') AND c.COLORDER IN ('A','D') ORDER BY i.INDNAME,c.COLSEQ`

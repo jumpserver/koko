@@ -2,13 +2,10 @@ package engine
 
 import (
 	"context"
-	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -118,10 +115,18 @@ func (v *Server) worker(s *session, c *console) {
 	}
 }
 func (v *Server) update(s *session, e *execution, fn func(*ExecutionView)) {
+	e.updateView(fn)
+	e.emitUpdate(s)
+}
+
+func (e *execution) updateView(fn func(*ExecutionView)) {
 	e.mu.Lock()
 	fn(&e.view)
 	e.view.Revision++
 	e.mu.Unlock()
+}
+
+func (e *execution) emitUpdate(s *session) {
 	s.emit("execution.updated", e.snapshot())
 	if e.export != nil {
 		e.export.emit()
@@ -186,6 +191,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if userSQLStarted && c.manualTx != nil {
 			c.transactionActivity = time.Now()
 		}
+		c.finishBrowse(s, e)
 		c.mu.Unlock()
 	}()
 	if e.planMode != "" {
@@ -225,6 +231,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	triggeredWarnings := map[string]core.AuditRecord{}
 	auditStatus := "recorded"
 	auditPending := true
+	var pendingResults []*Result
+	var completed statementReceipt
+	var directRead, readPublished bool
 	finishAudit := func(succeeded bool) error {
 		if !auditPending {
 			return nil
@@ -312,12 +321,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		return recordErr
 	}
 	defer func() {
-		_ = finishAudit(false)
-		end := time.Now()
-		v.update(s, e, func(x *ExecutionView) { x.AuditStatus = auditStatus; x.FinishedAt = &end })
-		if err := v.journal(s, e, "finished"); err != nil {
-			v.update(s, e, func(x *ExecutionView) { x.AuditStatus = "failed" })
+		if readPublished {
+			return
 		}
+		s.discardResults(pendingResults)
+		_ = finishAudit(false)
+		v.finishReceipt(s, c, e, auditStatus, completed)
 		if e.export != nil {
 			e.export.finishExecution()
 		}
@@ -438,7 +447,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			// Keep the native error from the CALL when this was its only prior step.
 			completedWork--
 		}
-		if completedWork > 0 && !rolledBack {
+		if completedWork > 0 && !rolledBack && len(pendingResults) > 0 {
+			api = &APIError{api.Code, "The statement completed. Do not automatically repeat it. " + api.Message}
+		} else if completedWork > 0 && !rolledBack {
 			message := fmt.Sprintf("%d earlier statement(s) completed and may already have taken effect. Do not automatically repeat the whole script. ", completedWork)
 			if status == "unknown" {
 				api = &APIError{"execution_unknown", message + api.Message}
@@ -560,7 +571,9 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			failure(err, api)
 			return
 		}
-		v.update(s, e, func(x *ExecutionView) { x.Status = "succeeded"; x.StartedAt = &start })
+		// The transaction state is already authoritative. Publish the successful
+		// execution event only after recording its audit and final journal.
+		e.updateView(func(x *ExecutionView) { x.Status = "succeeded" })
 		return
 	}
 	if err := e.beginDatabaseWork(s, c); err != nil {
@@ -570,38 +583,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	if d.UsesMySQLWire() {
 		databaseTouched = true
 	}
-	var mysqlState *mysqlSessionState
-	var mysqlHint *resultStarSource
-	if d == dialect.MySQL && initialMySQL == nil && e.browse == nil && e.queryPage == nil && e.planMode == "" && e.export == nil {
-		if target, ok := sqlservice.MySQLStarHint(e.sql); ok {
-			state, hint, err := readMySQLStarSession(e.ctx, c.conn, target)
-			if err == nil {
-				initialMySQL, mysqlHint = &state, hint
-			}
-		}
-	}
-	readOptions := func() (sqlservice.AnalyzeOptions, error) {
-		if d != dialect.MySQL {
-			return liveOptions(e.ctx, c, d)
-		}
-		if initialMySQL != nil {
-			mysqlState, initialMySQL = initialMySQL, nil
-			return mysqlState.options, nil
-		}
-		state, err := readMySQLSession(e.ctx, c.conn)
-		if err != nil {
-			if e.cancelRequested.Load() {
-				return sqlservice.AnalyzeOptions{}, context.Canceled
-			}
-			// Some compatible servers support SQL mode but not every paging
-			// variable. Ordinary SQL can still run without replay metadata.
-			mysqlState = nil
-			return liveOptions(e.ctx, c, d)
-		}
-		mysqlState = &state
-		return state.options, nil
-	}
-	opts, err := readOptions()
+	opts, mysqlState, err := e.statementOptions(c, d, initialMySQL)
 	if err != nil {
 		failure(err, safeDatabaseError(err))
 		return
@@ -612,8 +594,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 	} else if e.browse != nil && e.browse.plan != nil {
 		sourceContext = e.browse.plan.context
 	}
+	browseTableVerified := false
 	if sourceContext != "" && (mysqlState == nil || mysqlState.fingerprint != sourceContext) {
-		guard, err := prepareSourceReadContext(e.ctx, c, d, sourceContext)
+		var guard *sourceReadContext
+		guard, browseTableVerified, err = e.prepareReadContext(c, d, sourceContext)
 		if err != nil {
 			failure(err, sourceContextError(err))
 			return
@@ -663,10 +647,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				return
 			}
 		}
-		isView, kindErr := sqlservice.BrowseRelationIsView(e.ctx, c.conn, d, sqlservice.CatalogColumnRequest{Schema: p.view.Schema, Table: p.view.Table})
-		if kindErr != nil || isView != p.table.View || (isView && !p.reexecutionConfirmed) {
-			failure(errors.New("browse_source_changed"), &APIError{"browse_source_changed", "The table or view changed; reopen it before browsing"})
-			return
+		if !browseTableVerified {
+			isView, kindErr := sqlservice.BrowseRelationIsView(e.ctx, c.conn, d, sqlservice.CatalogColumnRequest{Schema: p.view.Schema, Table: p.view.Table})
+			if kindErr != nil || isView != p.table.View || (isView && !p.reexecutionConfirmed) {
+				failure(errors.New("browse_source_changed"), browseSourceChanged())
+				return
+			}
 		}
 		if err := validateBrowseWhere(e.ctx, c, d, p); err != nil {
 			failure(err, &APIError{"invalid_browse", err.Error()})
@@ -704,26 +690,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		runSQL = e.queryPage.generated
 	}
-	analyze := sqlservice.AnalyzeWithOptions
-	if e.consoleMode {
-		analyze = sqlservice.AnalyzeConsole
-	}
-	var analysis sqlservice.Analysis
-	if e.objectPlan != nil {
-		analysis, err = sqlservice.AnalyzeObjectCommands(d, e.objectPlan.commands, opts)
-	} else {
-		analysis, err = analyze(d, runSQL, opts)
-	}
-	// Generated windows may exceed the pinned TiDB grammar. Their source was
-	// admitted by the AST; only server-owned wrapping and bounded integers differ.
-	if e.queryPage != nil {
-		analysis = sqlservice.Analysis{Statements: []sqlservice.Statement{{SQL: runSQL, Kind: "select", ReturnsRows: true}}}
-		err = nil
-	}
-	if e.planMode != "" && specialPlanDialect(d) {
-		analysis = sqlservice.Analysis{Statements: []sqlservice.Statement{{SQL: runSQL, Kind: "explain", ReturnsRows: true}}}
-		err = nil
-	}
+	analysis, err := e.analyzeInput(d, runSQL, opts)
 	if err != nil {
 		failure(err, &APIError{"sql_parse_error", err.Error()})
 		return
@@ -799,7 +766,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			if step.PolicySQL != "" {
 				all = append(all, step.PolicySQL)
 			} else {
-				all = append(all, statementSQL(analysis.Statements[i:i+1])...)
+				all = append(all, statementCommands(analysis.Statements[i])...)
 			}
 		}
 		if implicitCommit || len(analysis.Statements) > 1 && d == dialect.PostgreSQL && !c.manual {
@@ -891,7 +858,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				failure(err, safeDatabaseError(err))
 				return
 			}
-			current, err = readOptions()
+			current, mysqlState, err = e.statementOptions(c, d, nil)
 			if err != nil {
 				failure(err, safeDatabaseError(err))
 				return
@@ -903,19 +870,18 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		// AST facts remain valid while parser options are unchanged. Reuse them
 		// for dispatch and edit provenance instead of reparsing each consumer.
-		if e.objectPlan == nil && e.queryPage == nil && !(e.planMode != "" && specialPlanDialect(d)) && (statement.Facts == nil || current != opts) {
-			checked, err := analyze(d, statement.SQL, current)
+		if e.objectPlan == nil && e.queryPage == nil && !(e.planMode != "" && specialPlanDialect(d)) && (current != opts || statement.Facts == nil && !statement.HasQuerySyntax(d, current)) {
+			checked, err := e.analyzeInput(d, statement.SQL, current)
 			if err != nil || len(checked.Statements) != 1 {
 				failure(errors.New("sql_context_changed"), &APIError{"sql_context_changed", "Statement boundaries changed with the connection SQL mode; run statements separately"})
 				return
 			}
-
 			statement = checked.Statements[0]
 		}
 
 		// Match Java's statement boundary: a later rejection or confirmation
 		// cannot prevent an earlier statement from executing, nor replay it.
-		commands := statementSQL([]sqlservice.Statement{statement})
+		commands := statementCommands(statement)
 		if e.objectPlan != nil {
 			if command := e.objectPlan.commands.Steps[statementIndex].PolicySQL; command != "" {
 				commands = []string{command}
@@ -937,6 +903,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			failure(context.Canceled, &APIError{"query_canceled", "Query cancellation requested"})
 			return
 		}
+		var released *browseLease
 		if e.objectPlan != nil {
 			err = v.recheckObjectPolicies(e.ctx, s, objectPolicies, commands...)
 			for _, sql := range commands {
@@ -944,6 +911,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 					audit.ACLID, audit.GroupID, audit.RiskLevel = authorization.ACLID, authorization.GroupID, authorization.RiskLevel
 				}
 			}
+		} else if c.browse != nil && e.browse != nil && e.canReleaseForReview(c) {
+			err = v.authorizeCommands(s, e, commands, &audit, func() {
+				released = c.browse.lease
+				c.releaseBrowse(s, false)
+				databaseTouched = false
+			})
 		} else {
 			err = v.authorizeExecution(s, e, commands, &audit)
 		}
@@ -951,33 +924,21 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			denyCommand(err)
 			return
 		}
-		v.update(s, e, func(view *ExecutionView) { view.Status = "running" })
-
-		if err := e.beginDatabaseWork(s, c); err != nil {
-			failure(err, safeDatabaseError(err))
-			return
-		}
-		var starSource *resultStarSource
-		if statement.ReturnsRows && e.objectPlan == nil && e.planMode == "" && e.queryPage == nil && e.browse == nil {
-			if mysqlHint != nil {
-				e.mu.RLock()
-				// A later statement or an approval wait may have outlived
-				// the dictionary read. Recheck the source after authorization.
-				if len(analysis.Statements) != 1 || e.view.Review != nil || len(e.confirmationDecisions) != 0 {
-					mysqlHint = nil
+		// Normal statements already emitted running. Only a review could
+		// have paused them, and cancellation must not regress to running.
+		e.mu.RLock()
+		paused := e.view.Status == "waiting_review"
+		e.mu.RUnlock()
+		if paused {
+			v.update(s, e, func(view *ExecutionView) {
+				if !e.cancelRequested.Load() {
+					view.Status = "running"
 				}
-				e.mu.RUnlock()
-			}
-			starSource = v.captureQuerySQLSource(s, c, e, current, statement, mysqlState, mysqlHint)
-			if e.cancelRequested.Load() {
-				failure(context.Canceled, &APIError{"query_canceled", "Query cancellation requested"})
-				return
-			}
-			if err := e.ctx.Err(); err != nil {
-				failure(err, safeDatabaseError(err))
-				return
-			}
+			})
 		}
+
+		// Include policy warnings in the receipt even if the post-approval
+		// source check refuses to dispatch. Do not open a transaction first.
 		for _, command := range commands {
 			if warning, ok := e.policyWarnings[command]; ok {
 				key := warning.ACLID + ":" + warning.GroupID
@@ -989,6 +950,34 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				if warning.RiskLevel > audit.RiskLevel {
 					audit.RiskLevel, audit.ACLID, audit.GroupID = warning.RiskLevel, warning.ACLID, warning.GroupID
 				}
+			}
+		}
+		if released != nil {
+			if err := c.resumeBrowse(e, s, released); err != nil {
+				failure(err, sourceContextError(err))
+				return
+			}
+		}
+		if err := e.beginDatabaseWork(s, c); err != nil {
+			failure(err, safeDatabaseError(err))
+			return
+		}
+		var projection *resultProjection
+		if statement.ReturnsRows && e.objectPlan == nil && e.planMode == "" && e.queryPage == nil && e.browse == nil {
+			projection = v.captureQuerySQLSource(s, c, e, current, statement, mysqlState)
+			if e.cancelRequested.Load() {
+				failure(context.Canceled, &APIError{"query_canceled", "Query cancellation requested"})
+				return
+			}
+			if err := e.ctx.Err(); err != nil {
+				failure(err, safeDatabaseError(err))
+				return
+			}
+		}
+		if e.browse != nil {
+			if err := e.recheckBrowseAfterWait(s, c, d, released != nil); err != nil {
+				failure(err, sourceContextError(err))
+				return
 			}
 		}
 		if c.manual && e.planMode == "" && (!mysqlObject || statementIndex == 0) {
@@ -1045,6 +1034,11 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			failure(context.Canceled, &APIError{"query_canceled", "Query cancellation requested"})
 			return
 		}
+		// Directory reads and confirmations may have outlived the grant.
+		if err := s.grant.Check(); err != nil {
+			failure(err, &APIError{"session_unavailable", err.Error()})
+			return
+		}
 		if e.objectPlan != nil {
 			if mysqlObject && statementIndex == 0 && c.manual {
 				if err := v.checkObjectFingerprint(e.ctx, s, c, e.objectPlan); err != nil {
@@ -1065,7 +1059,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			browseArgs = step.Args
 			statement.MayWrite = true
 			v.update(s, e, func(view *ExecutionView) { view.ObjectPlan.Steps[statementIndex].Status = "sent" })
-			if err := v.journal(s, e, "sending"); err != nil {
+			if err := v.journalSnapshot(s, e, "sending", completed.snapshot(e, nil)); err != nil {
 				v.update(s, e, func(view *ExecutionView) { view.ObjectPlan.Steps[statementIndex].Status = "not_sent" })
 				failure(err, &APIError{"audit_persistence_failed", "The object step could not be journaled; SQL was not sent"})
 				return
@@ -1092,40 +1086,27 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				e.resultSQL = ""
 				e.resultAnalysis = nil
 			}
-			rows, err := c.conn.QueryContext(executionContext(e.ctx, d, e.view.ID), statement.SQL, browseArgs...)
+			queryCtx := executionContext(e.ctx, d, e.view.ID)
+			rows, err := c.conn.QueryContext(queryCtx, statement.SQL, browseArgs...)
 			if err != nil {
 				confirmedCancel = isServerCancellation(err) || driverConfirmedCancellation(d, err)
 				failure(err, safeDatabaseError(err))
 				return
 			}
 			var collectErr error
-			if e.queryPage != nil && e.queryPage.action == "count" {
+			if e.queryPage != nil && e.queryPage.action == "count" ||
+				e.browse != nil && e.browse.plan != nil && e.browse.plan.action == "count" {
 				collectErr = v.collectQueryCount(s, e, rows)
-			} else if e.browse != nil && e.browse.plan != nil && e.browse.plan.action == "count" {
-				var total string
-				if !rows.Next() {
-					collectErr = errors.New("Count returned no value")
-				} else {
-					collectErr = rows.Scan(&total)
-				}
-				if collectErr == nil {
-					collectErr = rows.Err()
-				}
-				collectErr = errors.Join(collectErr, rows.Close())
-				if collectErr == nil {
-					collectErr = e.restoreSourceReadContext()
-				}
-				if collectErr == nil {
-					v.update(s, e, func(x *ExecutionView) {
-						x.BrowseCount = &BrowseCount{SourceResultID: e.browse.plan.sourceResultID, Total: total}
-					})
-				}
 			} else if e.browse != nil && e.browse.plan != nil && e.browse.plan.action == "append" {
-				collectErr = v.collectBrowseAppend(s, e, rows)
+				collectErr = v.collectBrowseAppend(s, e, rows, &completed)
 			} else if e.export != nil {
 				collectErr = v.collectExport(s, e, rows)
 			} else {
-				collectErr = v.collectResults(s, e, rows, starSource)
+				// Keep rows private through their statement's audit. Only the
+				// original one-statement query can negotiate an inline page.
+				directRead = len(analysis.Statements) == 1 && statement.Kind == "select" &&
+					e.browse == nil && e.queryPage == nil && e.objectPlan == nil && e.planMode == "" && !e.consoleMode
+				pendingResults, collectErr = v.collectResults(s, e, rows, projection)
 			}
 			if err := collectErr; err != nil {
 				// database/sql can replace a driver's Rows error with ctx.Err().
@@ -1147,8 +1128,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				audit.Replay.Detail = replayRows(affected) + " affected"
 			}
 			audit.Output = fmt.Sprintf("Query OK, %d rows affected", affected)
+			item := StatementResult{RowsAffected: strconv.FormatInt(affected, 10)}
+			if len(analysis.Statements) > 1 {
+				completed.statements = append(completed.statements, item)
+			}
 			v.update(s, e, func(x *ExecutionView) {
-				x.StatementResults = append(x.StatementResults, StatementResult{RowsAffected: strconv.FormatInt(affected, 10)})
+				x.StatementResults = append(x.StatementResults, item)
 			})
 		}
 		unverifiedTransaction := false
@@ -1213,7 +1198,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		}
 		e.finishDatabaseWork()
 		if e.objectPlan != nil {
-			if err := v.journal(s, e, "received"); err != nil {
+			if err := v.journalSnapshot(s, e, "received", completed.snapshot(e, pendingResults)); err != nil {
 				failure(err, &APIError{"audit_persistence_failed", "Database acknowledged the object step, but its receipt could not be persisted"})
 				return
 			}
@@ -1221,6 +1206,10 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		if err := finishAudit(true); err != nil {
 			failure(err, &APIError{"audit_persistence_failed", "The completed statement could not be audited; remaining statements were not sent"})
 			return
+		}
+		if !directRead && len(pendingResults) != 0 {
+			completed.add(pendingResults)
+			pendingResults = nil
 		}
 	}
 	if objectTransaction {
@@ -1261,26 +1250,39 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		// when it reused the same open transaction.
 		v.publishTransaction(s, c, e, outcome)
 	}
+	if len(pendingResults) > 0 {
+		if api := v.publishRead(s, c, e, pendingResults); api != nil {
+			if api.Code == "audit_persistence_failed" {
+				auditStatus = "failed"
+			}
+			failure(api, api)
+			return
+		}
+		readPublished = true
+		return
+	}
 	// Cancellation may win while the last statement's audit is being recorded.
-	// Publish success under the same lock that accepts cancellation requests.
+	// Seal the outcome under the cancellation lock. The deferred receipt
+	// publishes the successful SSE event together with final audit status.
 	var canceled bool
-	v.update(s, e, func(x *ExecutionView) {
+	e.updateView(func(x *ExecutionView) {
 		canceled = e.cancelRequested.Load() || e.ctx.Err() != nil
-		if !canceled {
-			x.Status = "succeeded"
-			if x.ObjectPlan != nil {
-				x.ObjectPlan.Outcome = objectSuccess
-				if mysqlRoutine && x.Transaction == nil {
-					// Every step passed the native transaction-state check above.
-					x.Transaction = &TransactionOutcome{TransactionView: *c.transaction.Load()}
-				}
-				if c.manualTx != nil && !e.objectPlan.idleCalculation {
-					x.ObjectPlan.Outcome = "staged"
-				} else {
-					for i := range x.ObjectPlan.Steps {
-						if x.ObjectPlan.Steps[i].Durability == "pending" {
-							x.ObjectPlan.Steps[i].Durability = "committed"
-						}
+		if canceled {
+			return
+		}
+		x.Status = "succeeded"
+		if x.ObjectPlan != nil {
+			x.ObjectPlan.Outcome = objectSuccess
+			if mysqlRoutine && x.Transaction == nil {
+				// Every step passed the native transaction-state check above.
+				x.Transaction = &TransactionOutcome{TransactionView: *c.transaction.Load()}
+			}
+			if c.manualTx != nil && !e.objectPlan.idleCalculation {
+				x.ObjectPlan.Outcome = "staged"
+			} else {
+				for i := range x.ObjectPlan.Steps {
+					if x.ObjectPlan.Steps[i].Durability == "pending" {
+						x.ObjectPlan.Steps[i].Durability = "committed"
 					}
 				}
 			}
@@ -1290,25 +1292,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 		failure(context.Canceled, safeDatabaseError(context.Canceled))
 	}
 }
-func statementSQL(stmts []sqlservice.Statement) []string {
-	out := make([]string, 0, len(stmts))
-	for _, s := range stmts {
-		out = append(out, s.SQL)
-		out = append(out, s.PolicySQL...)
-	}
-	return out
-}
-func liveOptions(ctx context.Context, c *console, d dialect.ID) (sqlservice.AnalyzeOptions, error) {
-	var o sqlservice.AnalyzeOptions
-	if d.UsesMySQLSyntax() {
-		var version string
-		if err := c.conn.QueryRowContext(ctx, "SELECT @@session.sql_mode, VERSION()").Scan(&o.MySQLSQLMode, &version); err != nil {
-			return o, err
-		}
-		o = mysqlAnalyzeOptions(o.MySQLSQLMode, version)
-	}
-	return o, nil
-}
+
 func isServerCancellation(err error) bool {
 	var me *mysql.MySQLError
 	if errors.As(err, &me) {
@@ -1324,267 +1308,6 @@ func isServerError(err error) bool {
 	return errors.As(err, &me) || errors.As(err, &pe) || extraDatabaseError(err) != nil
 }
 
-func binaryResultType(dbType string) bool {
-	dbType = strings.ToUpper(dbType)
-	return strings.Contains(dbType, "BLOB") || strings.Contains(dbType, "BINARY") || dbType == "BYTEA" || dbType == "RAW" || dbType == "LONG RAW" || dbType == "IMAGE"
-}
-
-func normalizeValue(value any, dbType string) any {
-	dbType = strings.ToUpper(dbType)
-	switch x := value.(type) {
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case uint64:
-		return strconv.FormatUint(x, 10)
-	case []byte:
-		if x == nil {
-			return nil
-		}
-		if binaryResultType(dbType) || !validTextBytes(x) {
-			return "0x" + hex.EncodeToString(x)
-		}
-		return string(x)
-	case time.Time:
-		switch dbType {
-		case "DATE":
-			return x.Format("2006-01-02")
-		case "DATETIME", "TIMESTAMP":
-			return x.Format("2006-01-02 15:04:05.999999999")
-		default:
-			return x.Format(time.RFC3339Nano)
-		}
-	case float64:
-		if math.IsNaN(x) {
-			return "NaN"
-		}
-		if math.IsInf(x, 1) {
-			return "Infinity"
-		}
-		if math.IsInf(x, -1) {
-			return "-Infinity"
-		}
-		return x
-	default:
-		return normalizeComposite(value, dbType)
-	}
-}
-func (v *Server) collectResults(s *session, e *execution, rows *sql.Rows, starSource *resultStarSource) (err error) {
-	var collected []*Result
-	defer func() {
-		if closeErr := rows.Close(); err == nil {
-			err = closeErr
-		}
-		// Once the rows have drained, an already requested interrupt must
-		// finish before source metadata uses the same physical connection.
-		if e.cancelRequested.Load() {
-			e.finishDatabaseWork()
-		}
-		if err == nil {
-			bindObjectCursors(s, e, collected)
-		}
-		if err == nil && e.resultSQL != "" {
-			v.bindResultEditSource(s, e, collected, starSource)
-		}
-		e.finishDatabaseWork()
-		// Source resolution above must see the original namespace. No result
-		// may become visible until the user's current namespace is restored.
-		if err == nil {
-			err = e.restoreSourceReadContext()
-		}
-		if err != nil && e.restoreReadContext != nil {
-			s.mu.Lock()
-			for _, result := range collected {
-				s.resultBytes -= result.memoryBytes
-			}
-			s.mu.Unlock()
-			return
-		}
-		recordResultReplay(e, collected, s.grant)
-		for _, result := range collected {
-			s.mu.Lock()
-			s.results[result.ID] = result
-			s.mu.Unlock()
-			v.update(s, e, func(x *ExecutionView) {
-				x.ResultIDs = append(x.ResultIDs, result.ID)
-				x.StatementResults = append(x.StatementResults, StatementResult{ResultID: result.ID, SourceSQL: result.SourceSQL, ResultRole: result.objectRole})
-			})
-		}
-	}()
-	for {
-		var browse *browsePlan
-		if e.browse != nil {
-			browse = e.browse.plan
-		}
-		// Reuse the bounded row reader without publishing a table-browse identity.
-		if e.queryPage != nil && e.queryPage.action == "page" {
-			browse = &browsePlan{view: BrowsePage{Supported: true, PageSize: e.queryPage.view.PageSize}}
-		}
-		result, err := v.readRowsWithMask(s, rows, func(labels []string) []string {
-			return e.resultMaskColumns(s.grant.Dialect(), labels)
-		}, browse)
-		if err != nil {
-			return err
-		}
-		if (e.consoleMode || e.objectPlan != nil) && len(result.Columns) == 0 {
-			// QueryContext is also used for opaque commands that return no row
-			// set. Do not invent an empty table or an unknown affected-row count.
-			if !rows.NextResultSet() {
-				return rows.Err()
-			}
-			continue
-		}
-		result.consoleID, result.sourceSQL, result.browse = e.view.ConsoleID, e.resultSQL, e.browse
-		result.sourceAnalysis = e.resultAnalysis
-		result.querySource = e.querySource
-		if e.queryPage != nil {
-			p := *e.queryPage
-			if result.Browse != nil {
-				p.view.HasMore = result.Browse.HasMore
-			}
-			result.querySource = &p
-			result.sourceSQL = p.original
-			// The page wrapper only selects a window of the original projection.
-			// Resolve and freeze that original source before publishing rows, using
-			// the same column, primary-key and masking checks as the initial query.
-			result.sourceAnalysis = nil
-			result.Browse = nil
-		}
-		if e.objectPlan != nil {
-			result.objectRole = e.objectPlan.commands.Steps[e.objectStep].ResultRole
-			result.editSourceBound = true
-			result.editSourceError = "Routine results are read-only"
-		}
-		result.SourceSQL = result.sourceSQL
-		if result.querySource != nil {
-			view := result.querySource.view
-			result.QueryPage = &view
-		}
-		collected = append(collected, result)
-		if !rows.NextResultSet() {
-			return rows.Err()
-		}
-		if e.objectPlan != nil && len(collected) >= 32 {
-			v.update(s, e, func(view *ExecutionView) { view.ObjectPlan.ResultsTruncated = true })
-			return nil
-		}
-	}
-}
-func (v *Server) readRows(s *session, rows *sql.Rows, plans ...*browsePlan) (*Result, error) {
-	return v.readRowsWithMask(s, rows, func(labels []string) []string { return labels }, plans...)
-}
-func (v *Server) readRowsWithMask(s *session, rows *sql.Rows, maskColumns func([]string) []string, plans ...*browsePlan) (*Result, error) {
-	reserved := 0
-	complete := false
-	defer func() {
-		if !complete && reserved > 0 {
-			s.mu.Lock()
-			s.resultBytes -= reserved
-			s.mu.Unlock()
-		}
-	}()
-	types, err := rows.ColumnTypes()
-	if err != nil {
-		return nil, err
-	}
-	result := &Result{ID: newID("res_"), Columns: []Column{}, Rows: [][]any{}}
-	limit := v.opts.MaxRows
-	if len(plans) > 0 && plans[0] != nil {
-		view := plans[0].view
-		if view.Supported {
-			limit = view.PageSize
-			if plans[0].fetchSize > 0 {
-				limit = plans[0].fetchSize
-			}
-			more := false
-			view.HasMore = &more
-		}
-		result.Browse = &view
-	}
-	labels := make([]string, len(types))
-	for i, column := range types {
-		result.Columns = append(result.Columns, Column{column.Name(), column.DatabaseTypeName()})
-		labels[i] = column.Name()
-	}
-	sources := make([]string, len(types))
-	if maskColumns != nil {
-		sources = maskColumns(labels)
-	}
-	for rows.Next() {
-		if result.Browse != nil && result.Browse.Supported && len(result.Rows) >= limit {
-			more := true
-			result.Browse.HasMore = &more
-			break
-		}
-		raw := make([]any, len(types))
-		targets := make([]any, len(types))
-		for i := range raw {
-			targets[i] = &raw[i]
-		}
-		if err := rows.Scan(targets...); err != nil {
-			return nil, err
-		}
-		copyLossy := make([]bool, len(raw))
-		for i := range raw {
-			if data, ok := raw[i].([]byte); ok && data != nil && !binaryResultType(types[i].DatabaseTypeName()) && !validTextBytes(data) {
-				copyLossy[i] = true
-			}
-			raw[i], err = materializeValue(raw[i], types[i].DatabaseTypeName(), v.opts.MaxResultBytes, s.grant.Dialect())
-			if err != nil {
-				return nil, err
-			}
-		}
-		original := append([]any(nil), raw...)
-		masked := make([]bool, len(raw))
-		extra := 0
-		for i := range raw {
-			raw[i], masked[i] = v.provider.Mask(s.grant, sources[i], types[i].Name(), raw[i])
-			if masked[i] {
-				b, encodeErr := json.Marshal(original[i])
-				if encodeErr != nil {
-					return nil, encodeErr
-				}
-				extra += len(b)
-			}
-		}
-		encoded, err := json.Marshal(raw)
-		if err != nil {
-			return nil, err
-		}
-		s.mu.Lock()
-		space := v.opts.MaxResultBytes <= 0 || s.resultBytes+len(encoded)+extra <= v.opts.MaxResultBytes
-		if len(result.Rows) < limit && space {
-			s.resultBytes += len(encoded) + extra
-			reserved += len(encoded) + extra
-		}
-		s.mu.Unlock()
-		if len(result.Rows) >= limit || !space {
-			if result.Browse != nil && result.Browse.Supported {
-				result.Browse.HasMore = nil
-			}
-			result.Truncated = true
-			break
-		}
-		result.Rows = append(result.Rows, raw)
-		result.original = append(result.original, original)
-		result.masked = append(result.masked, masked)
-		result.copyLossy = append(result.copyLossy, copyLossy)
-		result.rowRefs = append(result.rowRefs, newID("row_"))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if result.Browse != nil && result.Browse.Supported {
-		if result.Truncated {
-			result.Browse.LimitReached = "bytes"
-		} else if len(result.Rows) >= v.opts.MaxRows && result.Browse.HasMore != nil && *result.Browse.HasMore {
-			result.Browse.LimitReached = "rows"
-		}
-	}
-	result.TotalRows = len(result.Rows)
-	result.memoryBytes = reserved
-	complete = true
-	return result, nil
-}
 func (v *Server) resultRows(w http.ResponseWriter, r *http.Request) {
 	s := v.auth(w, r, false)
 	if s == nil {
@@ -1602,12 +1325,19 @@ func (v *Server) resultRows(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "not_found", "Result not found")
 		return
 	}
-	page := *result
 	offset := positiveInt(r.URL.Query().Get("offset"), 0, len(result.Rows))
 	limit := positiveInt(r.URL.Query().Get("limit"), 200, 1000)
 	if limit == 0 {
 		limit = 200
 	}
+	page := result.page(offset, limit)
+	s.mu.Unlock()
+	writeJSON(w, 200, page)
+}
+
+// Called under session.mu for both GET rows and the optional POST response.
+func (result *Result) page(offset, limit int) Result {
+	page := *result
 	end := min(offset+limit, len(result.Rows))
 	page.Rows = append([][]any{}, result.Rows[offset:end]...)
 	page.Offset = offset
@@ -1627,10 +1357,13 @@ func (v *Server) resultRows(w http.ResponseWriter, r *http.Request) {
 	if end < len(result.Rows) {
 		page.NextOffset = &end
 	}
-	s.mu.Unlock()
-	writeJSON(w, 200, page)
+	return page
 }
 func (v *Server) journal(s *session, e *execution, phase string) error {
+	return v.journalSnapshot(s, e, phase, e.snapshot())
+}
+
+func (v *Server) journalSnapshot(s *session, e *execution, phase string, snapshot ExecutionView) error {
 	dir := v.opts.StateDir
 	if dir == "" {
 		dir = "data/go"
@@ -1639,7 +1372,7 @@ func (v *Server) journal(s *session, e *execution, phase string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	entry := map[string]any{"session_id": s.id, "core_session_id": s.grant.ID, "execution": e.snapshot(), "sql": e.sql, "phase": phase, "recovery": "An unfinished intent has unknown outcome; never replay SQL"}
+	entry := map[string]any{"session_id": s.id, "core_session_id": s.grant.ID, "execution": snapshot, "sql": e.sql, "phase": phase, "recovery": "An unfinished intent has unknown outcome; never replay SQL"}
 	if e.planMode != "" {
 		entry["generated_sql"] = e.planSQL
 		entry["auxiliary_sql"] = planAuthorizationSQL(s.grant.Dialect(), e.planSQL)

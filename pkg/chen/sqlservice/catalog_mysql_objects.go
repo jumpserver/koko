@@ -72,12 +72,32 @@ func (p MySQLObjectProfile) has(table string, cols ...string) bool {
 }
 
 func ReadMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID) (MySQLObjectProfile, error) {
+	return readMySQLObjectProfile(ctx, conn, d, "")
+}
+
+func readMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID, database string) (MySQLObjectProfile, error) {
 	p := MySQLObjectProfile{Product: d}
 	if !d.UsesMySQLSyntax() {
 		return p, ErrCatalogUnsupported
 	}
 	ctx = CatalogQueryContext(ctx)
-	banner, err := ReadMySQLServerVersion(ctx, conn, d)
+	var banner MySQLServerVersion
+	var err error
+	if database == "" {
+		banner, err = ReadMySQLServerVersion(ctx, conn, d)
+	} else {
+		// The optional version comment has different error semantics. Keep it
+		// separate and gate the mandatory version on exact database visibility.
+		var reported string
+		const query = `SELECT VERSION() WHERE EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?)`
+		if err := conn.QueryRowContext(ctx, query, database).Scan(&reported); err != nil {
+			if err == sql.ErrNoRows {
+				return p, ErrCatalogForbidden
+			}
+			return p, fmt.Errorf("read catalog version: %w", err)
+		}
+		banner, err = resolveMySQLServerVersion(ctx, conn, d, reported)
+	}
 	if err = RequireReportedVersion(ctx, err); err != nil {
 		return p, err
 	}
@@ -192,7 +212,6 @@ func (p MySQLObjectProfile) Actions(kind ObjectKind) []string {
 }
 
 func (p MySQLObjectProfile) addCollections(result *CatalogCapabilities) {
-	all := []ObjectKind{"table", "view"}
 	for _, g := range []struct {
 		name  string
 		kinds []ObjectKind
@@ -206,10 +225,6 @@ func (p MySQLObjectProfile) addCollections(result *CatalogCapabilities) {
 			actions = append(p.Actions(ProcedureKind), "procedureSourceEditor", "functionSourceEditor")
 		}
 		result.Collections[g.name] = CatalogCollection{Kinds: g.kinds, Actions: actions}
-		all = append(all, g.kinds...)
-	}
-	if len(all) > 2 {
-		result.Collections["all"] = CatalogCollection{Kinds: all, Actions: []string{"list"}}
 	}
 }
 

@@ -47,31 +47,7 @@ type QueryPageSQL struct {
 }
 
 func AnalyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions) (*QueryPageSQL, error) {
-	return analyzeQueryPage(d, document, options, false)
-}
-
-// This preliminary parse selects only a possible catalog lookup. Execution
-// must parse the original SQL again with the physical connection's SQL mode.
-func MySQLStarHint(document string) (QueryPageRelation, bool) {
-	text := strings.TrimSpace(document)
-	if len(text) < len("SELECT") || !strings.EqualFold(text[:len("SELECT")], "SELECT") {
-		return QueryPageRelation{}, false
-	}
-	nodes, _, err := parser.New().ParseSQL(text)
-	if err != nil || len(nodes) != 1 {
-		return QueryPageRelation{}, false
-	}
-	sel, ok := nodes[0].(*ast.SelectStmt)
-	if !ok || sel.Fields == nil || len(sel.Fields.Fields) != 1 || sel.Fields.Fields[0].WildCard == nil {
-		return QueryPageRelation{}, false
-	}
-	q := &QueryPageSQL{CTEs: map[string]bool{}}
-	guard := &queryPageGuard{query: q}
-	sel.Accept(guard)
-	if guard.unsafe || guard.selects != 1 || len(q.Relations) != 1 || len(q.CTEs) != 0 {
-		return QueryPageRelation{}, false
-	}
-	return q.Relations[0], true
+	return analyzeQueryPage(d, document, options, false, nil)
 }
 
 // Explicit reexecution retains the old console's paging semantics for views,
@@ -79,20 +55,37 @@ func MySQLStarHint(document string) (QueryPageRelation, bool) {
 // with no nested DML, locking, INTO, parameters or executable comments. Callers
 // must obtain confirmation and authorize every generated execution separately.
 func AnalyzeQueryPageForReexecution(d dialect.ID, document string, options AnalyzeOptions) (*QueryPageSQL, error) {
-	return analyzeQueryPage(d, document, options, true)
+	return analyzeQueryPage(d, document, options, true, nil)
 }
 
-func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, reexecute bool) (*QueryPageSQL, error) {
+func (s Statement) QueryPage(d dialect.ID, options AnalyzeOptions, reexecute bool) (*QueryPageSQL, error) {
+	if s.HasQuerySyntax(d, options) {
+		return analyzeQueryPage(d, s.SQL, options, reexecute, s.query)
+	}
+	return analyzeQueryPage(d, s.SQL, options, reexecute, nil)
+}
+
+func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, reexecute bool, syntax *querySyntax) (*QueryPageSQL, error) {
 	bad := errors.New("Database paging requires one repeatable SELECT; writes, locks, variables, parameters, executable hints and unverified functions are unsupported")
 	if !d.UsesMySQLSyntax() && d != dialect.PostgreSQL {
-		return analyzeVendorQueryPage(d, document, options, reexecute)
+		return analyzeVendorQueryPage(d, document, options, reexecute, syntax)
 	}
-	a, err := AnalyzeWithOptions(d, document, options)
-	if err != nil {
-		return nil, err
-	}
-	if len(a.Statements) != 1 || a.Statements[0].MayWrite || !a.Statements[0].ReturnsRows || (a.Statements[0].Kind != "select" && a.Statements[0].Kind != "setopr") {
-		return nil, bad
+	source := document
+	if syntax == nil {
+		a, err := AnalyzeForExecution(d, document, options)
+		if err != nil {
+			return nil, err
+		}
+		if len(a.Statements) != 1 || a.Statements[0].MayWrite || !a.Statements[0].ReturnsRows || (a.Statements[0].Kind != "select" && a.Statements[0].Kind != "setopr") {
+			return nil, bad
+		}
+		stmt := a.Statements[0]
+		source = stmt.SQL
+		if source == document && stmt.HasQuerySyntax(d, options) {
+			syntax = stmt.query
+		} else {
+			syntax = &querySyntax{}
+		}
 	}
 	p := &QueryPageSQL{Dialect: d, CTEs: map[string]bool{}, PositionalAliases: d == dialect.MySQL && options.MySQLVersion >= 80031}
 	mode, err := mysql.GetSQLMode(options.MySQLSQLMode)
@@ -101,7 +94,6 @@ func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, ree
 	}
 	// Only remove the single parser-proven statement's terminal delimiter. The
 	// lexer is used for source positions, never to split or classify statements.
-	source := a.Statements[0].SQL
 	end := len(source)
 	for _, t := range lexMode(source, d, mode.HasANSIQuotesMode(), mode.HasNoBackslashEscapesMode()) {
 		if t.kind == 'c' && (strings.HasPrefix(t.text, "/*!") || !reexecute && strings.HasPrefix(t.text, "/*+") || strings.HasPrefix(strings.ToUpper(t.text), "/*M!")) {
@@ -114,14 +106,20 @@ func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, ree
 	}
 	p.Original = strings.TrimSpace(source[:end])
 	if d == dialect.PostgreSQL {
-		tree, err := pg.Parse(document)
-		if err != nil {
-			return nil, err
+		tree := syntax.pg
+		if tree == nil {
+			tree, err = pg.Parse(document)
+			if err != nil {
+				return nil, err
+			}
 		}
 		p.Ordered = len(tree.Stmts[0].Stmt.GetSelectStmt().SortClause) > 0
 		unsafe := false
 		var walk func(protoreflect.Message)
 		walk = func(m protoreflect.Message) {
+			if unsafe {
+				return
+			}
 			switch m.Descriptor().Name() {
 			case "IntoClause", "LockingClause", "InsertStmt", "UpdateStmt", "DeleteStmt", "MergeStmt", "ParamRef":
 				unsafe = true
@@ -190,18 +188,25 @@ func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, ree
 		if err := ValidateBrowseSQLMode(d, options); err != nil {
 			return nil, err
 		}
-		parser := parser.New()
-		parser.SetSQLMode(mode)
-		nodes, _, err := parser.ParseSQL(document)
-		if err != nil {
-			return nil, err
+		node := syntax.mysql
+		if node == nil {
+			parser := parser.New()
+			parser.SetSQLMode(mode)
+			nodes, _, err := parser.ParseSQL(document)
+			if err != nil {
+				return nil, err
+			}
+			if len(nodes) != 1 {
+				return nil, bad
+			}
+			node = nodes[0]
 		}
 		guard := &queryPageGuard{query: p, reexecute: reexecute}
-		nodes[0].Accept(guard)
+		node.Accept(guard)
 		if guard.unsafe {
 			return nil, bad
 		}
-		switch n := nodes[0].(type) {
+		switch n := node.(type) {
 		case *ast.SelectStmt:
 			p.Ordered = n.OrderBy != nil
 		case *ast.SetOprStmt:
@@ -286,12 +291,12 @@ func (p *QueryPageSQL) Count(columns int) string {
 	if p.Dialect != dialect.PostgreSQL && !p.Dialect.UsesMySQLSyntax() {
 		return p.vendorCount(columns)
 	}
-	aliases := make([]string, columns)
-	for i := range aliases {
-		aliases[i] = fmt.Sprintf("c%d", i)
-	}
 	suffix := ""
 	if columns > 0 && (p.Dialect == dialect.PostgreSQL || p.PositionalAliases) {
+		aliases := make([]string, columns)
+		for i := range aliases {
+			aliases[i] = fmt.Sprintf("c%d", i)
+		}
 		suffix = "(" + strings.Join(aliases, ",") + ")"
 	}
 	count := "COUNT(*)"

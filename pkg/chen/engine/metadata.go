@@ -37,8 +37,8 @@ type editorAnalysis struct {
 	Statements    []editorStatement  `json:"statements"`
 }
 
-// Use the same native parsers and live SQL mode as execution. Document text is
-// only parsed, never executed or included in the coalesced metadata audit.
+// Use the same native parsers and live mode for every mode-sensitive token.
+// The document is never executed or included in the coalesced metadata audit.
 func (v *Server) analyzeDocument(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Document string `json:"document"`
@@ -47,7 +47,7 @@ func (v *Server) analyzeDocument(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	s, c, ctx, done := v.catalogConsole(w, r)
+	s, c, ctx, done := v.beginMetadata(w, r, documentAnalysis)
 	if s == nil {
 		return
 	}
@@ -96,10 +96,28 @@ func (v *Server) analyzeDocument(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.mu.Lock()
+	current := s.readableConsoleLocked(c)
+	s.mu.Unlock()
+	if !current || ctx.Err() != nil {
+		fail(w, 409, "analysis_unavailable", "The console is no longer available for analysis")
+		return
+	}
 	writeJSON(w, 200, response)
 }
 
+type metadataPurpose uint8
+
+const (
+	catalogRead metadataPurpose = iota
+	documentAnalysis
+)
+
 func (v *Server) catalogConsole(w http.ResponseWriter, r *http.Request) (*session, *console, context.Context, func()) {
+	return v.beginMetadata(w, r, catalogRead)
+}
+
+func (v *Server) beginMetadata(w http.ResponseWriter, r *http.Request, purpose metadataPurpose) (*session, *console, context.Context, func()) {
 	s := v.auth(w, r, false)
 	if s == nil {
 		return nil, nil, nil, nil
@@ -108,7 +126,31 @@ func (v *Server) catalogConsole(w http.ResponseWriter, r *http.Request) (*sessio
 	if c == nil {
 		return nil, nil, nil, nil
 	}
-	if !c.mu.TryLock() {
+	if c.browse != nil && r.Pattern == "GET "+apiPath+"/consoles/{cid}/transaction-state" {
+		// A terminal result can precede the reader's protocol cleanup. Use
+		// the same bounded, cancelable lock as a revision-checked close.
+		return c.lockTableOperation(w, r, s, false)
+	}
+	release := c.mu.Unlock
+	if purpose == documentAnalysis && !s.grant.Dialect().UsesMySQLSyntax() {
+		// Only MySQL syntax needs liveOptions to read the physical connection.
+		// Register local work before shutdown can drain the audit provider.
+		s.mu.Lock()
+		if !s.readableConsoleLocked(c) || c.documentBusy {
+			s.mu.Unlock()
+			fail(w, 409, "console_busy", "Document analysis is unavailable")
+			return nil, nil, nil, nil
+		}
+		c.documentBusy = true
+		s.workers.Add(1)
+		s.mu.Unlock()
+		release = func() {
+			s.mu.Lock()
+			c.documentBusy = false
+			s.mu.Unlock()
+			s.workers.Done()
+		}
+	} else if !c.mu.TryLock() {
 		fail(w, 409, "console_busy", "Metadata is unavailable while this console is executing")
 		return nil, nil, nil, nil
 	}
@@ -119,7 +161,7 @@ func (v *Server) catalogConsole(w http.ResponseWriter, r *http.Request) (*sessio
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 	stop := context.AfterFunc(c.ctx, cancel)
 	s.grant.SetBusy(true)
-	return s, c, ctx, func() { stop(); cancel(); s.grant.SetBusy(false); c.mu.Unlock() }
+	return s, c, ctx, func() { stop(); cancel(); s.grant.SetBusy(false); release() }
 }
 
 // Metadata access is audited as an internal operation, without copying partially

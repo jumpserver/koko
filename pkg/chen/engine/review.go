@@ -70,6 +70,10 @@ func (e *execution) beginTransactionBoundary() error {
 }
 
 func (v *Server) authorizeExecution(s *session, e *execution, commands []string, audit *core.AuditRecord) error {
+	return v.authorizeCommands(s, e, commands, audit, nil)
+}
+
+func (v *Server) authorizeCommands(s *session, e *execution, commands []string, audit *core.AuditRecord, beforeWait func()) error {
 	var required, warningRequired *core.PolicyError
 	reviews := map[string]string{}
 	// Preflight the current statement and its generated commands, or the whole
@@ -98,6 +102,11 @@ func (v *Server) authorizeExecution(s *session, e *execution, commands []string,
 	// A grid preview confirms the changes, not an ACL warning. Bind that
 	// decision to the current execution and present its masked batch once.
 	confirmWarnings, submitReview := e.edit == nil && e.confirmWarnings, e.submitReview
+	// Once per batch, on the worker, before either operator confirmation
+	// or Core review. A preconfirmed warning alone never pauses the worker.
+	if beforeWait != nil && (required != nil || warningRequired != nil && !confirmWarnings) {
+		beforeWait()
+	}
 	if warningRequired != nil && !confirmWarnings {
 		if err := v.waitExecutionConfirmation(s, e, "warning", audit.SQL); err != nil {
 			var policy *core.PolicyError

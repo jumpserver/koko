@@ -33,13 +33,27 @@ type EditableSource struct {
 // The outer SELECT deliberately excludes joins, CTEs and computed projections;
 // predicate subqueries do not change the identity of its direct result columns.
 func AnalyzeEditableQuery(d dialect.ID, document string, opts AnalyzeOptions) (EditableSource, error) {
-	var out EditableSource
-	fail := func(reason string) (EditableSource, error) {
-		return EditableSource{}, fmt.Errorf("%w: %s", ErrNotEditable, reason)
-	}
 	analysis, err := AnalyzeWithOptions(d, document, opts)
 	if err != nil {
 		return EditableSource{}, fmt.Errorf("%w: %w", ErrNotEditable, err)
+	}
+	return editableQuery(d, document, opts, analysis)
+}
+
+func (s Statement) EditableSource(d dialect.ID, opts AnalyzeOptions) (EditableSource, error) {
+	if s.Facts != nil && s.Facts.SourceCandidate {
+		return EditableSourceFromFacts(*s.Facts)
+	}
+	if s.HasQuerySyntax(d, opts) {
+		return editableQuery(d, s.SQL, opts, Analysis{Syntax: sqlanalysis.Checked, Statements: []Statement{s}})
+	}
+	return AnalyzeEditableQuery(d, s.SQL, opts)
+}
+
+func editableQuery(d dialect.ID, document string, opts AnalyzeOptions, analysis Analysis) (EditableSource, error) {
+	var out EditableSource
+	fail := func(reason string) (EditableSource, error) {
+		return EditableSource{}, fmt.Errorf("%w: %s", ErrNotEditable, reason)
 	}
 	if len(analysis.Statements) == 1 && analysis.Statements[0].Facts != nil && analysis.Statements[0].Facts.SourceCandidate {
 		return EditableSourceFromFacts(*analysis.Statements[0].Facts)

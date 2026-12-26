@@ -30,7 +30,6 @@ const (
 
 type StmtInterface interface {
 	hasMoreRows() bool
-	noOfRowsToFetch() int
 	fetch(resultSet *ResultSet) error
 	hasBLOB() bool
 	hasLONG() bool
@@ -69,10 +68,6 @@ func (stmt *defaultStmt) CanAutoClose() bool {
 
 func (stmt *defaultStmt) hasMoreRows() bool {
 	return stmt._hasMoreRows
-}
-
-func (stmt *defaultStmt) noOfRowsToFetch() int {
-	return stmt._noOfRowsToFetch
 }
 
 func (stmt *defaultStmt) hasLONG() bool {
@@ -629,23 +624,7 @@ func (stmt *defaultStmt) fetchBatch(resultSet *ResultSet, initial bool) error {
 		stop := stmt.connection.session.StartContextWithAck(stmt.chenQueryContext)
 		defer stop()
 	}
-	if stmt._noOfRowsToFetch == 25 && !initial {
-		// m_maxRowSize = m_maxRowSize + m_numOfLOBColumns * Math.Max(86, 86 + (int) lobSize) + m_numOfLONGColumns * Math.Max(2, longSize) + m_numOfBFileColumns * 86;
-		maxRowSize := 0
-		for _, col := range stmt.columns {
-			if col.isLobType() {
-				maxRowSize += 86
-			} else if col.isLongType() {
-				maxRowSize += 2
-			} else {
-				maxRowSize += col.MaxLen
-			}
-		}
-		if maxRowSize > 0 {
-			stmt._noOfRowsToFetch = (0x20000 / maxRowSize) + 1
-		}
-		stmt.connection.tracer.Printf("Fetch Size Calculated: %d", stmt._noOfRowsToFetch)
-	}
+	stmt.sizeFetch(initial)
 
 	tracer := stmt.connection.tracer
 	err := stmt._fetch(resultSet)
@@ -707,23 +686,7 @@ func (stmt *defaultStmt) _fetch(resultSet *ResultSet) error {
 }
 
 func (stmt *defaultStmt) queryLobPrefetch(exeOp int, resultSet *ResultSet) error {
-	if stmt._noOfRowsToFetch == 25 {
-		// m_maxRowSize = m_maxRowSize + m_numOfLOBColumns * Math.Max(86, 86 + (int) lobSize) + m_numOfLONGColumns * Math.Max(2, longSize) + m_numOfBFileColumns * 86;
-		maxRowSize := 0
-		for _, col := range stmt.columns {
-			if col.isLobType() {
-				maxRowSize += 86
-			} else if col.isLongType() {
-				maxRowSize += 2
-			} else {
-				maxRowSize += col.MaxLen
-			}
-		}
-		if maxRowSize > 0 {
-			stmt._noOfRowsToFetch = (0x20000 / maxRowSize) + 1
-		}
-		stmt.connection.tracer.Printf("Fetch Size Calculated: %d", stmt._noOfRowsToFetch)
-	}
+	stmt.sizeFetch(true)
 	stmt.connection.session.ResetBuffer()
 	err := stmt.basicWrite(exeOp, false, true)
 	if err != nil {
@@ -837,7 +800,7 @@ func (stmt *defaultStmt) read(resultSet *ResultSet) (err error) {
 						}
 					}
 				} else {
-					newRow := make(Row, resultSet.columnCount)
+					newRow := resultSet.nextRow()
 					for index, col := range stmt.columns {
 						if col.getDataFromServer {
 							err = stmt.calculateColumnValue(&col, false)
@@ -1101,16 +1064,13 @@ func (stmt *defaultStmt) read(resultSet *ResultSet) (err error) {
 }
 
 func (stmt *defaultStmt) freeTemporaryLobs() error {
-	// var locators = collectLocators(stmt.Pars)
 	if len(stmt.temporaryLobs) == 0 {
 		return nil
 	}
 	stmt.connection.tracer.Printf("Free %d Temporary Lobs", len(stmt.temporaryLobs))
 	session := stmt.connection.session
-	// defer func(input *[][]byte) {
-	// 	*input = nil
-	// }(&stmt.temporaryLobs)
-	freeTemp := func(locators [][]byte) {
+	session.ResetBuffer()
+	forEachLobBatch(stmt.temporaryLobs, func(locators [][]byte) {
 		totalLen := 0
 		for _, locator := range locators {
 			totalLen += len(locator)
@@ -1123,25 +1083,27 @@ func (stmt *defaultStmt) freeTemporaryLobs() error {
 		for _, locator := range locators {
 			session.PutBytes(locator...)
 		}
-	}
-	start := 0
-	end := 0
-	session.ResetBuffer()
-	for start < len(stmt.temporaryLobs) {
-		end = start + 25000
-		// end = start + 25
-		if end > len(stmt.temporaryLobs) {
-			end = len(stmt.temporaryLobs)
-		}
-		freeTemp(stmt.temporaryLobs[start:end])
-		start += end
-	}
+	})
 	session.PutBytes(0x3, 0x93, 0x0)
 	err := session.Write()
 	if err != nil {
 		return err
 	}
-	return stmt.connection.read()
+	if err = stmt.connection.read(); err == nil {
+		stmt.temporaryLobs = nil
+	}
+	return err
+}
+
+func forEachLobBatch(locators [][]byte, free func([][]byte)) {
+	const batch = 25000
+	for len(locators) > batch {
+		free(locators[:batch])
+		locators = locators[batch:]
+	}
+	if len(locators) > 0 {
+		free(locators)
+	}
 }
 
 // requestCustomTypeInfo an experimental function to ask for UDT information
@@ -1270,12 +1232,11 @@ func (stmt *defaultStmt) Close() error {
 		session.ResetBuffer()
 		session.PutBytes(0x11, 0x69, 0, 1, 1, 1)
 		session.PutInt(stmt.cursorID, 4, true, true)
-		return (&simpleObject{
-			connection:  stmt.connection,
-			operationID: 0x93,
-			data:        nil,
-			err:         nil,
-		}).exec()
+		closeErr := (&simpleObject{connection: stmt.connection, operationID: 0x93}).exec()
+		if closeErr != nil {
+			return closeErr
+		}
+		stmt.cursorID = 0
 	}
 	return err
 }
@@ -1978,6 +1939,11 @@ func (stmt *Stmt) setParam(pos int, par ParameterInfo) {
 //
 // args is an array of values that corresponding to parameters in sql
 func (stmt *Stmt) Query_(namedArgs []driver.NamedValue) (*DataSet, error) {
+	return stmt.query(nil, namedArgs)
+}
+
+func (stmt *Stmt) query(ctx context.Context, namedArgs []driver.NamedValue) (*DataSet, error) {
+	stmt.chenQueryContext = ctx
 	if stmt.chenJSONTextEnabled() {
 		stmt.execute = true
 	}
@@ -1986,10 +1952,7 @@ func (stmt *Stmt) Query_(namedArgs []driver.NamedValue) (*DataSet, error) {
 		return nil, driver.ErrBadConn
 	}
 	tracer := stmt.connection.tracer
-	stmt._noOfRowsToFetch = stmt.connection.connOption.PrefetchRows
-	if stmt.chenJSONTextEnabled() && stmt._hasJSON && stmt._noOfRowsToFetch > 4 {
-		stmt._noOfRowsToFetch = 4
-	}
+	stmt.startFetch()
 	stmt._hasMoreRows = true
 	useNamedPars := len(namedArgs) > 0
 	for x := 0; x < len(namedArgs); x++ {
@@ -2037,7 +2000,6 @@ func (stmt *Stmt) QueryContext(ctx context.Context, namedArgs []driver.NamedValu
 	}
 	tracer := stmt.connection.tracer
 	tracer.Print("Query With Context:", stmt.text)
-	stmt.chenQueryContext = ctx
 	if stmt.chenJSONTextEnabled() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2045,12 +2007,12 @@ func (stmt *Stmt) QueryContext(ctx context.Context, namedArgs []driver.NamedValu
 		stop := stmt.connection.session.StartContextWithAck(ctx)
 		stmt.chenQueryActive = true
 		defer func() { stop(); stmt.chenQueryActive = false }()
-		return stmt.Query_(namedArgs)
+		return stmt.query(ctx, namedArgs)
 	}
 
 	done := stmt.connection.session.StartContext(ctx)
 	defer stmt.connection.session.EndContext(done)
-	return stmt.Query_(namedArgs)
+	return stmt.query(ctx, namedArgs)
 }
 
 // func (stmt *Stmt) reset() {
@@ -2093,11 +2055,6 @@ func (stmt *Stmt) _query() (*DataSet, error) {
 	}
 	// deal with lobs
 	if stmt.parse && ((stmt._hasBLOB || stmt._hasLONG) && stmt.connection.connOption.Lob == configurations.INLINE || stmt._hasJSON && stmt.chenJSONTextEnabled()) {
-		if stmt._hasJSON && stmt.chenJSONTextEnabled() && stmt._noOfRowsToFetch > 4 {
-			// JSON BLOBs must be materialized before the next cursor fetch.
-			// Bound a driver batch independently of locator size metadata.
-			stmt._noOfRowsToFetch = 4
-		}
 		stmt.define = true
 		stmt.execute = false
 		stmt.parse = false
@@ -2203,7 +2160,6 @@ func (stmt *defaultStmt) decodePrim(resultSet *ResultSet) error {
 //
 // args is an array of values that corresponding to parameters in sql
 func (stmt *Stmt) Query(args []driver.Value) (driver.Rows, error) {
-	stmt.chenQueryContext = nil
 	if stmt.connection.State != Opened {
 		stmt.connection.setBad()
 		return nil, driver.ErrBadConn
