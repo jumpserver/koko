@@ -8,11 +8,37 @@ import (
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
 )
 
-// The ordinary worker check precedes command approval. A reviewer or
-// warning prompt can keep the pinned connection waiting while the catalog
-// changes. Re-read the exact target under the existing execution deadline,
-// without restoring a different namespace or rebuilding the approved SQL.
-func (e *execution) recheckBrowseAfterWait(s *session, c *console, d dialect.ID) error {
+// Only a generated table read with a verifiable source can change
+// connections before dispatch. A SQL console or temporary namespace change
+// must retain the original connection.
+func (e *execution) canReleaseForReview(c *console) bool {
+	p := e.browse.plan
+	return c.browse.worker && c.browse.lease != nil && !c.manual && c.manualTx == nil &&
+		e.restoreReadContext == nil && p != nil && p.context != "" && p.view.Supported &&
+		!p.table.View && !p.view.RequiresReexecution && p.view.Where == ""
+}
+
+// The first lease was discarded after catalog work, before any user SQL.
+// Only the same grant and scope can resume, under the restored SQL deadline.
+func (c *console) resumeBrowse(e *execution, s *session, old *browseLease) error {
+	if old.grant != s.grant || old.scope != c.currentContext() || !s.browsers.current(old) {
+		return sourceContextChanged()
+	}
+	if err := c.checkoutBrowse(e.ctx, s, false); err != nil {
+		return err
+	}
+	c.browse.worker = true
+	c.initialMySQL = nil
+	l := c.browse.lease
+	if l.epoch != old.epoch || l.scope != old.scope || l.settings != "" && l.settings != e.browse.plan.context {
+		return sourceContextChanged()
+	}
+	return nil
+}
+
+// Re-read the exact target after any approval, prompt or lease change.
+// Do not restore a different namespace or rebuild the approved SQL.
+func (e *execution) recheckBrowseAfterWait(s *session, c *console, d dialect.ID, rebound bool) error {
 	if d != dialect.MySQL && d != dialect.PostgreSQL && d != dialect.Oracle {
 		return nil
 	}
@@ -21,7 +47,7 @@ func (e *execution) recheckBrowseAfterWait(s *session, c *console, d dialect.ID)
 	e.mu.RUnlock()
 	// Request flags alone do not indicate an actual approval or warning.
 	// Core reports review outcomes via OnReview, including preconfirmed requests.
-	if !reviewed && len(e.policyWarnings) == 0 {
+	if !rebound && !reviewed && len(e.policyWarnings) == 0 {
 		return nil
 	}
 	check := func() error {
@@ -30,6 +56,9 @@ func (e *execution) recheckBrowseAfterWait(s *session, c *console, d dialect.ID)
 		}
 		if c.lost.Load() || c.closed.Load() {
 			return &APIError{"connection_lost", "Open a new console; connection state was lost"}
+		}
+		if rebound && !s.browsers.current(c.browse.lease) {
+			return sourceContextChanged()
 		}
 		if err := s.grant.Check(); err != nil {
 			return &APIError{"session_unavailable", err.Error()}

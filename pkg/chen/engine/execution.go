@@ -903,6 +903,7 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			failure(context.Canceled, &APIError{"query_canceled", "Query cancellation requested"})
 			return
 		}
+		var released *browseLease
 		if e.objectPlan != nil {
 			err = v.recheckObjectPolicies(e.ctx, s, objectPolicies, commands...)
 			for _, sql := range commands {
@@ -910,6 +911,12 @@ func (v *Server) run(s *session, c *console, e *execution) {
 					audit.ACLID, audit.GroupID, audit.RiskLevel = authorization.ACLID, authorization.GroupID, authorization.RiskLevel
 				}
 			}
+		} else if c.browse != nil && e.browse != nil && e.canReleaseForReview(c) {
+			err = v.authorizeCommands(s, e, commands, &audit, func() {
+				released = c.browse.lease
+				c.releaseBrowse(s, false)
+				databaseTouched = false
+			})
 		} else {
 			err = v.authorizeExecution(s, e, commands, &audit)
 		}
@@ -930,6 +937,27 @@ func (v *Server) run(s *session, c *console, e *execution) {
 			})
 		}
 
+		// Include policy warnings in the receipt even if the post-approval
+		// source check refuses to dispatch. Do not open a transaction first.
+		for _, command := range commands {
+			if warning, ok := e.policyWarnings[command]; ok {
+				key := warning.ACLID + ":" + warning.GroupID
+				shown := command
+				if e.objectPlan != nil {
+					shown = audit.SQL
+				}
+				triggeredWarnings[key] = core.AuditRecord{ID: audit.ID + ":warning:" + key, SQL: shown, RiskLevel: warning.RiskLevel, ACLID: warning.ACLID, GroupID: warning.GroupID}
+				if warning.RiskLevel > audit.RiskLevel {
+					audit.RiskLevel, audit.ACLID, audit.GroupID = warning.RiskLevel, warning.ACLID, warning.GroupID
+				}
+			}
+		}
+		if released != nil {
+			if err := c.resumeBrowse(e, s, released); err != nil {
+				failure(err, sourceContextError(err))
+				return
+			}
+		}
 		if err := e.beginDatabaseWork(s, c); err != nil {
 			failure(err, safeDatabaseError(err))
 			return
@@ -946,23 +974,8 @@ func (v *Server) run(s *session, c *console, e *execution) {
 				return
 			}
 		}
-		for _, command := range commands {
-			if warning, ok := e.policyWarnings[command]; ok {
-				key := warning.ACLID + ":" + warning.GroupID
-				shown := command
-				if e.objectPlan != nil {
-					shown = audit.SQL
-				}
-				triggeredWarnings[key] = core.AuditRecord{ID: audit.ID + ":warning:" + key, SQL: shown, RiskLevel: warning.RiskLevel, ACLID: warning.ACLID, GroupID: warning.GroupID}
-				if warning.RiskLevel > audit.RiskLevel {
-					audit.RiskLevel, audit.ACLID, audit.GroupID = warning.RiskLevel, warning.ACLID, warning.GroupID
-				}
-			}
-		}
-		// Include policy warnings in the receipt even if the post-approval
-		// source check refuses to dispatch. Do not open a transaction first.
 		if e.browse != nil {
-			if err := e.recheckBrowseAfterWait(s, c, d); err != nil {
+			if err := e.recheckBrowseAfterWait(s, c, d, released != nil); err != nil {
 				failure(err, sourceContextError(err))
 				return
 			}
