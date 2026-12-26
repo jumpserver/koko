@@ -70,6 +70,15 @@ func (k *Koko) Stop() {
 func RunForever(confPath string) {
 	config.Setup(confPath)
 	bootstrap()
+	releaseLock, err := acquireDataDirLock(config.GetConf().DataFolderPath)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	defer func() {
+		if err := releaseLock(); err != nil {
+			logger.Errorf("Release data directory lock failed: %s", err)
+		}
+	}()
 	jmsService := MustJMService()
 	gracefulStop := make(chan os.Signal, 1)
 	signal.Notify(gracefulStop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
