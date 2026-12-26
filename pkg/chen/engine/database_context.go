@@ -28,7 +28,7 @@ type mysqlSessionState struct {
 var errMySQLSettingsUnavailable = errors.New("optional MySQL session settings are unavailable")
 
 func readMySQLSession(ctx context.Context, conn *sql.Conn) (mysqlSessionState, error) {
-	row := conn.QueryRowContext(ctx, "SELECT "+sqlservice.MySQLSessionFields)
+	row := conn.QueryRowContext(ctx, sqlservice.MySQLSessionSQL)
 	if err := row.Err(); err != nil {
 		if server, ok := err.(*mysql.MySQLError); ok && ctx.Err() == nil {
 			switch server.Number {
@@ -194,6 +194,15 @@ func initializeConsole(ctx context.Context, c *console, cfg core.ConnectionConfi
 	return current, backend, err
 }
 
+// USE takes an identifier, not a parameter. Apply the same identifier
+// bounds as console creation, then quote it as one database name.
+func mysqlUseDatabase(name string) (string, error) {
+	if name == "" || !validIdentifier(name) {
+		return "", errors.New("invalid database name")
+	}
+	return "USE " + quoteDatabaseIdentifier(name, dialect.MySQL), nil
+}
+
 // initializeMySQL accounts for the database selected by the handshake. A
 // successful USE is never repeated, even on the restricted metadata path.
 func initializeMySQL(ctx context.Context, c *console, configured string, requested sqlservice.Context) (sqlservice.Context, int64, error) {
@@ -202,7 +211,11 @@ func initializeMySQL(ctx context.Context, c *console, configured string, request
 		if selected || requested.Database == "" {
 			return nil
 		}
-		_, err := c.conn.ExecContext(ctx, "USE "+quoteDatabaseIdentifier(requested.Database, dialect.MySQL))
+		command, err := mysqlUseDatabase(requested.Database)
+		if err != nil {
+			return err
+		}
+		_, err = c.conn.ExecContext(ctx, command)
 		selected = err == nil
 		return err
 	}

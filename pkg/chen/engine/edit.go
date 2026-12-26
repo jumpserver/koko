@@ -431,8 +431,8 @@ func (v *Server) resolveSource(ctx context.Context, s *session, c *console, r *R
 	if r.editSourceBound && d.UsesMySQLSyntax() {
 		// The dictionary describes the permanent table even when this
 		// connection resolves its qualified name to a temporary table.
-		query := "SHOW CREATE TABLE " + editQualifiedTable(table, d)
-		if s.grant.Check() != nil || v.provider.Authorize(ctx, s.grant, query) != nil {
+		query, err := mysqlDefinitionSQL(table, d)
+		if err != nil || s.grant.Check() != nil || v.provider.Authorize(ctx, s.grant, query) != nil {
 			return x, errors.New("The current table definition cannot be verified under the command policy")
 		}
 		var name, definition string
@@ -763,6 +763,17 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 	s.emit("execution.updated", e.snapshot())
 	writeJSON(w, 202, e.snapshot())
 }
+
+// SHOW CREATE TABLE cannot bind identifiers. Only a resolved, qualified
+// MySQL-family table can supply the two independently quoted names.
+func mysqlDefinitionSQL(table sqlservice.EditTable, d dialect.ID) (string, error) {
+	if !d.UsesMySQLSyntax() || table.Schema == "" || table.Table == "" ||
+		!validIdentifier(table.Schema) || !validIdentifier(table.Table) {
+		return "", errors.New("invalid qualified table name")
+	}
+	return "SHOW CREATE TABLE " + editQualifiedTable(table, d), nil
+}
+
 func editQualified(schema, table string, d dialect.ID) string {
 	if schema == "" {
 		return quoteDatabaseIdentifier(table, d)

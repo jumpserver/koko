@@ -460,7 +460,7 @@ func validateQueryPageSources(ctx context.Context, c *console, d dialect.ID, q *
 			cteName = strings.ToLower(cteName)
 		}
 		if d == dialect.PostgreSQL {
-			err = c.conn.QueryRowContext(ctx, postgresRelationGuard+" FROM pg_catalog.pg_class c WHERE c.oid=pg_catalog.to_regclass($1)", postgresQualifiedName(r)).Scan(&safe)
+			err = c.conn.QueryRowContext(ctx, postgresRelationCheckSQL, postgresQualifiedName(r)).Scan(&safe)
 		} else if d == dialect.MySQL {
 			cteName = strings.ToLower(cteName)
 			safe, err = sqlservice.MySQLQueryPageSource(ctx, c.conn, r.Schema, r.Name)
@@ -495,7 +495,7 @@ func validateQueryPageSources(ctx context.Context, c *console, d dialect.ID, q *
 
 	if d == dialect.PostgreSQL && hasPostgresExpressions(q) {
 		var function, operator, typ bool
-		err := c.conn.QueryRowContext(ctx, "SELECT "+postgresExpressionRisk, q.Functions, q.Operators, q.Types).Scan(&function, &operator, &typ)
+		err := c.conn.QueryRowContext(ctx, postgresExpressionCheckSQL, q.Functions, q.Operators, q.Types).Scan(&function, &operator, &typ)
 		if err != nil {
 			return errors.New("Database paging could not verify visible PostgreSQL functions, operators and types")
 		}
@@ -544,6 +544,11 @@ AND c.relpersistence IN ('p','u')
 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
   JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
   WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND n.nspname<>'pg_catalog')`
+
+// The standalone checks and the combined projection use the same predicates.
+// Only values, never SQL fragments, are supplied by the analyzed query.
+const postgresRelationCheckSQL = postgresRelationGuard + " FROM pg_catalog.pg_class c WHERE c.oid=pg_catalog.to_regclass($1)"
+const postgresExpressionCheckSQL = "SELECT " + postgresExpressionRisk
 
 const postgresProjectionSQL = `, n.nspname, c.relname,
 pg_catalog.array_to_json(ARRAY(SELECT a.attname FROM pg_catalog.pg_attribute a

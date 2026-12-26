@@ -24,9 +24,9 @@ LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid AND k.contype='p'
 WHERE pg_catalog.current_database()=$1 AND n.nspname=$2 AND c.relname=$3 AND c.relkind IN ('r','p')
 AND n.nspname IN (SELECT schema_name FROM information_schema.schemata)
 AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
-AND pg_catalog.has_any_column_privilege(c.oid,` + postgresColumnPrivileges + `)
+AND pg_catalog.has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
 AND a.attnum>0 AND NOT a.attisdropped
-AND pg_catalog.has_column_privilege(c.oid,a.attnum,` + postgresColumnPrivileges + `)
+AND pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT,INSERT,UPDATE,REFERENCES')
 ORDER BY a.attnum`
 
 // Keep ALL_TAB_COLUMNS as the visibility boundary. Missing flags in

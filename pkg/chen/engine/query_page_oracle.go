@@ -42,9 +42,12 @@ func oraclePageContext(ctx context.Context, conn *sql.Conn) ([]string, error) {
 const oracleIdentity = `SELECT 0, SYS_CONTEXT('USERENV','DB_NAME'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA'),
  SYS_CONTEXT('USERENV','CURRENT_USER'), SYS_CONTEXT('USERENV','SESSION_USER'),
  SESSIONTIMEZONE, DBTIMEZONE, NULL, NULL, `
-const oracleSettings = ` FROM SYS.DUAL
+const oracleSettingsRows = ` FROM SYS.DUAL
 UNION ALL
 SELECT 1, NULL, NULL, NULL, NULL, NULL, NULL, PARAMETER, VALUE, 0 FROM SYS.NLS_SESSION_PARAMETERS`
+
+const oracleFactOrder = " ORDER BY 1, 10, 8"
+const oracleSettings = oracleSettingsRows + oracleFactOrder
 
 // Check the previously resolved base table in the worker's own snapshot.
 // A missing or ambiguous entry cannot silently turn into a view or synonym.
@@ -70,17 +73,17 @@ func readOraclePageFacts(ctx context.Context, conn *sql.Conn, owner, name string
 	query := oracleIdentity + "0" + oracleSettings
 	var args []any
 	if owner != "" && name != "" {
-		query = oracleIdentity + oraclePageGuard + oracleSettings + `
+		query = oracleIdentity + oraclePageGuard + oracleSettingsRows + `
 UNION ALL
 SELECT 2, NULL, NULL, NULL, NULL, NULL, NULL, COLUMN_NAME, NULL, COLUMN_ID
-FROM SYS.ALL_TAB_COLUMNS WHERE OWNER=:9 AND TABLE_NAME=:10`
+FROM SYS.ALL_TAB_COLUMNS WHERE OWNER=:9 AND TABLE_NAME=:10` + oracleFactOrder
 		args = append(oracleGuardArgs(owner, name), owner, name)
 	}
 	return queryOraclePageFacts(ctx, conn, query, args...)
 }
 
 func queryOraclePageFacts(ctx context.Context, conn *sql.Conn, query string, args ...any) (oraclePageFacts, error) {
-	rows, err := conn.QueryContext(ctx, query+" ORDER BY 1, 10, 8", args...)
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return oraclePageFacts{}, err
 	}

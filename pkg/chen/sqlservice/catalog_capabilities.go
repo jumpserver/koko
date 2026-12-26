@@ -38,7 +38,7 @@ func ReadCatalogCapabilities(ctx context.Context, conn *sql.Conn, d dialect.ID, 
 		profile.addCollections(&result)
 	case d == dialect.PostgreSQL:
 		var version int
-		const query = postgresCatalogVersionSQL + " WHERE pg_catalog.current_database() = $1"
+		const query = `SELECT pg_catalog.current_setting('server_version_num')::integer WHERE pg_catalog.current_database() = $1`
 		err := conn.QueryRowContext(ctx, query, database).Scan(&version)
 		if err == sql.ErrNoRows {
 			return CatalogCapabilities{}, ErrCatalogForbidden

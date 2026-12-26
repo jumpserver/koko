@@ -251,14 +251,17 @@ func loadResultTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Co
 // COLUMN_KEY only tells us whether a primary key lookup might be needed.
 // Resolve the actual key (including composite key order) from constraints.
 func mysqlEditColumns(ctx context.Context, conn *sql.Conn, table *EditTable, columnsOnly bool) (string, bool, error) {
-	from, args := mysqlVisibleColumnsSQL(table.Schema, table.Table, false)
-	query := `SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE='YES'`
+	projection := `SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE='YES'`
 	if !columnsOnly {
-		query += `, COALESCE(t.ENGINE,''),
+		projection += `, COALESCE(t.ENGINE,''),
 COALESCE(c.EXTRA LIKE '%GENERATED%' AND c.EXTRA NOT LIKE '%DEFAULT_GENERATED%',0), COALESCE(c.EXTRA LIKE '%auto_increment%',0),
 c.COLUMN_DEFAULT IS NOT NULL, c.COLUMN_KEY, CURRENT_USER()`
 	}
-	rows, err := conn.QueryContext(ctx, query+from, args...)
+	query := catalogQuery{
+		SQL:  projection + mysqlVisibleColumnsFrom(mysqlBoundTableTarget, false) + " ORDER BY c.ORDINAL_POSITION",
+		Args: []any{table.Schema, table.Table},
+	}
+	rows, err := conn.QueryContext(ctx, query.SQL, query.Args...)
 	if err != nil {
 		return "", false, err
 	}

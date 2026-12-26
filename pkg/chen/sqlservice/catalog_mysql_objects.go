@@ -89,7 +89,7 @@ func readMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID, d
 		// The optional version comment has different error semantics. Keep it
 		// separate and gate the mandatory version on exact database visibility.
 		var reported string
-		query := MySQLVersionFunction.Query() + " WHERE " + mysqlDatabaseVisible
+		const query = `SELECT VERSION() WHERE EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?)`
 		if err := conn.QueryRowContext(ctx, query, database).Scan(&reported); err != nil {
 			if err == sql.ErrNoRows {
 				return p, ErrCatalogForbidden

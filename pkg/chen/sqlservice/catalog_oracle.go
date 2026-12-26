@@ -92,7 +92,11 @@ WHERE c.COLUMN_ID > 0`
 // column comments participate in browsing. Keep optional key discovery separate:
 // loss of index visibility must not invalidate an otherwise readable relation.
 func oracleBrowseColumns(ctx context.Context, conn *sql.Conn, table *EditTable) error {
-	rows, err := conn.QueryContext(ctx, oracleBrowseColumnsSQL+" ORDER BY c.COLUMN_ID", table.Schema, table.Table, table.Schema, table.Table)
+	query := catalogQuery{
+		SQL:  oracleBrowseColumnsSQL + " ORDER BY c.COLUMN_ID",
+		Args: []any{table.Schema, table.Table, table.Schema, table.Table},
+	}
+	rows, err := conn.QueryContext(ctx, query.SQL, query.Args...)
 	if err != nil {
 		return fmt.Errorf("read Oracle browse columns: %w", err)
 	}

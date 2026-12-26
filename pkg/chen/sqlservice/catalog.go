@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -216,12 +215,13 @@ FROM information_schema.COLUMNS`
 			}
 		}
 	} else if visiblePage && d == dialect.MySQL {
-		target, args := mysqlCatalogTarget(req.Schema, req.Table)
-		query := mysqlColumns + " CROSS JOIN " + target +
-			" WHERE " + mysqlColumnTarget + " AND " + mysqlColumnScope + " AND " + mysqlColumnObject +
-			" AND ORDINAL_POSITION > " + strconv.Itoa(req.AfterOrdinal) +
-			" ORDER BY ORDINAL_POSITION LIMIT " + strconv.Itoa(limit)
-		rows, err = conn.QueryContext(CatalogQueryContext(ctx), query, args...)
+		query := catalogQuery{
+			SQL: mysqlColumns + " CROSS JOIN " + mysqlBoundTableTarget +
+				" WHERE " + mysqlColumnTarget + " AND " + mysqlColumnScope + " AND " + mysqlColumnObject +
+				" AND ORDINAL_POSITION > ? ORDER BY ORDINAL_POSITION LIMIT ?",
+			Args: []any{req.Schema, req.Table, req.AfterOrdinal, limit},
+		}
+		rows, err = conn.QueryContext(CatalogQueryContext(ctx), query.SQL, query.Args...)
 	} else if d.UsesMySQLSyntax() {
 		target := "BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?"
 		args := []any{req.Schema, req.Table}

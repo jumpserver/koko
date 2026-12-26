@@ -135,7 +135,11 @@ AND a.attnum>0 AND NOT a.attisdropped`
 // BrowseRelationIsView and tableColumnRows. Resolve both on one snapshot.
 // Unqualified names still go through the connection's search_path lookup.
 func postgresBrowseColumns(ctx context.Context, conn *sql.Conn, table *EditTable) error {
-	rows, err := conn.QueryContext(ctx, postgresBrowseColumnsSQL+" ORDER BY a.attnum", table.Database, table.Schema, table.Table)
+	query := catalogQuery{
+		SQL:  postgresBrowseColumnsSQL + " ORDER BY a.attnum",
+		Args: []any{table.Database, table.Schema, table.Table},
+	}
+	rows, err := conn.QueryContext(ctx, query.SQL, query.Args...)
 	if err != nil {
 		return fmt.Errorf("read browse columns: %w", err)
 	}
@@ -210,6 +214,9 @@ CROSS JOIN ` + target + `
 WHERE t.TABLE_SCHEMA=target.db AND t.TABLE_NAME=target.tbl AND ` + kind
 }
 
+// Preserve exact name bytes even when the connection character set differs.
+const mysqlBoundTableTarget = "(SELECT BINARY ? AS db, BINARY ? AS tbl) AS target"
+
 // The only data embedded into these fixed catalog reads is the hexadecimal
 // encoding of ASCII names. Exact catalog lookups compare other names as
 // bound bytes: an implicit string conversion in the derived table could
@@ -228,7 +235,7 @@ func mysqlCatalogLiterals(schema, table string) (string, string) {
 func mysqlCatalogTarget(schema, table string) (string, []any) {
 	db, tbl := mysqlCatalogLiterals(schema, table)
 	if db == "" {
-		return "(SELECT BINARY ? AS db, BINARY ? AS tbl) AS target", []any{schema, table}
+		return mysqlBoundTableTarget, []any{schema, table}
 	}
 	return "(SELECT " + db + " AS db, " + tbl + " AS tbl) AS target", nil
 }
@@ -315,6 +322,7 @@ const mysqlPageEngines = " IN ('InnoDB','MyISAM','MEMORY','Aria')"
 
 const MySQLPageSettings = "COALESCE(DATABASE(), ''), CURRENT_USER(), @@session.sql_mode, @@session.time_zone, @@session.character_set_connection, @@session.collation_connection"
 const MySQLSessionFields = MySQLPageSettings + ", VERSION(), CONNECTION_ID()"
+const MySQLSessionSQL = "SELECT " + MySQLSessionFields
 
 // For a direct SELECT *, validate the same base table and engine as query
 // paging and retain just its visible column names, in physical order.
