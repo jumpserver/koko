@@ -2,6 +2,8 @@ package lion
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"net"
 	"net/http"
 	"os"
@@ -52,13 +54,39 @@ func NewRuntime(jmsService *service.JMService) *Runtime {
 	}
 }
 
+func deriveLionCookieKeys(cfg config.Config) (authKey []byte, encKey []byte) {
+	var secret string
+	for _, candidate := range []string{cfg.SessionCookieSecret, cfg.BootstrapToken, cfg.SecretEncryptKey} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			secret = trimmed
+			break
+		}
+	}
+	if secret == "" {
+		logger.Warn("SESSION_COOKIE_SECRET, BOOTSTRAP_TOKEN and SECRET_ENCRYPT_KEY are empty; using random Lion cookie signing key")
+		return []byte(common.RandomStr(32)), nil
+	}
+	derive := func(label string) []byte {
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(label))
+		return mac.Sum(nil)
+	}
+	return derive("jumpserver/koko/lion-cookie/auth/v1"), derive("jumpserver/koko/lion-cookie/enc/v1")
+}
+
 func (r *Runtime) RegisterRoutes(engine *gin.Engine) {
 	lionGroup := engine.Group("/koko/lion")
 	lionGroup.Use(middleware.CORS())
 	lionGroup.OPTIONS("/*path", func(ctx *gin.Context) {
 		ctx.Status(http.StatusNoContent)
 	})
-	cookieStore := sessions.NewCookieStore([]byte(common.RandomStr(32)))
+	authKey, encKey := deriveLionCookieKeys(config.GetConf())
+	var cookieStore *sessions.CookieStore
+	if encKey != nil {
+		cookieStore = sessions.NewCookieStore(authKey, encKey)
+	} else {
+		cookieStore = sessions.NewCookieStore(authKey)
+	}
 	lionGroup.Use(middleware.GinSessionAuth(cookieStore))
 	lionGroup.GET("/health/", r.healthStatus)
 

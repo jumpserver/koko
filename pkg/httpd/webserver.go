@@ -274,7 +274,12 @@ func (s *Server) CreateConnectTicket(ctx *gin.Context) {
 		ctx.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"detail": "authentication required"})
 		return
 	}
-	ticket := auth.ConnectTickets.Create(currentUser, headers, payload.TokenID, payload.OrgID)
+	ticket, err := auth.ConnectTickets.Create(currentUser, headers, payload.TokenID, payload.OrgID)
+	if err != nil {
+		logger.Errorf("Create connect ticket failed: %s", err)
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"detail": "connect ticket store unavailable"})
+		return
+	}
 
 	ctx.JSON(http.StatusCreated, gin.H{
 		"ticket":     ticket.ID,
