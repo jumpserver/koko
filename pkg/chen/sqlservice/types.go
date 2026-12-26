@@ -49,7 +49,8 @@ var (
 type Context = catalog.Namespace
 
 type Statement struct {
-	PolicySQL []string `json:"-"`
+	query     *querySyntax // worker-local, never attached to a result or client response
+	PolicySQL []string     `json:"-"`
 	// Facts is immutable, reusable syntax provenance, never an edit permission.
 	Facts       *sqlanalysis.Statement `json:"facts,omitempty"`
 	SQL         string                 `json:"sql"`

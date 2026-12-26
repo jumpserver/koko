@@ -27,6 +27,10 @@ func prepareSourceReadContext(ctx context.Context, c *console, d dialect.ID, sou
 	if err != nil {
 		return nil, err
 	}
+	return compareSourceReadContext(ctx, c, d, source, current)
+}
+
+func compareSourceReadContext(ctx context.Context, c *console, d dialect.ID, source, current string) (*sourceReadContext, error) {
 	if current == source {
 		return nil, nil
 	}
@@ -55,7 +59,13 @@ func prepareSourceReadContext(ctx context.Context, c *console, d dialect.ID, sou
 	if len(g.before) < minimum {
 		return nil, sourceContextChanged()
 	}
-	if d == dialect.SQLServer && g.before[0] != g.source[0] {
+	// current_schema and SCHEMA_NAME are derived, not selectable. Reapplying
+	// the same search_path or database cannot restore a changed resolution.
+	if d == dialect.PostgreSQL && g.before[2] == g.source[2] ||
+		d == dialect.SQLServer && g.before[0] == g.source[0] {
+		return nil, sourceContextChanged()
+	}
+	if d == dialect.SQLServer {
 		// USER_NAME, unlike SUSER_SNAME, is the database's mapping of the
 		// login. Verify that mapping after USE, not in the other database.
 		scope = append(scope, 3)

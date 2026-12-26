@@ -72,12 +72,32 @@ func (p MySQLObjectProfile) has(table string, cols ...string) bool {
 }
 
 func ReadMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID) (MySQLObjectProfile, error) {
+	return readMySQLObjectProfile(ctx, conn, d, "")
+}
+
+func readMySQLObjectProfile(ctx context.Context, conn *sql.Conn, d dialect.ID, database string) (MySQLObjectProfile, error) {
 	p := MySQLObjectProfile{Product: d}
 	if !d.UsesMySQLSyntax() {
 		return p, ErrCatalogUnsupported
 	}
 	ctx = CatalogQueryContext(ctx)
-	banner, err := ReadMySQLServerVersion(ctx, conn, d)
+	var banner MySQLServerVersion
+	var err error
+	if database == "" {
+		banner, err = ReadMySQLServerVersion(ctx, conn, d)
+	} else {
+		// The optional version comment has different error semantics. Keep it
+		// separate and gate the mandatory version on exact database visibility.
+		var reported string
+		query := MySQLVersionFunction.Query() + " WHERE " + mysqlDatabaseVisible
+		if err := conn.QueryRowContext(ctx, query, database).Scan(&reported); err != nil {
+			if err == sql.ErrNoRows {
+				return p, ErrCatalogForbidden
+			}
+			return p, fmt.Errorf("read catalog version: %w", err)
+		}
+		banner, err = resolveMySQLServerVersion(ctx, conn, d, reported)
+	}
 	if err = RequireReportedVersion(ctx, err); err != nil {
 		return p, err
 	}

@@ -33,13 +33,17 @@ func aiSchemaResult(req *catalogRequest, e aiEditorContext, tool, query string, 
 			objects = objects[:1000]
 		}
 		const columnObjectLimit, columnsPerObjectLimit = 16, 96
+		batch := objects[:min(len(objects), columnObjectLimit)]
 		var columnsByTable map[string][]sqlservice.CatalogColumn
-		if pinnedMySQLCatalog(e.Dialect) {
-			var err error
-			columnsByTable, err = sqlservice.MySQLSearchColumns(req.ctx, req.conn, req.database, objects[:min(len(objects), columnObjectLimit)], columnsPerObjectLimit)
-			if err != nil {
-				return nil, errors.New("Unable to search authorized columns")
-			}
+		var err error
+		switch {
+		case pinnedMySQLCatalog(d):
+			columnsByTable, err = sqlservice.MySQLSearchColumns(req.ctx, req.conn, req.database, batch, columnsPerObjectLimit)
+		case d == dialect.PostgreSQL:
+			columnsByTable, err = sqlservice.PostgreSQLSearchColumns(req.ctx, req.conn, req.database, e.Schema, batch, columnsPerObjectLimit)
+		}
+		if err != nil {
+			return nil, errors.New("Unable to search authorized columns")
 		}
 		columnObjects, columnsScanned := 0, 0
 		columnsTruncated := false

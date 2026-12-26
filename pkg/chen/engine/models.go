@@ -64,11 +64,14 @@ type SessionView struct {
 	CancellationMode   string      `json:"cancellation_mode,omitempty"`
 }
 type ConsoleView struct {
+	Purpose     string           `json:"purpose,omitempty"`
 	Transaction *TransactionView `json:"transaction,omitempty"`
 	ID          string           `json:"id"`
 	Database    string           `json:"database"`
 	Schema      string           `json:"schema"`
 	State       string           `json:"state"`
+
+	IdleReleaseChecked bool `json:"idle_release_checked,omitempty"`
 }
 type StatementResult struct {
 	ResultRole   string `json:"result_role,omitempty"`
@@ -77,6 +80,7 @@ type StatementResult struct {
 	RowsAffected string `json:"rows_affected,omitempty"`
 }
 type ExecutionView struct {
+	RequestID        string                 `json:"request_id,omitempty"`
 	ObjectPlan       *ObjectPlanOutcome     `json:"object_plan,omitempty"`
 	CancelReason     string                 `json:"cancel_reason,omitempty"`
 	maskedDiagnostic bool                   // the stored database error (including any script warning) is safe for AI
@@ -140,7 +144,8 @@ type Event struct {
 }
 
 type execution struct {
-	objectStep            int // worker-owned position in the immutable object plan
+	inlineReady           bool // guarded by mu, set only after a single audited read is published
+	objectStep            int  // worker-owned position in the immutable object plan
 	objectPlan            *objectPlan
 	objectDecisions       map[string]core.AuthorizationDecision // worker-owned, whole-plan policy outcomes
 	restoreReadContext    func() error                          // worker-owned; restore before publishing source-bound reads
@@ -226,8 +231,10 @@ func terminal(s string) bool {
 }
 
 type console struct {
+	pointLease          *pointSlot       // prior scalar read, protected by mu
+	pointHistory        pointHistory     // guarded by mu, never an authorization or provenance cache
 	objectBindings      string           // fixed output variable namespace on this connection, protected by mu
-	sockets             *databaseSockets // physical transports captured at login; immutable after publication
+	sockets             *databaseSockets // current physical transports, held through cancellation handoff
 	manual              bool             // protected by mu
 	manualTx            driver.Tx        // worker-owned on the pinned physical connection
 	transaction         atomic.Pointer[TransactionView]
@@ -246,10 +253,12 @@ type console struct {
 	requests            map[string]*execution // protected by session.mu
 	backendID           int64
 	ownedDB             *sql.DB
+	browse              *browseUse // immutable purpose, current physical connection and sockets held through cancellation handoff
 	catalogAuditMu      sync.Mutex
 	catalogAuditAt      map[string]time.Time // protected by catalogAuditMu
 }
 type session struct {
+	browsers       browsePool
 	mongoWrites    map[string]*mongoWriteReceipt // recent write outcomes, protected by mu
 	mongoRequests  map[string]context.CancelFunc // bounded, protected by mu; canceled by session controls
 	objectPlans    map[string]*objectPlan        // guarded by mu

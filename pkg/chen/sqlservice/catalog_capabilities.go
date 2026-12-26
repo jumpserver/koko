@@ -24,24 +24,32 @@ func ReadCatalogCapabilities(ctx context.Context, conn *sql.Conn, d dialect.ID, 
 	if err := validateCatalogInput(conn, d, database); err != nil {
 		return result, err
 	}
-	if err := catalogDatabaseAccess(ctx, conn, d, database); err != nil {
-		return result, err
+	var version int
+	if d == dialect.PostgreSQL {
+		const query = `SELECT pg_catalog.current_setting('server_version_num')::integer WHERE pg_catalog.current_database() = $1`
+		err := conn.QueryRowContext(ctx, query, database).Scan(&version)
+		if err == sql.ErrNoRows {
+			return result, ErrCatalogForbidden
+		}
+		if err != nil {
+			return result, err
+		}
+	} else if !d.UsesMySQLSyntax() {
+		if err := catalogDatabaseAccess(ctx, conn, d, database); err != nil {
+			return result, err
+		}
 	}
 	result = CatalogCapabilities{Version: 2, Collections: map[string]CatalogCollection{
 		"relation": {Kinds: []ObjectKind{"table", "view"}, Actions: []string{"list"}},
 	}}
 	if d.UsesMySQLSyntax() {
-		profile, e := ReadMySQLObjectProfile(ctx, conn, d)
+		profile, e := readMySQLObjectProfile(ctx, conn, d, database)
 		if e != nil {
 			return CatalogCapabilities{}, e
 		}
 		profile.addCollections(&result)
 	}
 	if d == dialect.PostgreSQL {
-		version, err := PostgreSQLCatalogVersion(ctx, conn)
-		if err != nil {
-			return CatalogCapabilities{}, err
-		}
 		if version >= 100000 {
 			kinds := []ObjectKind{FunctionKind}
 			if version >= 110000 {

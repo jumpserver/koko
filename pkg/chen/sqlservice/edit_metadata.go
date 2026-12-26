@@ -5,9 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jumpserver/koko/pkg/chen/dialect"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
 // ErrEditColumnFlagsUnknown never includes a driver message or user values.
@@ -33,6 +37,11 @@ type DB2ColumnID struct {
 type EditTable struct {
 	View           bool                   `json:"-"`
 	DB2ColumnNames map[DB2ColumnID]string `json:"-"`
+	ObjectID       string                 `json:"-"`
+	Principal      string                 `json:"-"`
+	Engine         string                 `json:"-"`
+	MySQLSettings  [4]string              `json:"-"` // SQL mode, zone, charset and collation in MySQLPageSettings order
+	mysqlVersion   int
 	// LoadEditTable establishes this capability; read-only browsing does not.
 	Transactional bool         `json:"transactional"`
 	Database      string       `json:"database"`
@@ -47,6 +56,16 @@ type EditTable struct {
 // discovery path. Read the complete definition before deriving write
 // permissions so a partial definition cannot omit required insert values.
 func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Context, schema, table string) (EditTable, error) {
+	return loadResultTable(ctx, conn, d, scope, schema, table, false)
+}
+
+// LoadResultColumns resolves the original namespace, base object and visible
+// columns only. The result cannot authorize an edit or generate writable SQL.
+func LoadResultColumns(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Context, schema, table string) (EditTable, error) {
+	return loadResultTable(ctx, conn, d, scope, schema, table, true)
+}
+
+func loadResultTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Context, schema, table string, columnsOnly bool) (EditTable, error) {
 	out := EditTable{Database: scope.Database, Schema: schema, Table: table}
 	if d == dialect.ClickHouse || !d.Supported() {
 		return out, fmt.Errorf("%w: transactional grid editing is unavailable", ErrNotEditable)
@@ -62,13 +81,20 @@ func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Cont
 	}
 	ctx, cancel := MetadataContext(ctx, d)
 	defer cancel()
+	if !columnsOnly && schema != "" && (d == dialect.PostgreSQL || d == dialect.Oracle) {
+		return loadQualifiedEditTable(ctx, conn, d, out)
+	}
 	if d == dialect.MySQL {
 		out.Schema = out.Database
-		engine, possibleKey, err := mysqlEditColumns(ctx, conn, &out)
+		engine, possibleKey, err := mysqlEditColumns(ctx, conn, &out, columnsOnly)
 		if err != nil {
 			return out, err
 		}
 		if len(out.Columns) > 0 {
+			if columnsOnly {
+				return out, ctx.Err()
+			}
+			out.Engine = engine
 			out.Transactional, err = editMySQLTransactional(ctx, conn, engine)
 			if err != nil {
 				return out, err
@@ -83,6 +109,20 @@ func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Cont
 	}
 	if err := catalogDatabaseAccess(ctx, conn, d, out.Database); err != nil {
 		return out, err
+	}
+	if d == dialect.Oracle && columnsOnly && schema != "" {
+		// A named ROWNUM projection cannot prove the physical column order.
+		// Read the current base object and columns together, without keys.
+		if err := oracleBrowseColumns(ctx, conn, &out); err != nil {
+			return out, err
+		}
+		if out.View {
+			return out, ErrNotEditable
+		}
+		for i := range out.Columns {
+			out.Columns[i].Supported = false
+		}
+		return out, ctx.Err()
 	}
 	if d.UsesMySQLSyntax() {
 		if schema == "" {
@@ -117,7 +157,8 @@ func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Cont
 		return out, fmt.Errorf("%w: a base table is required", ErrNotEditable)
 	}
 	out.Transactional = true
-	if d.UsesMySQLSyntax() {
+	if !columnsOnly && d.UsesMySQLSyntax() {
+		out.Engine = kind
 		out.Transactional, err = editMySQLTransactional(ctx, conn, kind)
 		if err != nil {
 			return out, err
@@ -129,6 +170,13 @@ func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Cont
 	}
 	if len(cols) == 0 {
 		return out, fmt.Errorf("%w: incomplete column metadata", ErrNotEditable)
+	}
+	if columnsOnly {
+		out.Transactional = false
+		for _, col := range cols {
+			out.Columns = append(out.Columns, EditColumn{Name: col.Name, DataType: col.DataType, Nullable: col.Nullable})
+		}
+		return out, ctx.Err()
 	}
 	flagsQuery, err := editColumnFlagsQuery(d, r)
 	if err != nil {
@@ -202,11 +250,15 @@ func LoadEditTable(ctx context.Context, conn *sql.Conn, d dialect.ID, scope Cont
 // The MySQL dictionary exposes all column attributes in one visible row.
 // COLUMN_KEY only tells us whether a primary key lookup might be needed.
 // Resolve the actual key (including composite key order) from constraints.
-func mysqlEditColumns(ctx context.Context, conn *sql.Conn, table *EditTable) (string, bool, error) {
+func mysqlEditColumns(ctx context.Context, conn *sql.Conn, table *EditTable, columnsOnly bool) (string, bool, error) {
 	from, args := mysqlVisibleColumnsSQL(table.Schema, table.Table, false)
-	rows, err := conn.QueryContext(ctx, `SELECT COALESCE(t.ENGINE,''), c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE='YES',
+	query := `SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE='YES'`
+	if !columnsOnly {
+		query += `, COALESCE(t.ENGINE,''),
 COALESCE(c.EXTRA LIKE '%GENERATED%' AND c.EXTRA NOT LIKE '%DEFAULT_GENERATED%',0), COALESCE(c.EXTRA LIKE '%auto_increment%',0),
-c.COLUMN_DEFAULT IS NOT NULL, c.COLUMN_KEY`+from, args...)
+c.COLUMN_DEFAULT IS NOT NULL, c.COLUMN_KEY, CURRENT_USER()`
+	}
+	rows, err := conn.QueryContext(ctx, query+from, args...)
 	if err != nil {
 		return "", false, err
 	}
@@ -216,10 +268,14 @@ c.COLUMN_DEFAULT IS NOT NULL, c.COLUMN_KEY`+from, args...)
 	for rows.Next() {
 		var column EditColumn
 		var key sql.NullString
-		if err := rows.Scan(&engine, &column.Name, &column.DataType, &column.Nullable, &column.Generated, &column.Identity, &column.HasDefault, &key); err != nil {
+		dest := []any{&column.Name, &column.DataType, &column.Nullable}
+		if !columnsOnly {
+			dest = append(dest, &engine, &column.Generated, &column.Identity, &column.HasDefault, &key, &table.Principal)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return "", false, err
 		}
-		column.Supported = EditTypeSupported(dialect.MySQL, column.DataType)
+		column.Supported = !columnsOnly && EditTypeSupported(dialect.MySQL, column.DataType)
 		table.Columns = append(table.Columns, column)
 		possibleKey = possibleKey || !key.Valid || strings.EqualFold(key.String, "PRI")
 	}
@@ -233,6 +289,17 @@ func loadEditPrimaryKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out E
 	if !ok {
 		return out, fmt.Errorf("%w: primary key metadata is unavailable", ErrNotEditable)
 	}
+	if d == dialect.MySQL {
+		// Use the same byte-exact catalog target as the column read. ASCII
+		// names need no PREPARE round trip, other names stay bound as bytes.
+		target, args := mysqlCatalogTarget(out.Schema, out.Table)
+		pk = catalogQuery{SQL: `SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME,k.ORDINAL_POSITION,CURRENT_USER(),
+@@session.sql_mode,@@session.time_zone,@@session.character_set_connection,@@session.collation_connection,VERSION()
+FROM information_schema.KEY_COLUMN_USAGE k CROSS JOIN ` + target + `
+WHERE k.TABLE_SCHEMA=target.db AND k.TABLE_NAME=target.tbl AND k.CONSTRAINT_NAME='PRIMARY'
+AND BINARY k.TABLE_SCHEMA=BINARY target.db AND BINARY k.TABLE_NAME=BINARY target.tbl
+AND BINARY k.CONSTRAINT_NAME=BINARY 'PRIMARY' ORDER BY k.ORDINAL_POSITION`, Args: args}
+	}
 	rows, err := conn.QueryContext(ctx, pk.SQL, pk.Args...)
 	if err != nil {
 		return out, fmt.Errorf("read primary key: %w", err)
@@ -241,10 +308,13 @@ func loadEditPrimaryKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out E
 	keyConstraint := ""
 	for rows.Next() {
 		var constraint, name string
+		var version, principal string
 		var ordinal, keySize int
 		dest := []any{&constraint, &name, &ordinal}
 		if verifyKeySize {
 			dest = append(dest, &keySize)
+		} else if d == dialect.MySQL {
+			dest = append(dest, &principal, &out.MySQLSettings[0], &out.MySQLSettings[1], &out.MySQLSettings[2], &out.MySQLSettings[3], &version)
 		}
 		if err = rows.Scan(dest...); err != nil {
 			break
@@ -252,12 +322,25 @@ func loadEditPrimaryKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out E
 		if d == dialect.DB2 {
 			name = strings.TrimRight(name, " ")
 		}
+		if d == dialect.MySQL {
+			if principal == "" || out.Principal != "" && out.Principal != principal {
+				err = fmt.Errorf("primary key identity changed while reading metadata")
+				break
+			}
+			out.Principal = principal
+			out.mysqlVersion = dialect.MySQLCompatibilityNumber(version)
+		}
+		if ordinal != len(out.PrimaryKey)+1 || constraint == "" || keyConstraint != "" && keyConstraint != constraint {
+			err = fmt.Errorf("primary key metadata is incomplete or ambiguous")
+			break
+		}
+		keyConstraint = constraint
 		if verifyKeySize {
-			if ordinal != len(out.PrimaryKey)+1 || keySize < ordinal || keySize > len(out.Columns) || constraint == "" || (keyConstraint != "" && (keyConstraint != constraint || expectedKeySize != keySize)) {
+			if keySize < ordinal || keySize > len(out.Columns) || expectedKeySize != 0 && expectedKeySize != keySize {
 				err = fmt.Errorf("primary key metadata is incomplete or ambiguous")
 				break
 			}
-			expectedKeySize, keyConstraint = keySize, constraint
+			expectedKeySize = keySize
 		}
 		if len(out.PrimaryKey) >= len(out.Columns) {
 			err = fmt.Errorf("primary key metadata exceeds the table definition")
@@ -292,6 +375,55 @@ func loadEditPrimaryKey(ctx context.Context, conn *sql.Conn, d dialect.ID, out E
 		return out, fmt.Errorf("primary key metadata is incomplete")
 	}
 	return out, ctx.Err()
+}
+
+// MatchesMySQLTarget compares a fresh, server-rendered SHOW CREATE TABLE from
+// the pinned connection with the visible dictionary. Never derive additional
+// write privileges from the definition or retain its text in the edit plan.
+func (t EditTable) MatchesMySQLTarget(d dialect.ID, name, definition string) bool {
+	if !d.UsesMySQLSyntax() || name != t.Table || !strings.HasPrefix(definition, "CREATE TABLE ") || DocumentExceedsLimit(definition) {
+		return false
+	}
+	// MariaDB and OceanBase check member counts in their catalog queries.
+	// Do not apply the native MySQL parser to their vendor-specific DDL.
+	if d != dialect.MySQL || len(t.PrimaryKey) == 0 {
+		return true
+	}
+	// A column grant can hide the last member of a composite primary key.
+	// Contiguous visible ordinals alone do not prove the full key.
+	input, err := mysqlParserInput(definition, AnalyzeOptions{MySQLSQLMode: t.MySQLSettings[0], MySQLVersion: t.mysqlVersion})
+	if err != nil {
+		return false
+	}
+	mode, err := mysql.GetSQLMode(t.MySQLSettings[0])
+	if err != nil {
+		return false
+	}
+	p := parser.New()
+	p.SetSQLMode(mode)
+	node, err := p.ParseOneStmt(input, "", "")
+	create, ok := node.(*ast.CreateTableStmt)
+	if err != nil || !ok || create.TemporaryKeyword != ast.TemporaryNone || create.Table == nil ||
+		create.Table.Name.O != t.Table || create.Table.Schema.O != "" && create.Table.Schema.O != t.Schema {
+		return false
+	}
+	var keys []string
+	for _, constraint := range create.Constraints {
+		if constraint.Tp == ast.ConstraintPrimaryKey {
+			for _, key := range constraint.Keys {
+				if key.Column == nil || key.Expr != nil {
+					return false
+				}
+				keys = append(keys, key.Column.Name.O)
+			}
+		}
+	}
+	for _, option := range create.Options {
+		if option.Tp == ast.TableOptionEngine {
+			return strings.EqualFold(option.StrValue, t.Engine) && slices.Equal(keys, t.PrimaryKey)
+		}
+	}
+	return false
 }
 
 func editMySQLCanonicalTable(ctx context.Context, conn *sql.Conn, schema, table string) (string, error) {

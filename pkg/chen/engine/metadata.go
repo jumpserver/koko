@@ -37,8 +37,32 @@ type editorAnalysis struct {
 	Statements    []editorStatement  `json:"statements"`
 }
 
-// Use the same native parsers and live SQL mode as execution. Document text is
-// only parsed, never executed or included in the coalesced metadata audit.
+// Only for the same mode-independent token stream as an eligible MySQL point
+// read. This is an editor response, not an execution plan. Keep no text, AST,
+// session settings or policy decision for a later submission.
+func editorPoint(ctx context.Context, s *session, c *console, text string) (sqlservice.Analysis, bool) {
+	d := s.grant.Dialect()
+	if d != dialect.MySQL || s.grant.HasDataMasking() ||
+		c.backendID <= 0 || c.conn == nil || c.manual || c.manualTx != nil ||
+		!c.pointHistory.permits(d, c.initialMySQL) || ctx.Err() != nil {
+		return sqlservice.Analysis{}, false
+	}
+	tx := c.transaction.Load()
+	if tx == nil || tx.Manual || tx.State != "idle" ||
+		c.pointHistory == pointFresh && c.initialMySQL.backendID != c.backendID {
+		return sqlservice.Analysis{}, false
+	}
+	p := analyzePointRead(d, text)
+	if p == nil {
+		return sqlservice.Analysis{}, false
+	}
+	// MySQL transaction state comes from the driver's connection flags.
+	state, err := editTransactionState(ctx, c, d)
+	return p.analysis, err == nil && state == editTxIdle
+}
+
+// Use the same native parsers and live mode for every mode-sensitive token.
+// The document is never executed or included in the coalesced metadata audit.
 func (v *Server) analyzeDocument(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Document string `json:"document"`
@@ -56,12 +80,17 @@ func (v *Server) analyzeDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "audit_persistence_failed", "SQL analysis access could not be audited")
 		return
 	}
-	options, err := liveOptions(ctx, c, s.grant.Dialect())
-	if err != nil {
-		fail(w, 502, "metadata_failed", "Unable to read database SQL settings")
-		return
+	analysis, proven := editorPoint(ctx, s, c, req.Document)
+	var err error
+	if !proven {
+		var options sqlservice.AnalyzeOptions
+		options, err = liveOptions(ctx, c, s.grant.Dialect())
+		if err != nil {
+			fail(w, 502, "metadata_failed", "Unable to read database SQL settings")
+			return
+		}
+		analysis, err = sqlservice.AnalyzeWithOptions(s.grant.Dialect(), req.Document, options)
 	}
-	analysis, err := sqlservice.AnalyzeWithOptions(s.grant.Dialect(), req.Document, options)
 	if err != nil {
 		var diagnostic *sqlanalysis.Error
 		if errors.As(err, &diagnostic) {
@@ -107,6 +136,11 @@ func (v *Server) catalogConsole(w http.ResponseWriter, r *http.Request) (*sessio
 	c := v.findConsole(w, r, s)
 	if c == nil {
 		return nil, nil, nil, nil
+	}
+	if c.browse != nil && r.Pattern == "GET "+apiPath+"/consoles/{cid}/transaction-state" {
+		// A terminal result can precede the reader's protocol cleanup. Use
+		// the same bounded, cancelable lock as a revision-checked close.
+		return c.lockTableOperation(w, r, s, false)
 	}
 	if !c.mu.TryLock() {
 		fail(w, 409, "console_busy", "Metadata is unavailable while this console is executing")

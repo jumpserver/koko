@@ -8,6 +8,9 @@ import (
 )
 
 func (c *directDatabaseConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if b, ok := ctx.Value(postgresBatchKey{}).(*postgresReadBatch); ok {
+		return c.wrapRows(c.queryPostgresBatch(ctx, query, args, b))
+	}
 	rows, err := c.directDatabaseCalls.QueryContext(ctx, query, args)
 	return c.wrapRows(rows, err)
 }

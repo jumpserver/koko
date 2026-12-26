@@ -43,6 +43,7 @@ type catalogRequest struct {
 	scope    catalogScope
 	after    catalogPosition
 	done     func()
+	offer    func([]sqlservice.CatalogRelation)
 }
 
 func (v *Server) beginCatalog(w http.ResponseWriter, r *http.Request, operation string) *catalogRequest {
@@ -142,6 +143,8 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 	}
 	var conn *sql.Conn
 	var current sqlservice.Context
+	var reader *browseLease
+	var releaseSlots func()
 	consoleID := r.PathValue("cid")
 	if editor != nil {
 		consoleID = editor.ConsoleID
@@ -191,6 +194,10 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 			db, err = catalogPool.openDatabase(cfg, 1)
 			if err == nil {
 				db.SetMaxIdleConns(0)
+				if editor == nil {
+					reader = s.catalogReader(db, scope)
+					releaseSlots = finish
+				}
 				poolFinish := finish
 				finish = func() { _ = db.Close(); poolFinish() }
 			}
@@ -203,10 +210,26 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		if err == nil {
 			connFinish := finish
 			finish = func() { _ = conn.Close(); connFinish() }
-			if s.grant.Dialect() == dialect.PostgreSQL && operation != "databases" {
+			cfg := s.grant.Config
+			// These dictionary reads verify the requested database on this
+			// connection. They do not consume the login schema. Keep live
+			// context reads for roots, defaults and other operations.
+			relations := editor == nil && operation == "objects" && scope.collection == ""
+			page := relations || operation == "columns" || operation == "capabilities"
+			switch d := s.grant.Dialect(); {
+			case editor == nil && targeted && (page || operation == "schemas"),
+				editor == nil && d.UsesMySQLSyntax() && page && scope.database != "":
+				current.Database = scope.database
+			case d == dialect.MySQL && relations && scope.schema != "":
+				current.Database = scope.schema
+			case d == dialect.Oracle && cfg.Database != "" && (relations || operation == "schemas" && editor == nil):
+				// The service alias is fixed by the authenticated connection.
+				// SchemaRows and RelationRows read the live ALL_* dictionary.
+				current.Database = cfg.Database
+			case d == dialect.PostgreSQL && operation != "databases":
 				err = conn.QueryRowContext(ctx, "SELECT pg_catalog.current_database()").Scan(&current.Database)
-			} else {
-				current, err = connectionContext(ctx, conn, s.grant.Dialect(), sqlservice.Context{Database: s.grant.Config.Database, Schema: s.grant.Config.Schema})
+			default:
+				current, err = connectionContext(ctx, conn, d, sqlservice.Context{Database: cfg.Database, Schema: cfg.Schema})
 			}
 		}
 	}
@@ -275,6 +298,20 @@ func (v *Server) beginCatalogAccess(w http.ResponseWriter, r *http.Request, oper
 		}
 	}
 	request := &catalogRequest{session: s, resource: resource, conn: conn, ctx: ctx, database: database, schema: current.Schema, scope: scope, done: finish}
+	if reader != nil {
+		reader.conn = conn
+		transferred := false
+		request.offer = func(items []sqlservice.CatalogRelation) {
+			transferred = s.offerCatalogReader(ctx, reader, items)
+		}
+		request.done = func() {
+			if transferred {
+				releaseSlots()
+				return
+			}
+			finish()
+		}
+	}
 	request.describeCatalogOperation()
 	if scope.cursor != "" {
 		after, err := request.decodeCursor(scope.cursor)
@@ -484,6 +521,9 @@ func (v *Server) catalogObjects(w http.ResponseWriter, r *http.Request) {
 	}
 	if v.finishCatalog(w, r, req, len(result.Items), err) {
 		writeJSON(w, 200, result)
+		if req.offer != nil {
+			req.offer(result.Items)
+		}
 	}
 }
 func (v *Server) catalogColumns(w http.ResponseWriter, r *http.Request) {

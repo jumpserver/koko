@@ -29,14 +29,13 @@ func catalogScopeAccess(ctx context.Context, conn *sql.Conn, d dialect.ID, datab
 	if (d.UsesMySQLSyntax() || d == dialect.ClickHouse) && schema != "" && schema != database {
 		return ErrCatalogForbidden
 	}
-	if err := catalogDatabaseAccess(ctx, conn, d, database); err != nil {
-		return err
-	}
 	if d == dialect.PostgreSQL && schema != "" {
-		return catalogSchemaAccess(ctx, conn, schema)
+		return postgresScopeAccess(ctx, conn, database, schema)
 	}
-	return nil
+	return catalogDatabaseAccess(ctx, conn, d, database)
 }
+
+const mysqlDatabaseVisible = `EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?)`
 
 func catalogDatabaseAccess(ctx context.Context, conn *sql.Conn, d dialect.ID, database string) error {
 	if usesCatalogObjectSource(d) {
@@ -45,7 +44,7 @@ func catalogDatabaseAccess(ctx context.Context, conn *sql.Conn, d dialect.ID, da
 	var allowed bool
 	var err error
 	if d.UsesMySQLSyntax() {
-		err = conn.QueryRowContext(CatalogQueryContext(ctx), `SELECT EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?)`, database).Scan(&allowed)
+		err = conn.QueryRowContext(CatalogQueryContext(ctx), "SELECT "+mysqlDatabaseVisible, database).Scan(&allowed)
 	} else {
 		err = conn.QueryRowContext(ctx, `SELECT pg_catalog.current_database() = $1`, database).Scan(&allowed)
 	}
@@ -63,9 +62,9 @@ const postgresCatalogSchemaVisible = `EXISTS (SELECT 1 FROM information_schema.s
 const postgresRelationLookup = `FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`
 
-func catalogSchemaAccess(ctx context.Context, conn *sql.Conn, schema string) error {
+func postgresScopeAccess(ctx context.Context, conn *sql.Conn, database, schema string) error {
 	var allowed bool
-	err := conn.QueryRowContext(ctx, `SELECT `+postgresCatalogSchemaVisible, schema).Scan(&allowed)
+	err := conn.QueryRowContext(ctx, `SELECT pg_catalog.current_database() = $2 AND `+postgresCatalogSchemaVisible, schema, database).Scan(&allowed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrCatalogNotFound
 	}
@@ -85,10 +84,24 @@ func CatalogRelationAccess(ctx context.Context, conn *sql.Conn, d dialect.ID, sc
 	if d != dialect.PostgreSQL {
 		return catalogRelationAccessMode(ctx, conn, d, schema, table, false)
 	}
+	return postgresRelationAccess(ctx, conn, "", schema, table)
+}
+
+func postgresRelationAccess(ctx context.Context, conn *sql.Conn, database, schema, table string) error {
+	scope := postgresCatalogSchemaVisible
+	args := []any{schema, table}
+	if database != "" {
+		scope = "pg_catalog.current_database()=$3 AND " + scope
+		args = append(args, database)
+	}
+	return checkCatalogVisibility(conn.QueryRowContext(ctx, "SELECT "+scope+", EXISTS (SELECT 1 "+postgresRelationLookup+")", args...))
+}
+
+// An empty column page may mean end of pagination, a hidden scope or a
+// missing object. Keep both visibility verdicts so a hidden scope wins.
+func checkCatalogVisibility(row *sql.Row) error {
 	var schemaVisible, objectExists bool
-	err := conn.QueryRowContext(ctx, `SELECT
-`+postgresCatalogSchemaVisible+`,
-EXISTS (SELECT 1 `+postgresRelationLookup+`)`, schema, table).Scan(&schemaVisible, &objectExists)
+	err := row.Scan(&schemaVisible, &objectExists)
 	if err != nil {
 		return fmt.Errorf("check catalog object: %w", err)
 	}
@@ -99,6 +112,20 @@ EXISTS (SELECT 1 `+postgresRelationLookup+`)`, schema, table).Scan(&schemaVisibl
 		return ErrCatalogNotFound
 	}
 	return nil
+}
+
+// Reuse the exact same visibility predicates in a page and its empty-page
+// check. Plain equality narrows the dictionary lookup before the byte check.
+const mysqlColumnTarget = `TABLE_SCHEMA=target.db AND TABLE_NAME=target.tbl
+AND CAST(TABLE_SCHEMA AS BINARY)=CAST(target.db AS BINARY) AND CAST(TABLE_NAME AS BINARY)=CAST(target.tbl AS BINARY)`
+const mysqlColumnScope = `EXISTS (SELECT 1 FROM information_schema.SCHEMATA WHERE CAST(SCHEMA_NAME AS BINARY)=CAST(target.db AS BINARY))`
+const mysqlColumnObject = `EXISTS (SELECT 1 FROM information_schema.TABLES WHERE ` + mysqlColumnTarget + `
+AND TABLE_TYPE IN ('BASE TABLE','VIEW','SYSTEM VIEW','SYSTEM VERSIONED'))`
+
+func mysqlColumnAccess(ctx context.Context, conn *sql.Conn, schema, table string) error {
+	target, args := mysqlCatalogTarget(schema, table)
+	query := "SELECT " + mysqlColumnScope + ", " + mysqlColumnObject + " FROM " + target
+	return checkCatalogVisibility(conn.QueryRowContext(CatalogQueryContext(ctx), query, args...))
 }
 
 func catalogEditableRelationAccess(ctx context.Context, conn *sql.Conn, d dialect.ID, schema, table string) error {

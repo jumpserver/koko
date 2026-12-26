@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
@@ -14,6 +15,7 @@ import (
 
 // The SQL parser and result paging must see the same physical session settings.
 type mysqlSessionState struct {
+	server      string
 	scope       sqlservice.Context
 	options     sqlservice.AnalyzeOptions
 	fingerprint string
@@ -37,12 +39,13 @@ func scanMySQLSession(row interface{ Scan(...any) error }, suffix ...any) (mysql
 	return mysqlSessionState{
 		scope:       sqlservice.Context{Database: values[0], Schema: values[0]},
 		options:     mysqlAnalyzeOptions(values[2], version),
+		server:      version,
 		fingerprint: string(fingerprint),
 		backendID:   backend,
 	}, nil
 }
 
-func readMySQLStarSession(ctx context.Context, conn *sql.Conn, hint sqlservice.QueryPageRelation) (mysqlSessionState, *resultStarSource, error) {
+func readMySQLStarSession(ctx context.Context, conn *sql.Conn, hint sqlservice.QueryPageRelation) (mysqlSessionState, *resultProjection, error) {
 	rows, err := sqlservice.MySQLStarSessionRows(ctx, conn, hint)
 	if err != nil {
 		return mysqlSessionState{}, nil, err
@@ -67,7 +70,7 @@ func readMySQLStarSession(ctx context.Context, conn *sql.Conn, hint sqlservice.Q
 	if schema == "" {
 		schema = state.scope.Database
 	}
-	star := &resultStarSource{source: sqlservice.EditableSource{Schema: schema, Table: hint.Name}}
+	projection := &resultProjection{source: sqlservice.EditableSource{Schema: schema, Table: hint.Name}}
 	for rows.Next() {
 		var name string
 		var safe bool
@@ -75,12 +78,12 @@ func readMySQLStarSession(ctx context.Context, conn *sql.Conn, hint sqlservice.Q
 			return mysqlSessionState{}, nil, err
 		}
 		if !safe {
-			star.columns = nil
-			return state, star, nil
+			projection.columns = nil
+			return state, projection, nil
 		}
-		star.columns = append(star.columns, name)
+		projection.columns = append(projection.columns, name)
 	}
-	return state, star, rows.Err()
+	return state, projection, rows.Err()
 }
 
 func mysqlAnalyzeOptions(mode, version string) sqlservice.AnalyzeOptions {
@@ -183,6 +186,27 @@ func initializeConsole(ctx context.Context, c *console, cfg core.ConnectionConfi
 		}
 	}
 	if err == nil && requested.Schema != "" {
+		if d == dialect.PostgreSQL {
+			current, backend, sent, batchErr := initializePostgresSchema(ctx, conn, requested)
+			if sent || batchErr != nil {
+				return current, backend, batchErr
+			}
+		}
+		// The configured name is only a hint. Trust the effective schema from
+		// the pinned session, including login triggers and quoted case. Other
+		// owners still take the original ALTER followed by live verification.
+		if d == dialect.Oracle && !cfg.OracleSYSDBA && strings.EqualFold(requested.Schema, cfg.User) {
+			var actual string
+			if err := conn.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM SYS.DUAL").Scan(&actual); err != nil {
+				return requested, 0, err
+			}
+			if actual == requested.Schema {
+				if requested.Database == "" {
+					requested.Database = actual
+				}
+				return requested, 0, nil
+			}
+		}
 		quoted := quoteDatabaseIdentifier(requested.Schema, d)
 		switch d {
 		case dialect.PostgreSQL:
@@ -208,7 +232,7 @@ func initializeConsole(ctx context.Context, c *console, cfg core.ConnectionConfi
 		err = conn.QueryRowContext(ctx, "SELECT COALESCE(DATABASE(),''), CONNECTION_ID()").Scan(&current.Database, &backend)
 		current.Schema = current.Database
 	case d == dialect.PostgreSQL:
-		err = conn.QueryRowContext(ctx, "SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(),''), pg_catalog.pg_backend_pid()").Scan(&current.Database, &current.Schema, &backend)
+		err = conn.QueryRowContext(ctx, postgresConsoleIdentity).Scan(&current.Database, &current.Schema, &backend)
 	case d == dialect.OceanBaseOracle:
 		err = conn.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), USERENV('SID') FROM DUAL").Scan(&current.Schema, &backend)
 		if current.Database == "" {

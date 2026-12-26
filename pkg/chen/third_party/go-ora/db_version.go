@@ -1,9 +1,11 @@
 package go_ora
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"strconv"
 
+	"github.com/sijms/go-ora/v2/configurations"
 	"github.com/sijms/go-ora/v2/network"
 )
 
@@ -18,8 +20,27 @@ type DBVersion struct {
 	// isDb11gR10OrHigher bool
 }
 
-// GetDBVersion write a request to get database version the read
-// database version from network session
+// loginVersion uses the server's release number from this session's login
+// reply. The driver consumes only the numeric version. Callers of GetDBVersion
+// still get the full product banner via the explicit version request.
+func (conn *Connection) loginVersion(ctx context.Context) (*DBVersion, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s, cfg := conn.session, conn.connOption
+	if s.TTCVersion == 16 && s.HasEOSCapability && s.HasFSAPCapability &&
+		cfg.AuthType == configurations.Normal && cfg.DBAPrivilege == configurations.NONE &&
+		cfg.JSONAsText && cfg.Lob == configurations.STREAM {
+		value := conn.SessionProperties["AUTH_VERSION_NO"]
+		// A canonical decimal release for major 23 is always nine digits.
+		if n, err := strconv.ParseUint(value, 10, 32); err == nil && len(value) == 9 && n>>24 == 23 {
+			return decodeDBVersion("", int(n)), nil
+		}
+	}
+	return GetDBVersion(s)
+}
+
+// GetDBVersion requests the server's version and full product banner.
 func GetDBVersion(session *network.Session) (*DBVersion, error) {
 	session.ResetBuffer()
 	session.PutBytes(3, 0x3B, 0, 1)
@@ -40,7 +61,7 @@ func GetDBVersion(session *network.Session) (*DBVersion, error) {
 		return nil, err
 	}
 	if msg != 8 {
-		return nil, errors.New(fmt.Sprintf("message code error: received code %d and expected code is 8", msg))
+		return nil, fmt.Errorf("message code error: received code %d and expected code is 8", msg)
 	}
 	length, err := session.GetInt(2, true, true)
 	if err != nil {
@@ -54,11 +75,15 @@ func GetDBVersion(session *network.Session) (*DBVersion, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeDBVersion(info, number), nil
+}
+
+func decodeDBVersion(info string, number int) *DBVersion {
 	version := (number>>24&0xFF)*1000 + (number>>20&0xF)*100 + (number>>12&0xF)*10 + (number >> 8 & 0xF)
 	text := fmt.Sprintf("%d.%d.%d.%d.%d", number>>24&0xFF, number>>20&0xF,
 		number>>12&0xF, number>>8&0xF, number&0xFF)
 
-	ret := &DBVersion{
+	return &DBVersion{
 		Info:            info,
 		Text:            text,
 		Number:          uint16(version),
@@ -66,11 +91,4 @@ func GetDBVersion(session *network.Session) (*DBVersion, error) {
 		MinorVersion:    int(number >> 20 & 0xF),
 		PatchsetVersion: int(number >> 8 & 0xF),
 	}
-	//if ret.MajorVersion > 10 || (ret.MajorVersion == 10 && ret.MinorVersion >= 2) {
-	//	ret.isDb10gR20OrHigher = true
-	//}
-	//if ret.MajorVersion > 11 || (ret.MajorVersion == 11 && ret.MinorVersion >= 1) {
-	//	ret.isDb11gR10OrHigher = true
-	//}
-	return ret, nil
 }

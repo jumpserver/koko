@@ -14,6 +14,64 @@ import (
 // database so the page boundary uses its name comparison for all three sources.
 var postgresSearchKinds = []ObjectKind{"", "table", "view", FunctionKind, ProcedureKind, TriggerKind}
 
+// PostgreSQLSearchColumns looks up names and comments for one authorized
+// schema. Keep the lookahead per relation. A zero-column table produces a
+// marker row so it cannot be confused with an object that is no longer visible.
+func PostgreSQLSearchColumns(ctx context.Context, conn *sql.Conn, database, schema string, objects []CatalogRelation, limit int) (map[string][]CatalogColumn, error) {
+	columns := make(map[string][]CatalogColumn, len(objects))
+	if len(objects) == 0 {
+		return columns, nil
+	}
+	names := make([]string, len(objects), len(objects)+1)
+	for i, o := range objects {
+		if o.Database != database || o.Schema != schema || schema == "" || o.Name == "" {
+			return nil, ErrCatalogForbidden
+		}
+		names[i] = o.Name
+	}
+	if err := validateCatalogInput(conn, dialect.PostgreSQL, database, append(names, schema)...); err != nil {
+		return nil, err
+	}
+	ctx, cancel := MetadataContext(ctx, dialect.PostgreSQL)
+	defer cancel()
+	const query = `SELECT c.relname, COALESCE(cols.attname::pg_catalog.text,''), COALESCE(cols.description,''), COALESCE(cols.attnum,0)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+LEFT JOIN LATERAL (
+ SELECT a.attname, pg_catalog.col_description(a.attrelid,a.attnum) AS description, a.attnum
+ FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+ WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+ ORDER BY a.attnum LIMIT $4
+) cols ON true
+WHERE pg_catalog.current_database()=$1 AND n.nspname=$2 AND c.relname=ANY($3::pg_catalog.name[])
+AND c.relkind IN ('r','p','v','m','f') AND n.nspname IN (SELECT schema_name FROM information_schema.schemata)
+ORDER BY c.relname, cols.attnum`
+	rows, err := conn.QueryContext(ctx, query, database, schema, names, catalogLimit(limit)+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var column CatalogColumn
+		if err := rows.Scan(&column.Table, &column.Name, &column.Comment, &column.Ordinal); err != nil {
+			return nil, err
+		}
+		if column.Ordinal == 0 {
+			columns[column.Table] = nil
+			continue
+		}
+		columns[column.Table] = append(columns[column.Table], column)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if _, ok := columns[name]; !ok {
+			return nil, ErrCatalogNotFound
+		}
+	}
+	return columns, ctx.Err()
+}
+
 type ObjectSearchRequest struct {
 	Database, Schema, Query string
 	After                   ObjectSummary

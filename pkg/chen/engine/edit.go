@@ -12,12 +12,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jumpserver/koko/pkg/chen/core"
 	"github.com/jumpserver/koko/pkg/chen/dialect"
 	"github.com/jumpserver/koko/pkg/chen/sqlservice"
 )
 
 type EditOutcome struct {
 	PlanID            string `json:"plan_id"`
+	NotSent           bool   `json:"not_sent,omitempty"`
 	ChangesApplied    bool   `json:"changes_applied"`
 	DatabaseCommitted bool   `json:"database_committed"`
 	Outcome           string `json:"outcome"`
@@ -78,10 +80,11 @@ type editPlan struct {
 	id, consoleID, resultID, source, previewSQL string
 	target, replaySQL                           string
 	schemaFingerprint                           string
+	transactionRevision                         uint64
 	commands                                    []editCommand
 	count, updates, inserts, deletes            int
 	expires                                     time.Time
-	used                                        bool // protected by session.mu; one accepted dispatch, even after rollback
+	claimed, used                               bool // session.mu: one queued execution and at most one dispatch
 }
 
 func editFail(w http.ResponseWriter, err error) { fail(w, 409, "edit_unavailable", err.Error()) }
@@ -97,6 +100,25 @@ func (v *Server) editConsole(w http.ResponseWriter, r *http.Request) (*session, 
 	c := v.findConsole(w, r, s)
 	if c == nil {
 		return nil, nil, nil, nil
+	}
+	return c.lockTableOperation(w, r, s, r.Method != http.MethodDelete)
+}
+
+// Status and close use only the logical handle. Wait through cleanup, but
+// reject an active or queued execution even before it owns the console lock.
+func (c *console) lockTableOperation(w http.ResponseWriter, r *http.Request, s *session, needsConnection bool) (*session, *console, context.Context, func()) {
+	return c.lockTableRequest(w, r, s, needsConnection, nil)
+}
+
+func (c *console) lockTableRequest(w http.ResponseWriter, r *http.Request, s *session, needsConnection bool, first *browseRequest) (*session, *console, context.Context, func()) {
+	if c.browse != nil && !needsConnection {
+		s.mu.Lock()
+		busy := c.executionConflictLocked(true)
+		s.mu.Unlock()
+		if busy {
+			fail(w, 409, "console_busy", "Wait for the current table operation to finish")
+			return nil, nil, nil, nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -119,13 +141,38 @@ func (v *Server) editConsole(w http.ResponseWriter, r *http.Request) (*session, 
 	}
 	stop()
 	cancel()
+	if c.browse != nil && c.conn != nil {
+		c.mu.Unlock()
+		fail(w, 409, "console_busy", "Wait for the current table operation to finish")
+		return nil, nil, nil, nil
+	}
+	s.grant.SetBusy(true)
+	if c.browse != nil && needsConnection {
+		checkout, finish := context.WithCancel(r.Context())
+		detach := context.AfterFunc(c.ctx, finish)
+		err := c.checkoutTable(checkout, s, false, first)
+		detach()
+		finish()
+		if err != nil {
+			s.grant.SetBusy(false)
+			c.mu.Unlock()
+			fail(w, 409, "browse_unavailable", "Could not acquire a table connection")
+			return nil, nil, nil, nil
+		}
+	}
 	// Canceling a panel's HTTP request must not cancel a metadata query on
 	// the console's physical connection: several drivers close that socket,
 	// losing its transaction and session state. Only the lock wait follows
 	// the browser request; acquired metadata work finishes within this bound.
 	ctx, cancel = context.WithTimeout(c.ctx, 5*time.Second)
-	s.grant.SetBusy(true)
-	return s, c, ctx, func() { cancel(); s.grant.SetBusy(false); c.mu.Unlock() }
+	return s, c, ctx, func() {
+		cancel()
+		if c.browse != nil && c.browse.lease != nil && !c.browse.worker {
+			c.releaseBrowse(s, false)
+		}
+		s.grant.SetBusy(false)
+		c.mu.Unlock()
+	}
 }
 
 func (v *Server) editResult(s *session, c *console, rid string) (*Result, error) {
@@ -138,41 +185,143 @@ func (v *Server) editResult(s *session, c *console, rid string) (*Result, error)
 	if r.editStale {
 		return nil, errors.New("This result changed after saving; refresh it before editing again")
 	}
-	if len(r.original) != len(r.Rows) || len(r.rowRefs) != len(r.Rows) {
+	if !r.editSourceBound || len(r.original) != len(r.Rows) || len(r.rowRefs) != len(r.Rows) {
 		return nil, errors.New("Refresh this result before editing")
 	}
 	return r, nil
 }
 
+// DELETE and session control can race catalog I/O even with console.mu held.
+// Check again at publication, never holding session.mu across database work.
+func (s *session) editResultLiveLocked(c *console, r *Result) bool {
+	return r != nil && r.consoleID == c.id && s.results[r.ID] == r && !r.editStale && s.readableConsoleLocked(c)
+}
+
+func (s *session) editResultLive(c *console, r *Result) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.editResultLiveLocked(c, r)
+}
+
+func (p *editPlan) matchesTransaction(c *console) bool {
+	tx := c.transaction.Load()
+	return tx != nil && tx.State != "unknown" && tx.Revision == p.transactionRevision
+}
+
 // resolveResultSource is shared by editing and SQL copying. It proves provenance
 // and metadata without imposing the write-back path's single-key restriction.
 func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console, r *Result) (*editResolved, error) {
+	return v.resolveSource(ctx, s, c, r, false)
+}
+
+func (v *Server) resolveSource(ctx context.Context, s *session, c *console, r *Result, publishing bool) (*editResolved, error) {
 	mode := "query"
 	if r.browse != nil {
 		mode = "table"
 	}
-	x := &editResolved{view: editMetadataView{Mode: mode, Columns: []editColumnView{}, RowRefs: []string{}, Version: r.ID}, pk: -1}
-	for i, col := range r.Columns {
-		x.view.Columns = append(x.view.Columns, editColumnView{Index: i, Name: col.Name, DataType: col.DataType, Reason: "This result is read-only"})
+	x := &editResolved{view: editMetadataView{Mode: mode, RowRefs: []string{}, Version: r.ID}, pk: -1}
+	if r.editSourceBound {
+		x.view.Columns = make([]editColumnView, len(r.Columns))
+		for i, col := range r.Columns {
+			x.view.Columns[i] = editColumnView{Index: i, Name: col.Name, DataType: col.DataType, Reason: "This result is read-only"}
+		}
 	}
 	if r.editSourceBound && r.editSourceError != "" {
 		return x, errors.New(r.editSourceError)
 	}
+	if r.editSourceBound && (r.editSource == nil || r.editSource.Table == "" || r.editSource.Schema == "" ||
+		r.editDatabase == "" || r.editSource.Database != r.editDatabase) {
+		return x, errors.New("The original result source is unavailable; refresh this result")
+	}
 	d := s.grant.Dialect()
+	_, managed := v.provider.(*core.CoreProvider)
+	var publishedColumns *sqlservice.EditTable
+	if c.browse != nil {
+		// A new physical session must match the frozen settings before
+		// interpreting values or binds for this result.
+		current := c.initialMySQL
+		var settings string
+		// A ROWNUM wrapper names its projection. Read the physical order
+		// again, together with the identity, before publishing this result.
+		if publishing && d == dialect.Oracle && managed && !s.grant.HasDataMasking() &&
+			!s.grant.Config.OracleSYSDBA && !c.manual && c.manualTx == nil && c.browse.worker &&
+			!r.editSourceBound && r.editSource == nil && r.querySource == nil &&
+			r.browse != nil && r.browse.plan != nil && r.browse.plan.action == "page" &&
+			r.browse.plan.view.Supported && !r.browse.plan.table.View {
+			p, l := r.browse.plan, c.browse.lease
+			if l == nil || l.conn != c.conn || l.grant != s.grant || !s.browsers.current(l) ||
+				c.closed.Load() || c.lost.Load() || r.consoleID != c.id ||
+				l.scope != c.currentContext() || l.scope.Database != c.context.Database ||
+				p.table.Database != l.scope.Database || p.table.Schema != l.scope.Schema ||
+				p.table.Schema != r.browse.Schema || p.table.Table != r.browse.Table ||
+				l.settings != "" && l.settings != p.context || s.grant.Check() != nil {
+				return x, sourceContextChanged()
+			}
+			table, facts, err := sqlservice.OracleResultColumns(ctx, c.conn, p.table.Database, p.table.Schema, p.table.Table)
+			if err != nil || ctx.Err() != nil || !s.browsers.current(l) || s.grant.Check() != nil {
+				return x, sourceContextChanged()
+			}
+			if !slices.EqualFunc(p.table.Columns, table.Columns, func(a, b sqlservice.EditColumn) bool {
+				return a.Name == b.Name && a.DataType == b.DataType && a.Nullable == b.Nullable
+			}) {
+				return x, sourceContextChanged()
+			}
+			settings = pageContextJSON(facts)
+			publishedColumns = &table
+		} else if c.browse.postgresSettings != "" {
+			settings = c.browse.postgresSettings
+		} else if current != nil {
+			settings = current.fingerprint
+		} else {
+			var err error
+			settings, _, err = readQueryPageContext(ctx, c, s.grant.Dialect())
+			if err != nil {
+				return x, sourceContextChanged()
+			}
+		}
+		if settings == "" || r.editContext() != settings {
+			return x, sourceContextChanged()
+		}
+	}
 	source, err := resultSource(ctx, c, d, r)
 	if err != nil {
 		return x, err
 	}
-	// A qualified MySQL table names its own database even after USE. Its
-	// live privileges and column/key definition are still checked below.
-	scope := sqlservice.Context{Database: source.Schema}
-	if !d.UsesMySQLSyntax() || scope.Database == "" {
-		scope, err = liveContext(ctx, c, s.grant.Dialect())
+	// A qualified MySQL target survives USE. PostgreSQL checks current_database
+	// in the catalog read itself. Oracle's database is the pinned service, not
+	// CURRENT_SCHEMA, which cannot redirect an already qualified name.
+	scope := sqlservice.Context{Database: source.Database}
+	switch {
+	case d == dialect.Oracle && managed && !s.grant.HasDataMasking() && !r.editSourceBound && !c.manual &&
+		r.browse != nil && r.browse.plan != nil && r.browse.plan.view.Supported && !r.browse.plan.table.View &&
+		source.Schema != "" && source.Schema == r.browse.plan.table.Schema && source.Table == r.browse.plan.table.Table &&
+		c.context.Database != "" && c.context.Database == r.browse.plan.table.Database:
+		// The service is pinned and CURRENT_SCHEMA cannot redirect this
+		// qualified browse. Re-read the physical object and columns below.
+		scope.Database = c.context.Database
+	case d.UsesMySQLSyntax() && source.Schema != "":
+		scope.Database = source.Schema
+	case r.editSourceBound && source.Schema != "" && source.Database != "" &&
+		(d == dialect.PostgreSQL || d == dialect.Oracle && source.Database == c.context.Database):
+	default:
+		scope, err = liveContext(ctx, c, d)
 		if err != nil {
 			return x, errors.New("Database context is unavailable")
 		}
 	}
-	table, err := loadResultSourceTable(ctx, s, c, r, scope, source)
+	var table sqlservice.EditTable
+	// A cached-only refresh can still depend on the original full check.
+	// Unknown masking providers also keep their original admission boundary.
+	refreshNeedsProof := r.querySource != nil && !r.querySource.view.Supported &&
+		(r.querySource.context != "" || r.querySource.damengRefreshIdentity != "")
+	if publishedColumns != nil {
+		table = *publishedColumns
+	} else if !r.editSourceBound && managed && !s.grant.HasDataMasking() && d != dialect.ClickHouse &&
+		!refreshNeedsProof && (source.Database == "" || source.Database == scope.Database) {
+		table, err = sqlservice.LoadResultColumns(ctx, c.conn, d, scope, source.Schema, source.Table)
+	} else {
+		table, err = loadResultSourceTable(ctx, s, c, r, scope, source)
+	}
 	if err != nil {
 		if c.lost.Load() {
 			return x, err
@@ -183,6 +332,9 @@ func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console
 		return x, errors.New("This table or its column types do not support safe editing")
 	}
 	x.table = table
+	if r.editSourceBound && !editContextMatches(d, r.editContext(), table) {
+		return x, errors.New("Result identity or session settings have changed; refresh the result")
+	}
 	x.view.Schema = table.Schema
 	x.view.Table = table.Table
 	if !r.editSourceBound {
@@ -197,19 +349,26 @@ func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console
 	if !source.Star && len(source.Columns) != len(r.Columns) {
 		return x, errors.New("The source of every result column must be known")
 	}
-	sourceCounts := map[string]int{}
+	var byName map[string]*sqlservice.EditColumn
+	if !source.Star {
+		byName = make(map[string]*sqlservice.EditColumn, len(table.Columns))
+		for i := range table.Columns {
+			field := &table.Columns[i]
+			if byName[field.Name] != nil {
+				return x, errors.New("Result column source is ambiguous")
+			}
+			byName[field.Name] = field
+		}
+	}
+	sourceCounts := make(map[string]int, len(r.Columns))
+	x.columns = make([]sqlservice.EditColumn, 0, len(r.Columns))
 	for i := range r.Columns {
 		var field *sqlservice.EditColumn
 		if source.Star {
 			field = &table.Columns[i]
 		} else {
 			name := source.Columns[i].Name
-			for k := range table.Columns {
-				if table.Columns[k].Name == name {
-					field = &table.Columns[k]
-					break
-				}
-			}
+			field = byName[name]
 			if field == nil && (d == dialect.SQLServer || d.UsesMySQLSyntax()) {
 				for k := range table.Columns {
 					if strings.EqualFold(table.Columns[k].Name, name) {
@@ -240,6 +399,9 @@ func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console
 		}
 		sourceCounts[name]++
 		x.columns = append(x.columns, *field)
+		if !r.editSourceBound {
+			continue
+		}
 		cv := editColumnView{Index: i, Name: r.Columns[i].Name, DataType: field.DataType, Nullable: field.Nullable, PrimaryKey: field.PrimaryKey, Generated: field.Generated || field.Identity, HasDefault: field.HasDefault, DefaultValue: field.Default}
 		cv.Editable = field.Supported && !field.PrimaryKey && !cv.Generated
 		cv.Insertable = mode == "table" && field.Supported && !cv.Generated
@@ -259,9 +421,11 @@ func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console
 	ambiguousPrimaryKey := false
 	for i, field := range x.columns {
 		if sourceCounts[field.Name] > 1 {
-			x.view.Columns[i].Editable = false
-			x.view.Columns[i].Insertable = false
-			x.view.Columns[i].Reason = "This source column occurs more than once in the result"
+			if r.editSourceBound {
+				x.view.Columns[i].Editable = false
+				x.view.Columns[i].Insertable = false
+				x.view.Columns[i].Reason = "This source column occurs more than once in the result"
+			}
 			ambiguousPrimaryKey = ambiguousPrimaryKey || field.PrimaryKey
 		}
 	}
@@ -270,7 +434,52 @@ func (v *Server) resolveResultSource(ctx context.Context, s *session, c *console
 		// when the duplicated key prevents writing or copying this result.
 		return x, errors.New("The primary key must occur exactly once in the result")
 	}
+	if r.editSourceBound && d.UsesMySQLSyntax() {
+		// The dictionary describes the permanent table even when this
+		// connection resolves its qualified name to a temporary table.
+		query := "SHOW CREATE TABLE " + editQualifiedTable(table, d)
+		if s.grant.Check() != nil || v.provider.Authorize(ctx, s.grant, query) != nil {
+			return x, errors.New("The current table definition cannot be verified under the command policy")
+		}
+		var name, definition string
+		if err := c.conn.QueryRowContext(ctx, query).Scan(&name, &definition); err != nil || !table.MatchesMySQLTarget(d, name, definition) {
+			return x, errors.New("Cannot verify the current permanent table and key; refresh before editing or copying SQL")
+		}
+	}
 	return x, nil
+}
+
+func (r *Result) editContext() string {
+	if r.browse != nil && r.browse.plan != nil {
+		return r.browse.plan.context
+	}
+	if r.querySource != nil {
+		return r.querySource.context
+	}
+	return ""
+}
+
+// The frozen query context is only a veto. A matching principal cannot
+// authorize anything, and switching a default namespace does not retarget
+// an already qualified relation.
+func editContextMatches(d dialect.ID, snapshot string, table sqlservice.EditTable) bool {
+	if snapshot == "" || d != dialect.MySQL && d != dialect.PostgreSQL && d != dialect.Oracle {
+		return true
+	}
+	var settings []string
+	if json.Unmarshal([]byte(snapshot), &settings) != nil {
+		return false
+	}
+	switch d {
+	case dialect.MySQL:
+		return len(settings) == 6 && settings[1] == table.Principal &&
+			(len(table.PrimaryKey) == 0 || slices.Equal(settings[2:], table.MySQLSettings[:]))
+	case dialect.PostgreSQL:
+		return len(settings) == 7 && settings[4] == table.Principal
+	case dialect.Oracle:
+		return len(settings) >= 6 && settings[2] == table.Principal
+	}
+	return false
 }
 
 func resultSource(ctx context.Context, c *console, d dialect.ID, r *Result) (sqlservice.EditableSource, error) {
@@ -333,6 +542,14 @@ func (v *Server) resolveEdit(ctx context.Context, s *session, c *console, r *Res
 	if x.pk < 0 || !x.columns[x.pk].Supported {
 		return x, errors.New("The result must contain the complete supported primary key")
 	}
+	if (c.manual || c.browse != nil) && !x.table.Transactional {
+		return x, errors.New("Editing in this console requires a transactional table")
+	}
+	d := s.grant.Dialect()
+	if d.UsesMySQLSyntax() && editBaseType(x.columns[x.pk].DataType) == "TIMESTAMP" &&
+		(d != dialect.MySQL || r.editContext() == "") {
+		return x, errors.New("Editing a timestamp key requires its original database time zone")
+	}
 	x.view.Supported = true
 	return x, nil
 }
@@ -358,6 +575,9 @@ func (v *Server) editMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		x.view.Reason = err.Error()
+		for i := range x.view.Columns {
+			x.view.Columns[i].Editable, x.view.Columns[i].Insertable = false, false
+		}
 	}
 	offset := positiveInt(r.URL.Query().Get("offset"), 0, len(result.Rows))
 	limit := positiveInt(r.URL.Query().Get("limit"), 200, 1000)
@@ -366,7 +586,23 @@ func (v *Server) editMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	x.view.Offset = offset
 	if x.view.Supported {
-		x.view.RowRefs = append([]string{}, result.rowRefs[offset:min(offset+limit, len(result.Rows))]...)
+		if ctx.Err() != nil || r.Context().Err() != nil || !s.editResultLive(c, result) {
+			editFail(w, errors.New("Edit metadata is no longer available; refresh the result"))
+			return
+		}
+		// The console lock also serializes preview and append. Preserve any
+		// previously issued handles when the requested ranges overlap.
+		refs := result.rowRefs[offset:min(offset+limit, len(result.Rows))]
+		for i := range refs {
+			if refs[i] == "" {
+				refs[i] = newID("row_")
+			}
+		}
+		x.view.RowRefs = append([]string{}, refs...)
+	}
+	if ctx.Err() != nil || r.Context().Err() != nil || !s.editResultLive(c, result) {
+		editFail(w, errors.New("Edit metadata is no longer available; refresh the result"))
+		return
 	}
 	writeJSON(w, 200, x.view)
 }
@@ -412,6 +648,14 @@ func (v *Server) previewEdits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	tx := c.transaction.Load()
+	if ctx.Err() != nil || r.Context().Err() != nil || tx == nil || tx.State == "unknown" || !s.editResultLiveLocked(c, result) ||
+		(p.source == "csv" && !s.grant.Permissions.Upload) {
+		s.mu.Unlock()
+		editFail(w, errors.New("Edit preview is no longer available; refresh the result"))
+		return
+	}
+	p.transactionRevision = tx.Revision
 	if s.editPlans == nil {
 		s.editPlans = map[string]*editPlan{}
 	}
@@ -434,10 +678,6 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	c := v.findConsole(w, r, s)
-	if c == nil {
-		return
-	}
 	var req struct {
 		RequestID       string `json:"request_id"`
 		SubmitReview    bool   `json:"submit_review"`
@@ -454,13 +694,30 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if old := c.requests[req.RequestID]; old != nil {
+	c := s.consoles[r.PathValue("cid")]
+	if s.closed || s.ctx.Err() != nil || s.grant.Check() != nil {
+		s.mu.Unlock()
+		fail(w, 409, "session_unavailable", "Session is unavailable")
+		return
+	}
+	if c == nil {
+		s.mu.Unlock()
+		fail(w, 404, "not_found", "Console not found")
+		return
+	}
+	// A lost commit reply retires the connection, not its request receipt.
+	if old := c.requests[req.RequestID]; old != nil && !c.closed.Load() {
 		s.mu.Unlock()
 		if old.edit == nil || old.edit.id != r.PathValue("pid") || old.submitReview != req.SubmitReview || old.confirmWarnings != req.ConfirmWarnings {
 			fail(w, 409, "idempotency_conflict", "Request ID belongs to another operation")
 			return
 		}
 		writeJSON(w, 202, old.snapshot())
+		return
+	}
+	if c.closed.Load() || c.lost.Load() {
+		s.mu.Unlock()
+		fail(w, 409, "connection_lost", "Open a new console; the previous connection state cannot be restored")
 		return
 	}
 	p := s.editPlans[r.PathValue("pid")]
@@ -474,17 +731,12 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "upload_permission_denied", "CSV import is not permitted")
 		return
 	}
-	if p.used || time.Now().After(p.expires) {
+	if p.claimed || p.used || time.Now().After(p.expires) || !p.matchesTransaction(c) || !s.editResultLiveLocked(c, s.results[p.resultID]) {
 		s.mu.Unlock()
-		fail(w, 409, "edit_plan_expired", "Preview was used or expired; refresh and create a new preview")
+		fail(w, 409, "edit_plan_expired", "Preview was used or is no longer valid; refresh and create a new preview")
 		return
 	}
-	if s.closed || s.ctx.Err() != nil || c.closed.Load() || c.lost.Load() || c.ctx.Err() != nil || s.grant.Check() != nil {
-		s.mu.Unlock()
-		fail(w, 409, "session_unavailable", "Session or console is unavailable")
-		return
-	}
-	if c.executionConflictLocked(false) {
+	if c.executionConflictLocked(c.browse != nil) {
 		s.mu.Unlock()
 		fail(w, 409, "console_busy", "Wait for the current console operation to finish")
 		return
@@ -495,10 +747,14 @@ func (v *Server) applyEdits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
-	e := &execution{edit: p, sql: p.previewSQL, ctx: ctx, cancel: cancel, cancelDone: make(chan struct{}), submitReview: req.SubmitReview, confirmWarnings: req.ConfirmWarnings, view: ExecutionView{ID: newID("exe_"), ConsoleID: c.id, Status: "queued", ResultIDs: []string{}, StatementResults: []StatementResult{}, AuditStatus: "pending", Edit: &EditOutcome{PlanID: p.id, Outcome: "pending"}}}
+	e := &execution{exclusive: c.browse != nil, edit: p, sql: p.previewSQL, ctx: ctx, cancel: cancel, cancelDone: make(chan struct{}), submitReview: req.SubmitReview, confirmWarnings: req.ConfirmWarnings, view: ExecutionView{ID: newID("exe_"), ConsoleID: c.id, Status: "queued", ResultIDs: []string{}, StatementResults: []StatementResult{}, AuditStatus: "pending", Edit: &EditOutcome{PlanID: p.id, Outcome: "pending"}}}
+	if c.browse != nil {
+		e.view.RequestID = req.RequestID
+	}
 	e.startDeadline(s, v.opts.QueryTimeout)
 	select {
 	case c.queue <- e:
+		p.claimed = true
 		s.executions[e.view.ID] = e
 		c.requests[req.RequestID] = e
 	default:
@@ -560,15 +816,17 @@ func editMaskSQL(d dialect.ID, value any, masked bool) string {
 
 func editSchemaFingerprint(x *editResolved) string {
 	data, _ := json.Marshal(struct {
-		Table   sqlservice.EditTable
-		Columns []sqlservice.EditColumn
-	}{x.table, x.columns})
+		ObjectID, Principal, Engine string
+		MySQLSettings               [4]string
+		Table                       sqlservice.EditTable
+		Columns                     []sqlservice.EditColumn
+	}{x.table.ObjectID, x.table.Principal, x.table.Engine, x.table.MySQLSettings, x.table, x.columns})
 	return string(data)
 }
 
 // Freeze qualified provenance before the worker releases its physical
 // connection. A later USE/search_path change cannot retarget cached result rows.
-func (v *Server) bindResultEditSource(s *session, e *execution, results []*Result, starSource *resultStarSource) {
+func (v *Server) bindResultEditSource(s *session, e *execution, results []*Result, projection *resultProjection) {
 	s.mu.Lock()
 	c := s.consoles[e.view.ConsoleID]
 	s.mu.Unlock()
@@ -579,12 +837,12 @@ func (v *Server) bindResultEditSource(s *session, e *execution, results []*Resul
 			continue
 		}
 		d := s.grant.Dialect()
-		if bindStarSource(d, result, starSource) {
+		if bindProjection(d, result, projection) {
 			result.editSourceBound = true
 			continue
 		}
 		ctx, cancel := sqlservice.MetadataContext(e.ctx, d)
-		resolved, err := v.resolveResultSource(ctx, s, c, result)
+		resolved, err := v.resolveSource(ctx, s, c, result, true)
 		cancel()
 		if resolved != nil && len(resolved.columns) == len(result.Columns) {
 			v.applyEditSourceMask(s, result, resolved.columns)
@@ -596,10 +854,9 @@ func (v *Server) bindResultEditSource(s *session, e *execution, results []*Resul
 	}
 }
 
-// A single base table's SELECT * already carries the physical column
-// names used for masking. Freeze its namespace under the execution lock and
-// read the live write/copy metadata only when the caller asks for it.
-func bindStarSource(d dialect.ID, r *Result, star *resultStarSource) bool {
+// Freeze the verified namespace under the execution lock. Actual editing
+// and SQL copying still require live privileges, column flags and keys.
+func bindProjection(d dialect.ID, r *Result, projection *resultProjection) bool {
 	if len(r.Columns) == 0 {
 		return false
 	}
@@ -618,17 +875,38 @@ func bindStarSource(d dialect.ID, r *Result, star *resultStarSource) bool {
 		}
 		source = sqlservice.EditableSource{Database: p.table.Database, Schema: p.table.Schema, Table: p.table.Table, Star: true}
 	} else {
-		if star == nil || !slices.EqualFunc(r.Columns, star.columns, func(col Column, name string) bool {
-			return col.Name == name
-		}) {
+		if projection == nil || !projection.matches(r.Columns) {
 			return false
 		}
-		source = star.source
+		source = projection.source
 	}
-	if !source.Star || source.Database == "" || source.Schema == "" || source.Table == "" {
+	if source.Database == "" || source.Schema == "" || source.Table == "" {
 		return false
 	}
 	r.editSource, r.editDatabase = &source, source.Database
+	return true
+}
+
+func (p *resultProjection) matches(columns []Column) bool {
+	if p.source.Star {
+		return slices.EqualFunc(columns, p.columns, func(col Column, name string) bool { return col.Name == name })
+	}
+	if len(p.source.Columns) != len(columns) || len(columns) > len(p.columns) {
+		return false
+	}
+	visible := make(map[string]bool, len(p.columns))
+	for _, name := range p.columns {
+		if name == "" || visible[name] {
+			return false
+		}
+		visible[name] = true
+	}
+	for i, field := range p.source.Columns {
+		if field.Name != field.Label || columns[i].Name != field.Name || !visible[field.Name] {
+			return false
+		}
+		delete(visible, field.Name)
+	}
 	return true
 }
 

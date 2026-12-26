@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -49,17 +50,15 @@ func SchemaRows(ctx context.Context, conn *sql.Conn, d dialect.ID, database, aft
 	}
 	ctx, cancel := catalogReadContext(ctx)
 	defer cancel()
-	if !d.UsesMySQLSyntax() {
-		if database == "" {
-			return items, ErrCatalogForbidden
-		}
-		if err := catalogDatabaseAccess(ctx, conn, d, database); err != nil {
-			return items, err
-		}
+	if !d.UsesMySQLSyntax() && database == "" {
+		return items, ErrCatalogForbidden
 	}
 	var rows *sql.Rows
 	var err error
 	if usesCatalogObjectSource(d) {
+		if err := catalogDatabaseAccess(ctx, conn, d, database); err != nil {
+			return items, err
+		}
 		var query catalogQuery
 		query, err = catalogSchemaQuery(d, database, after, limit)
 		if err == nil {
@@ -71,7 +70,8 @@ WHERE BINARY SCHEMA_NAME > BINARY ?
 ORDER BY BINARY SCHEMA_NAME LIMIT ?`, after, catalogLimit(limit)+1)
 	} else {
 		rows, err = conn.QueryContext(ctx, `SELECT catalog_name, schema_name FROM information_schema.schemata
-WHERE catalog_name = $1 AND schema_name COLLATE pg_catalog."C" > $2 COLLATE pg_catalog."C"
+WHERE pg_catalog.current_database() = $1 AND catalog_name = $1
+AND schema_name COLLATE pg_catalog."C" > $2 COLLATE pg_catalog."C"
 ORDER BY schema_name COLLATE pg_catalog."C" LIMIT $3`, database, after, catalogLimit(limit)+1)
 	}
 	if err != nil {
@@ -85,7 +85,18 @@ ORDER BY schema_name COLLATE pg_catalog."C" LIMIT $3`, database, after, catalogL
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return items, err
+	}
+	// A nonempty PostgreSQL page proves the live database above. Only an
+	// empty page needs a separate check to distinguish a mismatched login.
+	if d == dialect.PostgreSQL && len(items) == 0 {
+		if err := rows.Close(); err != nil {
+			return items, err
+		}
+		return items, catalogDatabaseAccess(ctx, conn, d, database)
+	}
+	return items, nil
 }
 
 func ColumnRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req CatalogColumnRequest) ([]CatalogColumn, error) {
@@ -167,7 +178,11 @@ func columnRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req CatalogCo
 	}
 	ctx, cancel := MetadataContext(ctx, d)
 	defer cancel()
-	if !complete {
+	// These directory queries enforce scope and object visibility in the
+	// SELECT itself. Complete definitions and editable reads keep their own
+	// admission checks.
+	visiblePage := !complete && !editable && (d == dialect.PostgreSQL || d == dialect.MySQL)
+	if !complete && !visiblePage {
 		if err := catalogDatabaseAccess(ctx, conn, d, req.Database); err != nil {
 			return items, err
 		}
@@ -183,6 +198,9 @@ func columnRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req CatalogCo
 	if !complete {
 		limit = catalogLimit(req.Limit) + 1
 	}
+	const mysqlColumns = `SELECT TABLE_SCHEMA, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE,
+IS_NULLABLE = 'YES', COALESCE(COLUMN_COMMENT, ''), ORDINAL_POSITION
+FROM information_schema.COLUMNS`
 	var rows *sql.Rows
 	var err error
 	if usesCatalogObjectSource(d) {
@@ -197,6 +215,13 @@ func columnRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req CatalogCo
 				}
 			}
 		}
+	} else if visiblePage && d == dialect.MySQL {
+		target, args := mysqlCatalogTarget(req.Schema, req.Table)
+		query := mysqlColumns + " CROSS JOIN " + target +
+			" WHERE " + mysqlColumnTarget + " AND " + mysqlColumnScope + " AND " + mysqlColumnObject +
+			" AND ORDINAL_POSITION > " + strconv.Itoa(req.AfterOrdinal) +
+			" ORDER BY ORDINAL_POSITION LIMIT " + strconv.Itoa(limit)
+		rows, err = conn.QueryContext(CatalogQueryContext(ctx), query, args...)
 	} else if d.UsesMySQLSyntax() {
 		target := "BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?"
 		args := []any{req.Schema, req.Table}
@@ -206,9 +231,7 @@ func columnRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req CatalogCo
 			target = "TABLE_SCHEMA = ? AND TABLE_NAME = ? AND " + target
 			args = append(args, req.Schema, req.Table)
 		}
-		query := `SELECT TABLE_SCHEMA, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE,
-IS_NULLABLE = 'YES', COALESCE(COLUMN_COMMENT, ''), ORDINAL_POSITION
-FROM information_schema.COLUMNS
+		query := mysqlColumns + `
 WHERE ` + target + ` AND ORDINAL_POSITION > ?
 ORDER BY ORDINAL_POSITION`
 		args = append(args, req.AfterOrdinal)
@@ -278,7 +301,19 @@ AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT,INSERT,UPDATE,REFER
 	if err := rows.Err(); err != nil {
 		return items, err
 	}
-	return items, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return items, err
+	}
+	if visiblePage && len(items) == 0 {
+		if err := rows.Close(); err != nil {
+			return items, err
+		}
+		if d == dialect.PostgreSQL {
+			return items, postgresRelationAccess(ctx, conn, req.Database, req.Schema, req.Table)
+		}
+		return items, mysqlColumnAccess(ctx, conn, req.Schema, req.Table)
+	}
+	return items, nil
 }
 
 // Resolve the unqualified relation against the current connection's search_path.

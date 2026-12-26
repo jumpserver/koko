@@ -82,8 +82,12 @@ func RelationRows(ctx context.Context, conn *sql.Conn, d dialect.ID, req Catalog
 	}
 	ctx, cancel := catalogReadContext(ctx)
 	defer cancel()
-	if err := catalogScopeAccess(ctx, conn, d, req.Database, req.Schema); err != nil {
-		return items, err
+	// PostgreSQL already filters every row by current_database() and the
+	// authenticated user's visible schemas. Only an empty page is ambiguous.
+	if d != dialect.PostgreSQL {
+		if err := catalogScopeAccess(ctx, conn, d, req.Database, req.Schema); err != nil {
+			return items, err
+		}
 	}
 	withTriggerPrivilege := d == dialect.PostgreSQL
 	var rows *sql.Rows
@@ -150,7 +154,16 @@ ORDER BY n.nspname, c.relname LIMIT $7`, req.Database, req.Schema, req.Kind, cat
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return items, err
+	}
+	if d == dialect.PostgreSQL && len(items) == 0 {
+		if err := rows.Close(); err != nil {
+			return items, err
+		}
+		return items, catalogScopeAccess(ctx, conn, d, req.Database, req.Schema)
+	}
+	return items, nil
 }
 
 func scanCatalogRelation(rows *sql.Rows, withTriggerPrivilege bool) (CatalogRelation, error) {

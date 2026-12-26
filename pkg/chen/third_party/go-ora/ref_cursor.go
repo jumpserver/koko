@@ -131,7 +131,7 @@ func (cursor *RefCursor) Query() (*DataSet, error) {
 	}
 	tracer := cursor.connection.tracer
 	tracer.Printf("Query RefCursor: %d", cursor.cursorID)
-	cursor._noOfRowsToFetch = cursor.connection.connOption.PrefetchRows
+	cursor.startFetch(nil)
 	cursor._hasMoreRows = true
 	if len(cursor.parent.scnForSnapshot) > 0 {
 		copy(cursor.scnForSnapshot, cursor.parent.scnForSnapshot)
