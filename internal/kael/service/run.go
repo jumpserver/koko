@@ -24,13 +24,21 @@ import (
 )
 
 type CreateRunRequest struct {
-	ConversationID    string `json:"conversation_id"`
-	InputMessageID    string `json:"input_message_id"`
-	PanelSessionID    string `json:"panel_session_id"`
-	ExecutionMode     string `json:"execution_mode"`
-	CapabilityMode    string `json:"capability_mode"`
-	IdempotencyKey    string `json:"idempotency_key"`
-	RegeneratedFromID string `json:"regenerated_from_id,omitempty"`
+	ConversationID      string `json:"conversation_id"`
+	InputMessageID      string `json:"input_message_id"`
+	PanelSessionID      string `json:"panel_session_id"`
+	ExecutionMode       string `json:"execution_mode"`
+	CapabilityMode      string `json:"capability_mode"`
+	DesktopApprovalMode string `json:"desktop_approval_mode,omitempty"`
+	IdempotencyKey      string `json:"idempotency_key"`
+	RegeneratedFromID   string `json:"regenerated_from_id,omitempty"`
+}
+
+type runApprovalPolicy struct {
+	RiskConfirmation    []string `json:"risk_confirmation"`
+	Scope               string   `json:"scope"`
+	Version             string   `json:"version"`
+	DesktopApprovalMode string   `json:"desktop_approval_mode,omitempty"`
 }
 
 func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, request CreateRunRequest) (*domain.Run, error) {
@@ -98,6 +106,11 @@ func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, req
 		if !ok || panel.Profile != profile.ID || !policy.Authorized(profile, principal) {
 			return serviceError(Forbidden, "profile_forbidden", "runtime profile is not available", nil)
 		}
+		if mode := request.DesktopApprovalMode; mode != "" {
+			if profile.ID != "workspace" || request.CapabilityMode != "panel" || (mode != "auto" && mode != "always" && mode != "never") {
+				return serviceError(Invalid, "invalid_desktop_approval_mode", "desktop approval mode must be auto, always or never for a workspace panel", nil)
+			}
+		}
 		if conversation.Kind == "capability" && request.CapabilityMode != "panel" {
 			return serviceError(Invalid, "capability_required", "capability conversation cannot silently downgrade to model-only mode", nil)
 		}
@@ -152,7 +165,10 @@ func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, req
 		if request.CapabilityMode == "service" {
 			approvalScope = "service"
 		}
-		approvalPolicyJSON, _ := json.Marshal(map[string]any{"version": "1", "scope": approvalScope, "risk_confirmation": []string{"write", "dangerous"}})
+		approvalPolicyJSON, _ := json.Marshal(runApprovalPolicy{
+			Version: "1", Scope: approvalScope, RiskConfirmation: []string{"write", "dangerous"},
+			DesktopApprovalMode: request.DesktopApprovalMode,
+		})
 		permissions := append([]string(nil), principal.Permissions...)
 		sort.Strings(permissions)
 		permissions = slices.Compact(permissions)

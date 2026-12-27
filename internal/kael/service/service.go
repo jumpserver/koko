@@ -132,6 +132,8 @@ type Service struct {
 	accountPasswordsMu sync.Mutex
 	accountPasswords   map[string]string
 	approvalSecrets    map[string]map[string]string
+	desktopScreens     desktopScreenCache
+	desktopModelCheck  sync.Mutex
 }
 
 func New(options Options) (*Service, error) {
@@ -212,6 +214,7 @@ func (s *Service) Start(ctx context.Context) error {
 
 func (s *Service) Close() {
 	s.stopOnce.Do(func() {
+		defer s.desktopScreens.close()
 		defer func() {
 			s.credentialsMu.Lock()
 			clear(s.runCredentials)
@@ -286,7 +289,7 @@ func (s *Service) Metrics(ctx context.Context) (map[string]int64, error) {
 	return result, err
 }
 func (s *Service) Bootstrap() map[string]any {
-	return map[string]any{"agent_engine": "codex", "agent_protocol_version": 1, "api_version": domain.APIVersion, "protocol_version": domain.ProtocolVersion, "capability_version": domain.CapabilityVersion, "cluster_id": "kael", "instance_id": s.instanceID, "storage": map[string]any{"kind": s.storageKind, "durable": s.storageDurable}, "features": map[string]bool{"conversations": true, "panel_capabilities": true, "service_capabilities": s.capability != nil, "platform_gateway": s.capability != nil, "artifacts": true, "branch": true, "regenerate": true, "background": false, "sse_replay": true, "transcription": false, "web_search": false, "notifications": false}, "limits": map[string]any{"max_context_bytes": domain.MaxContextBytes, "max_tools": domain.MaxTools, "max_tool_calls": domain.MaxToolCalls, "max_queued_runs": domain.MaxQueuedRuns, "max_artifact_bytes": s.maxArtifactBytes, "event_retention_seconds": int64(s.eventRetention.Seconds())}}
+	return map[string]any{"agent_engine": "codex", "agent_protocol_version": 1, "api_version": domain.APIVersion, "protocol_version": domain.ProtocolVersion, "capability_version": domain.CapabilityVersion, "cluster_id": "kael", "instance_id": s.instanceID, "storage": map[string]any{"kind": s.storageKind, "durable": s.storageDurable}, "features": map[string]bool{"conversations": true, "panel_capabilities": true, "desktop_approval_modes": true, "service_capabilities": s.capability != nil, "platform_gateway": s.capability != nil, "artifacts": true, "branch": true, "regenerate": true, "background": false, "sse_replay": true, "transcription": false, "web_search": false, "notifications": false}, "limits": map[string]any{"max_context_bytes": domain.MaxContextBytes, "max_tools": domain.MaxTools, "max_tool_calls": domain.MaxToolCalls, "max_queued_runs": domain.MaxQueuedRuns, "max_artifact_bytes": s.maxArtifactBytes, "event_retention_seconds": int64(s.eventRetention.Seconds())}}
 }
 func (s *Service) Profiles(principal domain.Principal) []policy.Profile {
 	available := policy.Available(principal)
@@ -311,6 +314,7 @@ func (s *Service) maintenance() {
 			return
 		case <-ticker.C:
 			now := time.Now().UTC()
+			s.desktopScreens.prune(now)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			err := s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.Maintain(now, now.Add(-s.eventRetention)) })
 			if err == nil {

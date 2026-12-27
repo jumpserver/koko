@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,7 +11,9 @@ import (
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/event"
 	"github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/internal/kael/policy"
 	"github.com/jumpserver/koko/internal/kael/ports"
+	agentruntime "github.com/jumpserver/koko/internal/kael/runtime"
 	"github.com/jumpserver/koko/internal/kael/store"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -109,7 +112,96 @@ func TestModelRetryProgress(t *testing.T) {
 	}
 }
 
+func TestPublicDesktopModelFailure(t *testing.T) {
+	for _, reason := range []agentruntime.DesktopModelFailure{agentruntime.DesktopModelToolsUnverified, agentruntime.DesktopModelImageRejected, agentruntime.DesktopModelResponsesUnavailable} {
+		code, detail, stage, next := publicFailure(fmt.Errorf("PRIVATE diagnostic: %w", reason))
+		if code != string(reason) || detail == "" || strings.Contains(detail, "PRIVATE") || stage != "model" || next != "check_model_config" {
+			t.Errorf("unexpected public failure: %s %s %s %s", code, detail, stage, next)
+		}
+	}
+	if code, _, _, _ := publicFailure(agentruntime.DesktopModelFailure("PRIVATE")); code != "run_failed" {
+		t.Errorf("unknown failure code exposed: %s", code)
+	}
+}
+
+func TestDesktopRunApprovalMode(t *testing.T) {
+	if features, _ := (&Service{}).Bootstrap()["features"].(map[string]bool); !features["desktop_approval_modes"] {
+		t.Fatal("desktop approval modes not advertised to Luna")
+	}
+	ctx := context.Background()
+	principal := domain.Principal{SubjectID: "user", OrganizationID: "org"}
+	const (
+		readScreen = iota
+		act
+		closeSessions
+	)
+	schema := json.RawMessage(`{"type":"object"}`)
+	tools := []RegistrationDefinition{
+		{Name: "desktop_read_screen", InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true}, Meta: map[string]any{policy.CommandPolicyMetaKey: policy.ShellReadOnlyPolicy}},
+		{Name: "desktop_act", InputSchema: schema, Annotations: map[string]any{"destructiveHint": true}},
+		{Name: "close_sessions", InputSchema: schema},
+	}
+	for _, tc := range []struct {
+		profile, panel, mode string
+		tool                 int
+		confirm, invalid     bool
+	}{
+		{"workspace", "auto", "", act, true, false},
+		{"workspace", "auto", "auto", readScreen, false, false},
+		{"workspace", "auto", "always", readScreen, true, false},
+		{"workspace", "auto", "never", act, false, false},
+		{"workspace", "auto", "never", closeSessions, true, false},
+		{"workspace", "always", "never", act, true, false},
+		{"workspace", "auto", "unknown", act, false, true},
+		{"terminal", "auto", "never", act, false, true},
+	} {
+		t.Run(tc.profile+"/"+tc.panel+"/"+tc.mode+"/"+tools[tc.tool].Name, func(t *testing.T) {
+			s := &Service{store: store.NewMemory(), bus: event.NewBus(), engine: &agentruntime.Harness{}, panelLease: time.Minute, registrationLease: time.Minute}
+			conversation, err := s.CreateConversation(ctx, principal, CreateConversationRequest{Profile: tc.profile})
+			if err != nil {
+				t.Fatal(err)
+			}
+			message, _, err := s.CreateMessage(ctx, principal, conversation.ID, CreateMessageRequest{Content: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			panel, err := s.CreatePanel(ctx, principal, CreatePanelRequest{ConversationID: conversation.ID, ClientInstanceID: "client", ApprovalMode: tc.panel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: tools})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := s.CreateRun(ctx, principal, CreateRunRequest{ConversationID: conversation.ID, InputMessageID: message.ID, PanelSessionID: panel.ID, CapabilityMode: "panel", DesktopApprovalMode: tc.mode})
+			if tc.invalid {
+				if e, ok := err.(*Error); !ok || e.Code != "invalid_desktop_approval_mode" {
+					t.Fatalf("expected invalid desktop approval mode, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, approval, err := s.prepareToolCall(ctx, run, registry.Registrations[tc.tool], json.RawMessage(`{}`), 0)
+			if err != nil || (approval != nil) != tc.confirm {
+				t.Fatalf("approval required=%v, err=%v", approval != nil, err)
+			}
+			if approval != nil && tc.tool == readScreen {
+				if _, _, err = s.DecideApproval(ctx, principal, approval.ID, ApprovalDecisionRequest{Decision: "approve", Remember: true}); err == nil {
+					t.Fatal("desktop tool inherited command approval memory")
+				}
+			}
+		})
+	}
+}
+
 func approvalFixture(t *testing.T) (*Service, domain.Principal, *domain.Run, *domain.ToolCall, *domain.Approval) {
+	t.Helper()
+	return approvalFixtureForTool(t, "inspect_resource")
+}
+
+func approvalFixtureForTool(t *testing.T, name string) (*Service, domain.Principal, *domain.Run, *domain.ToolCall, *domain.Approval) {
 	t.Helper()
 	ctx := context.Background()
 	s := &Service{store: store.NewMemory(), bus: event.NewBus(), logger: zap.NewNop(), panelLease: time.Minute, registrationLease: time.Minute}
@@ -123,11 +215,11 @@ func approvalFixture(t *testing.T) (*Service, domain.Principal, *domain.Run, *do
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: []RegistrationDefinition{{Name: "inspect_resource", InputSchema: json.RawMessage(`{"type":"object"}`), Annotations: map[string]any{"readOnlyHint": true}}}})
+	registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: []RegistrationDefinition{{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`), Annotations: map[string]any{"readOnlyHint": true}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := &domain.Run{ID: "run", ConversationID: panel.ConversationID, PanelSessionID: panel.ID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, RegistryRevision: registry.RegistryRevision, State: "running"}
+	run := &domain.Run{ID: "run", Profile: "workspace", ConversationID: panel.ConversationID, PanelSessionID: panel.ID, SubjectID: principal.SubjectID, OrganizationID: principal.OrganizationID, RegistryRevision: registry.RegistryRevision, State: "running"}
 	if err = s.store.Transaction(ctx, func(tx ports.Tx) error { return tx.CreateRun(run) }); err != nil {
 		t.Fatal(err)
 	}
