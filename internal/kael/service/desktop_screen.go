@@ -98,10 +98,17 @@ func (c *desktopScreenCache) get(callID, ref string) (desktopScreen, bool) {
 	return item, true
 }
 
+func desktopToolName(name string) bool {
+	return name == "desktop_read_screen" || name == "desktop_act"
+}
+
+func desktopRegistration(r *domain.Registration) bool {
+	return r.BindingKind == "panel" && r.Namespace == "luna.workspace" && desktopToolName(r.Name)
+}
+
 func desktopTool(run *domain.Run, call *domain.ToolCall) bool {
 	return run.Profile == "workspace" && call.PanelSessionID == run.PanelSessionID &&
-		call.RunID == run.ID && call.BindingKind != "service" &&
-		(call.ToolName == "desktop_read_screen" || call.ToolName == "desktop_act")
+		call.RunID == run.ID && call.BindingKind != "service" && desktopToolName(call.ToolName)
 }
 
 func readDesktopScreen(header *multipart.FileHeader) (desktopScreen, error) {

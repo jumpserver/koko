@@ -158,6 +158,8 @@ Panel 审批模式为 `auto`、`always`、`never`：auto 依据调用策略，al
 
 审批绑定原用户、组织、Run、ToolCall、Registration 版本及参数 digest，决定和实际派发分别复验，派发时消费批准状态。支持为声明 shell 命令策略的注册记住批准，复用范围限定为同一 Panel、Registration、定义版本和参数摘要。审批决定、模式变化和执行结果进入审计；拒绝审批作为工具反馈交给 Harness，不代表已执行或必然终止整个 Run。
 
+当 Bootstrap 返回 `features.desktop_approval_modes=true` 时，Luna 可在创建工作区 Run 时指定 `desktop_approval_mode`。选择仅对当前图形会话生效，提交后本轮固定。未传时沿用 Panel 策略。自动审批允许读屏，执行键鼠操作前请求批准。始终审批对每次读屏和操作都请求批准。无需审批只跳过本轮的 `desktop_read_screen` 和 `desktop_act` 确认，仍遵守 Panel 的 `always` 要求和连接的输入权限。工作区其他工具和 SSH 终端沿用各自的审批策略。
+
 ### Platform Gateway
 
 Gateway 在 Kael 启动后后台加载 Core OpenAPI，失败时每 5 秒重试，首次成功后停止自动请求。Registry 未首次加载完成时，依赖 Core API 的 Run 立即返回能力未就绪，不会触发同步抓取。管理员仍可显式刷新；Registry 按内容 hash 版本化并最多保留四个版本。Run 固定自己的注册版本；模型通过搜索取得候选 Operation，再提交 operation ID 及 path/query/body 参数。

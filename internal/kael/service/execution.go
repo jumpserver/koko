@@ -348,8 +348,16 @@ func (s *Service) prepareToolCall(ctx context.Context, run *domain.Run, snapshot
 		}
 		digest := domain.HashBytes(arguments)
 		risk, confirmation := policy.InvocationPolicy(*registration, arguments)
-		requiresConfirmation := policy.ConfirmationRequired(confirmation, panel.ApprovalMode)
-		if requiresConfirmation && panel.ApprovalMode == "auto" {
+		mode := panel.ApprovalMode
+		desktop := desktopRegistration(registration)
+		if desktop && mode != "always" && current.Profile == "workspace" && current.CapabilityMode == "panel" {
+			var approvalPolicy runApprovalPolicy
+			if json.Unmarshal(current.ApprovalPolicy, &approvalPolicy) == nil && approvalPolicy.DesktopApprovalMode != "" {
+				mode = approvalPolicy.DesktopApprovalMode
+			}
+		}
+		requiresConfirmation := policy.ConfirmationRequired(confirmation, mode)
+		if requiresConfirmation && mode == "auto" && !desktop {
 			remembered, rememberErr := tx.RememberedApproval(panel.ID, registration.ID, registration.DefinitionVersion, digest)
 			if rememberErr != nil {
 				return rememberErr
@@ -1087,7 +1095,7 @@ func (s *Service) DecideApproval(ctx context.Context, principal domain.Principal
 			if registrationErr != nil {
 				return registrationErr
 			}
-			if registration.PanelSessionID != panel.ID || registration.Annotations().CommandPolicy != policy.ShellReadOnlyPolicy {
+			if registration.PanelSessionID != panel.ID || desktopRegistration(registration) || registration.Annotations().CommandPolicy != policy.ShellReadOnlyPolicy {
 				return serviceError(Forbidden, "remembered_approval_forbidden", "this approval cannot be remembered", nil)
 			}
 		}

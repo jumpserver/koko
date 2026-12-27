@@ -11,6 +11,7 @@ import (
 	"github.com/jumpserver/koko/internal/kael/domain"
 	"github.com/jumpserver/koko/internal/kael/event"
 	"github.com/jumpserver/koko/internal/kael/model"
+	"github.com/jumpserver/koko/internal/kael/policy"
 	"github.com/jumpserver/koko/internal/kael/ports"
 	agentruntime "github.com/jumpserver/koko/internal/kael/runtime"
 	"github.com/jumpserver/koko/internal/kael/store"
@@ -120,6 +121,78 @@ func TestPublicDesktopModelFailure(t *testing.T) {
 	}
 	if code, _, _, _ := publicFailure(agentruntime.DesktopModelFailure("PRIVATE")); code != "run_failed" {
 		t.Errorf("unknown failure code exposed: %s", code)
+	}
+}
+
+func TestDesktopRunApprovalMode(t *testing.T) {
+	if features, _ := (&Service{}).Bootstrap()["features"].(map[string]bool); !features["desktop_approval_modes"] {
+		t.Fatal("desktop approval modes not advertised to Luna")
+	}
+	ctx := context.Background()
+	principal := domain.Principal{SubjectID: "user", OrganizationID: "org"}
+	const (
+		readScreen = iota
+		act
+		closeSessions
+	)
+	schema := json.RawMessage(`{"type":"object"}`)
+	tools := []RegistrationDefinition{
+		{Name: "desktop_read_screen", InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true}, Meta: map[string]any{policy.CommandPolicyMetaKey: policy.ShellReadOnlyPolicy}},
+		{Name: "desktop_act", InputSchema: schema, Annotations: map[string]any{"destructiveHint": true}},
+		{Name: "close_sessions", InputSchema: schema},
+	}
+	for _, tc := range []struct {
+		profile, panel, mode string
+		tool                 int
+		confirm, invalid     bool
+	}{
+		{"workspace", "auto", "", act, true, false},
+		{"workspace", "auto", "auto", readScreen, false, false},
+		{"workspace", "auto", "always", readScreen, true, false},
+		{"workspace", "auto", "never", act, false, false},
+		{"workspace", "auto", "never", closeSessions, true, false},
+		{"workspace", "always", "never", act, true, false},
+		{"workspace", "auto", "unknown", act, false, true},
+		{"terminal", "auto", "never", act, false, true},
+	} {
+		t.Run(tc.profile+"/"+tc.panel+"/"+tc.mode+"/"+tools[tc.tool].Name, func(t *testing.T) {
+			s := &Service{store: store.NewMemory(), bus: event.NewBus(), engine: &agentruntime.Harness{}, panelLease: time.Minute, registrationLease: time.Minute}
+			conversation, err := s.CreateConversation(ctx, principal, CreateConversationRequest{Profile: tc.profile})
+			if err != nil {
+				t.Fatal(err)
+			}
+			message, _, err := s.CreateMessage(ctx, principal, conversation.ID, CreateMessageRequest{Content: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			panel, err := s.CreatePanel(ctx, principal, CreatePanelRequest{ConversationID: conversation.ID, ClientInstanceID: "client", ApprovalMode: tc.panel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := s.ReplaceRegistrations(ctx, principal, panel.ID, ReplaceRegistrationsRequest{Registrations: tools})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := s.CreateRun(ctx, principal, CreateRunRequest{ConversationID: conversation.ID, InputMessageID: message.ID, PanelSessionID: panel.ID, CapabilityMode: "panel", DesktopApprovalMode: tc.mode})
+			if tc.invalid {
+				if e, ok := err.(*Error); !ok || e.Code != "invalid_desktop_approval_mode" {
+					t.Fatalf("expected invalid desktop approval mode, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, approval, err := s.prepareToolCall(ctx, run, registry.Registrations[tc.tool], json.RawMessage(`{}`), 0)
+			if err != nil || (approval != nil) != tc.confirm {
+				t.Fatalf("approval required=%v, err=%v", approval != nil, err)
+			}
+			if approval != nil && tc.tool == readScreen {
+				if _, _, err = s.DecideApproval(ctx, principal, approval.ID, ApprovalDecisionRequest{Decision: "approve", Remember: true}); err == nil {
+					t.Fatal("desktop tool inherited command approval memory")
+				}
+			}
+		})
 	}
 }
 
