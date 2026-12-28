@@ -29,7 +29,6 @@ type ReplayRecorder struct {
 	conf          guacd.Configuration
 	info          guacd.ClientInformation
 	newPartChan   chan struct{}
-	mu            sync.RWMutex
 	currentIndex  int
 	MaxSize       int
 	apiClient     *service.JMService
@@ -38,38 +37,23 @@ type ReplayRecorder struct {
 	wg       sync.WaitGroup
 }
 
-func (r *ReplayRecorder) getCurrentIndex() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.currentIndex
-}
-
-func (r *ReplayRecorder) incrementCurrentIndex() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.currentIndex++
-	return r.currentIndex
-}
-
 func (r *ReplayRecorder) run(ctx context.Context) {
 	defer r.wg.Done()
+	defer logger.Infof("ReplayRecorder %s done", r.SessionId)
 	if ctx.Err() != nil {
-		logger.Infof("ReplayRecorder %s done", r.SessionId)
 		return
 	}
-	r.startRecordPartReplay(ctx, r.getCurrentIndex())
+	r.startRecordPartReplay(ctx, r.currentIndex)
 	for {
 		select {
 		case <-ctx.Done():
-			logger.Infof("ReplayRecorder %s done", r.SessionId)
 			return
 		case <-r.newPartChan:
 			if ctx.Err() != nil {
-				logger.Infof("ReplayRecorder %s done", r.SessionId)
 				return
 			}
-			nextIndex := r.incrementCurrentIndex()
-			r.startRecordPartReplay(ctx, nextIndex)
+			r.currentIndex++
+			r.startRecordPartReplay(ctx, r.currentIndex)
 		}
 	}
 }
@@ -92,7 +76,7 @@ func (r *ReplayRecorder) Start(ctx context.Context) {
 		r.newPartChan = make(chan struct{}, 1)
 	}
 	rootPath := filepath.Join(config.GetConf().SessionFolderPath, r.SessionId)
-	_ = os.MkdirAll(rootPath, replayDirPerm)
+	_ = os.MkdirAll(rootPath, os.ModePerm)
 	r.RootPath = rootPath
 	r.WriteSessionMeta(r.tunnelSession.Created)
 	r.wg.Add(1)
@@ -100,6 +84,14 @@ func (r *ReplayRecorder) Start(ctx context.Context) {
 }
 
 func (r *ReplayRecorder) WriteSessionMeta(t common.UTCTime) {
+	if r.tunnelSession == nil || r.tunnelSession.ModelSession == nil {
+		logger.Warnf("ReplayRecorder(%s) missing model session, skip writing session meta", r.SessionId)
+		return
+	}
+	if r.RootPath == "" {
+		logger.Warnf("ReplayRecorder(%s) missing root path, skip writing session meta", r.SessionId)
+		return
+	}
 	var sessionData struct {
 		model.Session
 		DateEnd common.UTCTime `json:"date_end"`
@@ -113,7 +105,7 @@ func (r *ReplayRecorder) WriteSessionMeta(t common.UTCTime) {
 		logger.Errorf("ReplayRecorder(%s) Marshal session meta file %s failed: %v", r.SessionId, metaFilename, err)
 		return
 	}
-	if err := os.WriteFile(metaFilePath, metaBuf, replayFilePerm); err != nil {
+	if err = os.WriteFile(metaFilePath, metaBuf, os.ModePerm); err != nil {
 		logger.Errorf("ReplayRecorder(%s) Write session meta file %s failed: %v", r.SessionId, metaFilename, err)
 		return
 	}
@@ -142,31 +134,26 @@ func (r *ReplayRecorder) IsConnectFailed() bool {
 }
 
 func (r *ReplayRecorder) CleanFailedPartFileReplay() {
-	// 从末尾倒序清理小于等于 5KB 的异常尾片，避免删除中间分片破坏连续编号
+	// 删除后续异常的文件
 	minSize := int64(1024) * 5
-	lastIndex := r.getCurrentIndex()
-	for i := lastIndex; i >= 1; i-- {
+	for i := 0; i < r.currentIndex; i++ {
 		partFilename := r.GetPartFilenameByIndex(i)
 		partFilePath := filepath.Join(r.RootPath, partFilename)
 		fi, err := os.Stat(partFilePath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
 			logger.Errorf("ReplayRecorder %s get part file %s error: %v", r.SessionId, partFilename, err)
-			break
+			continue
 		}
 		if fi.IsDir() {
-			break
+			continue
 		}
-		if fi.Size() > minSize {
-			break
+		if fi.Size() <= minSize {
+			logger.Infof("ReplayRecorder %s part file %s size < 5KB, remove it and its meta file",
+				r.SessionId, partFilename)
+			partMeatFilePath := partFilePath + MetaSuffix
+			_ = os.Remove(partFilePath)
+			_ = os.Remove(partMeatFilePath)
 		}
-		logger.Infof("ReplayRecorder %s part file %s size <= 5KB, remove it and its meta file",
-			r.SessionId, partFilename)
-		partMeatFilePath := partFilePath + MetaSuffix
-		_ = os.Remove(partFilePath)
-		_ = os.Remove(partMeatFilePath)
 	}
 }
 
@@ -204,7 +191,7 @@ func (r *ReplayRecorder) Stop() {
 }
 
 func (r *ReplayRecorder) GetPartFilename() string {
-	return r.GetPartFilenameByIndex(r.getCurrentIndex())
+	return fmt.Sprintf("%s.%d.part", r.SessionId, r.currentIndex)
 }
 
 func (r *ReplayRecorder) GetPartFilenameByIndex(index int) string {
@@ -219,20 +206,24 @@ type PartMeta struct {
 }
 
 const (
-	PartSuffix     = ".part"
-	MetaSuffix     = ".meta"
-	replayDirPerm  = 0o750
-	replayFilePerm = 0o600
+	PartSuffix = ".part"
+	MetaSuffix = ".meta"
 )
 
 func (r *ReplayRecorder) recordReplay(ctx context.Context, wg *sync.WaitGroup, partIndex int) {
 	defer wg.Done()
+	if ctx.Err() != nil {
+		return
+	}
 	joinTunnel, err1 := guacd.NewTunnel(r.guacdAddr, r.conf, r.info)
 	if err1 != nil {
 		logger.Errorf("Join replay tunnel %s failed: %v", r.SessionId, err1)
 		return
 	}
 	defer joinTunnel.Close()
+	if ctx.Err() != nil {
+		return
+	}
 	partFilename := r.GetPartFilenameByIndex(partIndex)
 	partMetaFilename := partFilename + MetaSuffix
 	partFilePath := filepath.Join(r.RootPath, partFilename)
@@ -246,6 +237,9 @@ func (r *ReplayRecorder) recordReplay(ctx context.Context, wg *sync.WaitGroup, p
 		MaxSize:      r.MaxSize,
 		currentIndex: partIndex,
 		ExitSignal: func() {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case r.newPartChan <- struct{}{}:
 			case <-ctx.Done():
@@ -283,7 +277,7 @@ func (p *PartRecorder) String() string {
 }
 
 func (p *PartRecorder) Start(ctx context.Context, joinTunnel *guacd.Tunnel) {
-	fd, err := os.OpenFile(p.PartFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, replayFilePerm)
+	fd, err := os.Create(p.PartFilePath)
 	if err != nil {
 		logger.Errorf("PartRecorder create replay file %s failed: %v", p.PartFilePath, err)
 		return
@@ -327,13 +321,18 @@ func (p *PartRecorder) Start(ctx context.Context, joinTunnel *guacd.Tunnel) {
 		switch inst.Opcode {
 		case guacd.InstructionClientSync:
 			_ = joinTunnel.WriteInstructionAndFlush(inst)
-			if len(inst.Args) > 0 {
-				if syncTime, err3 := strconv.ParseInt(inst.Args[0], 10, 64); err3 == nil {
-					p.EndTime = syncTime
-					if p.StartTime == 0 {
-						p.StartTime = syncTime
-					}
-				}
+			if len(inst.Args) == 0 {
+				logger.Warnf("PartRecorder(%s) ignore sync instruction without timestamp", p)
+				continue
+			}
+			syncTime, err3 := strconv.ParseInt(inst.Args[0], 10, 64)
+			if err3 != nil {
+				logger.Warnf("PartRecorder(%s) ignore sync instruction with invalid timestamp %q: %v", p, inst.Args[0], err3)
+				continue
+			}
+			p.EndTime = syncTime
+			if p.StartTime == 0 {
+				p.StartTime = syncTime
 			}
 		case guacd.InstructionClientNop:
 			logger.Debugf("PartRecorder(%s) receive nop", p)
@@ -374,7 +373,7 @@ func (p *PartRecorder) WritePartMeta(size int) {
 		logger.Errorf("Marshal replay meta file %s failed: %v", p.MetaFilename, err)
 		return
 	}
-	if err := os.WriteFile(p.MetaFilePath, metaBuf, replayFilePerm); err != nil {
+	if err = os.WriteFile(p.MetaFilePath, metaBuf, os.ModePerm); err != nil {
 		logger.Errorf("Write replay meta file %s failed: %v", p.MetaFilename, err)
 	}
 }
