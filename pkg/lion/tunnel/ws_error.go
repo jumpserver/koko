@@ -45,6 +45,10 @@ func connectionError(err error, fallback JMSGuacamoleError) JMSGuacamoleError {
 // Only SVNC forwards carry a diagnostic identifier. Keep the native status
 // for older clients and never send the underlying SSH error to the browser.
 func svncConnectionError(err error) JMSGuacamoleError {
+	var decision gateway.ConfirmationError
+	if errors.As(err, &decision) {
+		return NewJMSGuacamoleError(520, string(decision))
+	}
 	var rejected *ssh.OpenChannelError
 	var network *net.OpError
 	errors.As(err, &network)

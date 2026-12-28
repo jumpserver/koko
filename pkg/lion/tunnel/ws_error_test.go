@@ -32,6 +32,7 @@ func TestSVNCForwardErrors(t *testing.T) {
 		{fmt.Errorf("%w: %w", gateway.ErrSVNCGateway, gateway.ErrSVNCAuth), "SVNC-1003"},
 		{gateway.ErrSVNCHandshake, "SVNC-1004"},
 		{gateway.ErrSVNCAuth, "SVNC-2001"},
+		{gateway.ConfirmationError("SVNC-5001"), "SVNC-5001"},
 		{gateway.ErrSVNCHostKey, "SVNC-2002"},
 		{gateway.ErrSVNCDesktop, "SVNC-3001"},
 		{fmt.Errorf("%w: %w", gateway.ErrSVNCDesktop, gateway.ErrSVNCLogin), "SVNC-3002"},

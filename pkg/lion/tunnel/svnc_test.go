@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,16 @@ func listenLoopback(t *testing.T) net.Listener {
 }
 
 func TestSVNCDesktopAndFiles(t *testing.T) {
+	testSVNCDesktopAndFiles(t, false)
+}
+
+func TestConfirmedSVNCDesktopAndFiles(t *testing.T) {
+	testSVNCDesktopAndFiles(t, true)
+}
+
+func testSVNCDesktopAndFiles(t *testing.T, confirmation bool) {
+	const fileTicket = "single-session-file-password"
+	var view atomic.Bool
 	_, identity, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +92,7 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 	}{{agent, desktop.Addr().String(), true}, {jump, agent.Addr().String(), false}, {desktopOnly, desktop.Addr().String(), false}} {
 		srv := &glider.Server{
 			PasswordHandler: func(c glider.Context, password string) error {
-				if server.listen != jump && c.User() == "vncuser" && password == "test-access-password-A" {
+				if server.listen != jump && c.User() == "vncuser" && (password == "test-access-password-A" || (confirmation && server.agent && password == fileTicket)) {
 					return nil
 				}
 				return errors.New("invalid access password")
@@ -103,6 +114,24 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 		}
 		if server.agent {
 			agentServer = srv
+			if confirmation {
+				srv.Version = "JumpVNC_confirm_30"
+				srv.RequestHandlers = map[string]glider.RequestHandler{
+					"svnc-confirm@jumpvnc": func(glider.Context, *glider.Server, *ssh.Request) (bool, []byte) {
+						if view.Load() {
+							return true, []byte("view")
+						}
+						return true, []byte("control")
+					},
+					"svnc-file-ticket@jumpvnc": func(glider.Context, *glider.Server, *ssh.Request) (bool, []byte) {
+						if view.Load() {
+							t.Error("view session requested file access")
+							return false, nil
+						}
+						return true, []byte(fileTicket)
+					},
+				}
+			}
 			srv.SubsystemHandlers = map[string]glider.SubsystemHandler{"sftp": func(s glider.Session) {
 				files := sftp.NewRequestServer(s, sftp.InMemHandler())
 				defer files.Close()
@@ -143,11 +172,29 @@ func TestSVNCDesktopAndFiles(t *testing.T) {
 				}
 				sess.Gateway.Account.Username = "test"
 			}
+			if confirmation {
+				view.Store(true)
+				limited := guacd.NewConfiguration()
+				closeView, err := forwardSVNC(t.Context(), &sess, &limited, "127.0.0.1:4822")
+				if err != nil {
+					t.Fatal(err)
+				}
+				closeView()
+				view.Store(false)
+				if limited.GetParameter(guacd.VNCReadOnly) != "true" || limited.GetParameter(guacd.DisableCopy) != "true" ||
+					limited.GetParameter(guacd.DisablePaste) != "true" || limited.GetParameter(guacd.EnableSftp) != "false" ||
+					limited.GetParameter(guacd.SftpPassword) != "" {
+					t.Fatal("screen-only session allowed input, clipboard or files")
+				}
+			}
 			stop, err := forwardSVNC(t.Context(), &sess, &conf, "127.0.0.1:4822")
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(stop)
+			if confirmation && conf.GetParameter(guacd.SftpPassword) != fileTicket {
+				t.Fatal("guacd did not receive the one-use password")
+			}
 			// Match the VNC and SFTP connection parameters actually passed to guacd.
 			addr := net.JoinHostPort(conf.GetParameter(guacd.Hostname), conf.GetParameter(guacd.Port))
 			c, err := net.DialTimeout("tcp", addr, time.Second)
