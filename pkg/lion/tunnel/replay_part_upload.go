@@ -118,7 +118,7 @@ func GetMaxModTime(parts []os.DirEntry) time.Time {
 func (p *PartUploader) Start() {
 	/*
 		1、创建 upload 目录
-		2、将所有的 part 文件压缩成gz文件，并移动到 upload 目录
+		2、将通过预检的 part 文件压缩到 upload 目录
 		3、生成新的 meta 文件
 		4、上传
 	*/
@@ -150,12 +150,11 @@ func (p *PartUploader) Start() {
 		logger.Errorf("PartUploader %s create upload dir error: %v", p.SessionId, err)
 		return
 	}
-	// 2、将所有的 part 文件压缩移动到 upload 目录
-	for i := range p.partFiles {
+	// 2、仅压缩清单中的分片，保留原始文件列表供补传时计算会话结束时间。
+	for i, meta := range partMetas {
 		partFile := p.partFiles[i]
 		partFilePath := filepath.Join(p.RootPath, partFile.Name())
-		partGzFilename := partFile.Name() + ".gz"
-		uploadFilePath := filepath.Join(uploadPath, partGzFilename)
+		uploadFilePath := filepath.Join(uploadPath, meta.Name)
 
 		if err := common.CompressToGzipFile(partFilePath, uploadFilePath); err != nil {
 			logger.Errorf("PartUploader %s compress part file %s error: %v", p.SessionId, partFile.Name(), err)
@@ -224,6 +223,10 @@ func (p *PartUploader) preCheckPartFiles() ([]PartFileMeta, error) {
 		partFilePath := filepath.Join(p.RootPath, partFile.Name())
 		scan, err := scanPartReplay(partFilePath)
 		if err != nil {
+			if i == lastPart && i > 0 && errors.Is(err, errEmptyReplayPart) {
+				logger.Infof("PartUploader %s skipping empty tail part %s", p.SessionId, partFile.Name())
+				break
+			}
 			if i != lastPart || !errors.Is(err, io.ErrUnexpectedEOF) || scan.lastSyncOffset == 0 {
 				return nil, fmt.Errorf("part %s is invalid: %w", partFile.Name(), err)
 			}
@@ -243,7 +246,7 @@ func (p *PartUploader) preCheckPartFiles() ([]PartFileMeta, error) {
 		})
 	}
 
-	for i := range p.partFiles {
+	for i := range partMetas {
 		metaBuf, err := json.Marshal(partMetas[i].PartMeta)
 		if err != nil {
 			return nil, fmt.Errorf("marshal part %s meta: %w", p.partFiles[i].Name(), err)
@@ -386,6 +389,8 @@ func LoadPartReplayTime(partFile string) (startTime int64, endTime int64, err er
 	return scan.meta.StartTime, scan.meta.EndTime, err
 }
 
+var errEmptyReplayPart = errors.New("replay part is empty or contains only disconnect")
+
 type partReplayScan struct {
 	meta           PartMeta
 	lastSyncOffset int64
@@ -418,6 +423,7 @@ func scanPartReplay(partFile string) (partReplayScan, error) {
 	source := &countingReader{reader: fd}
 	reader := bufio.NewReader(source)
 	decoder := guacd.NewInstructionDecoder(reader)
+	hasContent := false
 	hasSync := false
 	for {
 		inst, err1 := decoder.ReadInstruction()
@@ -427,6 +433,10 @@ func scanPartReplay(partFile string) (partReplayScan, error) {
 			}
 			return scan, err1
 		}
+		if inst.Opcode == guacd.InstructionClientDisconnect && len(inst.Args) == 0 {
+			continue
+		}
+		hasContent = true
 		if inst.Opcode != guacd.InstructionClientSync {
 			continue
 		}
@@ -443,6 +453,9 @@ func scanPartReplay(partFile string) (partReplayScan, error) {
 		}
 		scan.meta.EndTime = syncMill
 		scan.lastSyncOffset = source.bytesRead - int64(reader.Buffered())
+	}
+	if !hasContent {
+		return scan, errEmptyReplayPart
 	}
 	if !hasSync {
 		return scan, errors.New("replay part has no valid sync instruction")
