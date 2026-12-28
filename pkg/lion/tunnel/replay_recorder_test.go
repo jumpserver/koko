@@ -634,6 +634,41 @@ func TestReplayRecorderCleanFailedPartFileReplayPreservesValidShortTailPart(t *t
 	}
 }
 
+func TestPartUploaderSkipsOnlyEmptyTail(t *testing.T) {
+	const valid = "4.sync,4.1000;"
+	for _, tc := range []struct {
+		name    string
+		parts   []string
+		wantErr bool
+	}{
+		{"empty tail", []string{valid, ""}, false},
+		{"disconnect only", []string{valid, "10.disconnect;"}, false},
+		{"only part", []string{"10.disconnect;"}, true},
+		{"empty middle", []string{valid, "", valid}, true},
+		{"data without sync", []string{valid, "4.size,1.0,3.800,3.600;10.disconnect;"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uploader := PartUploader{RootPath: t.TempDir(), SessionId: "sess"}
+			for i, content := range tc.parts {
+				path := filepath.Join(uploader.RootPath, fmt.Sprintf("sess.%d.part", i))
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := uploader.CollectionPartFiles(); err != nil {
+				t.Fatal(err)
+			}
+			metas, err := uploader.preCheckPartFiles()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("preCheckPartFiles() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err == nil && (len(metas) != 1 || metas[0].Name != "sess.0.part.gz") {
+				t.Fatalf("unexpected upload manifest: %+v", metas)
+			}
+		})
+	}
+}
+
 func TestReplayRecorderNullStorageAndNilConfigGuards(t *testing.T) {
 	workDir := t.TempDir()
 	t.Chdir(workDir)
