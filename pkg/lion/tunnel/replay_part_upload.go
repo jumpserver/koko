@@ -89,8 +89,12 @@ func (p *PartUploader) preCheckSessionMeta() error {
 			return err1
 		}
 		// write meta file
-		metaBuf, _ = json.Marshal(p.replayMeta)
-		if err1 := os.WriteFile(metaPath, metaBuf, os.ModePerm); err1 != nil {
+		metaBuf, err1 := json.Marshal(p.replayMeta)
+		if err1 != nil {
+			logger.Errorf("PartUploader %s marshal meta file error: %v", p.SessionId, err1)
+			return err1
+		}
+		if err1 := os.WriteFile(metaPath, metaBuf, replayFilePerm); err1 != nil {
 			logger.Errorf("PartUploader %s write meta file error: %v", p.SessionId, err1)
 		}
 	}
@@ -146,7 +150,7 @@ func (p *PartUploader) Start() {
 		logger.Errorf("PartUploader %s clean upload dir error: %v", p.SessionId, err)
 		return
 	}
-	if err := os.MkdirAll(uploadPath, os.ModePerm); err != nil {
+	if err := os.MkdirAll(uploadPath, replayDirPerm); err != nil {
 		logger.Errorf("PartUploader %s create upload dir error: %v", p.SessionId, err)
 		return
 	}
@@ -164,8 +168,12 @@ func (p *PartUploader) Start() {
 	}
 	// 3、生成新的 meta 文件
 	// upload 写入 replayMeta json
-	replayMetaBuf, _ := json.Marshal(p.replayMeta)
-	if err := os.WriteFile(filepath.Join(uploadPath, p.SessionId+".replay.json"), replayMetaBuf, os.ModePerm); err != nil {
+	replayMetaBuf, err := json.Marshal(p.replayMeta)
+	if err != nil {
+		logger.Errorf("PartUploader %s marshal replay meta file error: %v", p.SessionId, err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(uploadPath, p.SessionId+".replay.json"), replayMetaBuf, replayFilePerm); err != nil {
 		logger.Errorf("PartUploader %s write replay meta file error: %v", p.SessionId, err)
 		return
 	}
@@ -249,7 +257,7 @@ func (p *PartUploader) preCheckPartFiles() ([]PartFileMeta, error) {
 			return nil, fmt.Errorf("marshal part %s meta: %w", p.partFiles[i].Name(), err)
 		}
 		metaPath := filepath.Join(p.RootPath, p.partFiles[i].Name()+MetaSuffix)
-		if err = os.WriteFile(metaPath, metaBuf, os.ModePerm); err != nil {
+		if err = os.WriteFile(metaPath, metaBuf, replayFilePerm); err != nil {
 			return nil, fmt.Errorf("write part %s meta: %w", p.partFiles[i].Name(), err)
 		}
 	}
