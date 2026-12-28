@@ -635,3 +635,99 @@ func TestFTPFileRecorderSameIDConcurrentLifecycleIsRaceFree(t *testing.T) {
 		t.Fatalf("expected no orphaned local FTP files after concurrent lifecycle, got %v", leftover)
 	}
 }
+
+func TestFTPFileRecorderChunkedRecordAllowsOverlappingChunksWithinLimit(t *testing.T) {
+	withTempFTPFolder(t)
+	primary := &stubProxyFTPStorage{typeName: "s3"}
+	// Limit is 100 bytes; writing two overlapping 60-byte chunks sums to 120 bytes
+	// while the actual file size on disk remains 60 bytes (< 100).
+	recorder := NewFTPFileRecord(nil, primary, 100)
+	ftpLog := &model.FTPLog{
+		ID:        "overlap-chunk-ok",
+		DateStart: sdkcommon.NewUTCTime(time.Now()),
+	}
+	chunk := bytes.Repeat([]byte("a"), 60)
+	if err := recorder.ChunkedRecord(ftpLog, bytes.NewReader(chunk), 0, int64(len(chunk))); err != nil {
+		t.Fatalf("first ChunkedRecord failed: %v", err)
+	}
+	if err := recorder.ChunkedRecord(ftpLog, bytes.NewReader(chunk), 0, int64(len(chunk))); err != nil {
+		t.Fatalf("overlapping ChunkedRecord failed: %v", err)
+	}
+
+	recorder.UploadFile(0, ftpLog.ID)
+	if primary.uploads.Load() != 1 {
+		t.Fatalf("expected overlapping valid file to be uploaded once, got %d uploads", primary.uploads.Load())
+	}
+}
+
+type blockingReaderAt struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingReaderAt) ReadAt(p []byte, _ int64) (int, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return len(p), nil
+}
+
+func TestFTPFileRecorderSlowReadDiscardDoesNotBlockOtherFiles(t *testing.T) {
+	withTempFTPFolder(t)
+	primary := &stubProxyFTPStorage{typeName: "s3"}
+	recorder := NewFTPFileRecord(nil, primary, 1024*1024)
+
+	slowLog := &model.FTPLog{
+		ID:        "slow-chunk-file",
+		DateStart: sdkcommon.NewUTCTime(time.Now()),
+	}
+	reader := &blockingReaderAt{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	chunkDone := make(chan error, 1)
+	go func() {
+		chunkDone <- recorder.ChunkedRecord(slowLog, reader, 0, 16)
+	}()
+
+	select {
+	case <-reader.entered:
+	case <-time.After(2 * time.Second):
+		close(reader.release)
+		t.Fatal("ChunkedRecord did not reach slow ReadAt")
+	}
+
+	// Discarding the slow file must return immediately without blocking on ReadAt.
+	discardDone := make(chan struct{})
+	go func() {
+		defer close(discardDone)
+		recorder.DiscardFTPFile(slowLog.ID)
+	}()
+	select {
+	case <-discardDone:
+	case <-time.After(1 * time.Second):
+		close(reader.release)
+		t.Fatal("DiscardFTPFile blocked on slow ChunkedRecord ReadAt")
+	}
+
+	// Concurrent operations on other files must not be stalled.
+	otherLog := &model.FTPLog{
+		ID:        "other-fast-file",
+		DateStart: sdkcommon.NewUTCTime(time.Now()),
+	}
+	if err := recorder.Record(otherLog, strings.NewReader("fast-payload")); err != nil {
+		close(reader.release)
+		t.Fatalf("Record(otherLog) failed while slow file was in flight: %v", err)
+	}
+	waitForFTPMapRemoval(t, recorder, otherLog.ID)
+
+	close(reader.release)
+	select {
+	case err := <-chunkDone:
+		if err != nil {
+			t.Fatalf("slow ChunkedRecord returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow ChunkedRecord did not exit after release")
+	}
+}

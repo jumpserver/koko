@@ -1,16 +1,15 @@
 package proxy
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -76,7 +75,10 @@ func handleTestSSHChannel(newChan gossh.NewChannel) {
 
 func handleTestSSHConn(c net.Conn, sshCfg *gossh.ServerConfig, connClosed chan<- struct{}) {
 	defer func() {
-		connClosed <- struct{}{}
+		select {
+		case connClosed <- struct{}{}:
+		default:
+		}
 	}()
 	serverConn, chans, reqs, handshakeErr := gossh.NewServerConn(c, sshCfg)
 	if handshakeErr != nil {
@@ -120,7 +122,13 @@ func startTestSSHGateway(t *testing.T, username, password string) *testSSHGatewa
 	}
 
 	connClosed := make(chan struct{}, 4)
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		connsMu  sync.Mutex
+		conns    = make(map[net.Conn]struct{})
+		closed   bool
+		stopOnce sync.Once
+	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -129,23 +137,48 @@ func startTestSSHGateway(t *testing.T, username, password string) *testSSHGatewa
 			if acceptErr != nil {
 				return
 			}
+			connsMu.Lock()
+			if closed {
+				connsMu.Unlock()
+				_ = rawConn.Close()
+				return
+			}
+			conns[rawConn] = struct{}{}
+			connsMu.Unlock()
+
 			wg.Add(1)
 			go func(c net.Conn) {
-				defer wg.Done()
+				defer func() {
+					connsMu.Lock()
+					delete(conns, c)
+					connsMu.Unlock()
+					_ = c.Close()
+					wg.Done()
+				}()
 				handleTestSSHConn(c, sshCfg, connClosed)
 			}(rawConn)
 		}
 	}()
 
 	tcpAddr := ln.Addr().(*net.TCPAddr)
+	closeFn := func() {
+		stopOnce.Do(func() {
+			_ = ln.Close()
+			connsMu.Lock()
+			closed = true
+			for c := range conns {
+				_ = c.Close()
+			}
+			connsMu.Unlock()
+			wg.Wait()
+		})
+	}
+	t.Cleanup(closeFn)
 	return &testSSHGateway{
 		addr:       tcpAddr.IP.String(),
 		port:       tcpAddr.Port,
 		connClosed: connClosed,
-		closeFn: func() {
-			_ = ln.Close()
-			wg.Wait()
-		},
+		closeFn:    closeFn,
 	}
 }
 
@@ -166,9 +199,47 @@ func (g *testSSHGateway) modelGateway(username, password string) *model.Gateway 
 	}
 }
 
+const (
+	testK8sSARPath   = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+	testK8sGoodToken = "good-token"
+	testK8sDefaultNS = "default"
+)
+
+func writeK8sJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func newSARAllowedResponse() map[string]any {
+	return map[string]any{
+		"kind":       "SelfSubjectAccessReview",
+		"apiVersion": "authorization.k8s.io/v1",
+		"status":     map[string]any{"allowed": true},
+	}
+}
+
+func newK8sPodList(items ...map[string]any) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PodList",
+		"items":      items,
+	}
+}
+
+func newK8sPodItem(namespace, name string, containers ...string) map[string]any {
+	specs := make([]map[string]any, 0, len(containers))
+	for _, c := range containers {
+		specs = append(specs, map[string]any{"name": c})
+	}
+	return map[string]any{
+		"metadata": map[string]any{"name": name, "namespace": namespace},
+		"spec":     map[string]any{"containers": specs},
+	}
+}
+
 func TestKubernetesClientInitClientStopsGatewayOnTokenValidationFailure(t *testing.T) {
 	gw := startTestSSHGateway(t, "gwuser", "gwpass")
-	defer gw.closeFn()
 
 	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -176,15 +247,15 @@ func TestKubernetesClientInitClientStopsGatewayOnTokenValidationFailure(t *testi
 	defer k8sServer.Close()
 
 	kc := &KubernetesClient{}
-	err := kc.InitClient(k8sServer.URL, "default", "bad-token", gw.modelGateway("gwuser", "gwpass"))
+	err := kc.InitClient(k8sServer.URL, testK8sDefaultNS, "bad-token", gw.modelGateway("gwuser", "gwpass"))
 	if !errors.Is(err, srvconn.ErrValidToken) {
 		t.Fatalf("expected ErrValidToken, got: %v", err)
 	}
 	if kc.gateway != nil {
 		t.Fatal("expected kc.gateway to be cleared after InitClient failure")
 	}
-	if kc.configName != "" {
-		t.Fatalf("expected kc.configName to remain empty on failure, got %q", kc.configName)
+	if kc.clientset != nil {
+		t.Fatal("expected kc.clientset to remain nil on failure")
 	}
 
 	select {
@@ -194,35 +265,42 @@ func TestKubernetesClientInitClientStopsGatewayOnTokenValidationFailure(t *testi
 	}
 }
 
-func TestKubernetesClientInitAndCloseCleanup(t *testing.T) {
+func TestKubernetesClientInitGetTreeDataAndCloseCleanup(t *testing.T) {
 	gw := startTestSSHGateway(t, "gwuser", "gwpass")
-	defer gw.closeFn()
 
-	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":true}}`))
+	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case testK8sSARPath:
+			writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+		case "/api/v1/namespaces/default/pods":
+			writeK8sJSON(w, http.StatusOK, newK8sPodList(newK8sPodItem(testK8sDefaultNS, "web-0", "nginx")))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer k8sServer.Close()
 
-	kc, err := NewKubernetesClient(k8sServer.URL, "default", "good-token", gw.modelGateway("gwuser", "gwpass"))
+	kc, err := NewKubernetesClient(k8sServer.URL, testK8sDefaultNS, testK8sGoodToken, gw.modelGateway("gwuser", "gwpass"))
 	if err != nil {
 		t.Fatalf("expected NewKubernetesClient to succeed, got: %v", err)
 	}
-	cfgPath := kc.configName
-	if cfgPath == "" {
-		t.Fatal("expected non-empty kubeconfig temp file path")
+
+	treeJSON, err := kc.GetTreeData()
+	if err != nil {
+		t.Fatalf("GetTreeData() error = %v", err)
 	}
-	if _, err := os.Stat(cfgPath); err != nil {
-		t.Fatalf("expected kubeconfig temp file to exist: %v", err)
+	var tree map[string]Namespace
+	if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
+		t.Fatalf("unmarshal tree json: %v", err)
+	}
+	ns, ok := tree[testK8sDefaultNS]
+	if !ok || len(ns.Pods) != 1 || ns.Pods[0].Name != "web-0" || len(ns.Pods[0].Containers) != 1 || ns.Pods[0].Containers[0].Name != "nginx" {
+		t.Fatalf("unexpected tree = %+v", tree)
 	}
 
 	kc.Close()
-	if kc.configName != "" || kc.gateway != nil {
-		t.Fatalf("expected Close to clear configName and gateway, got configName=%q gateway=%v", kc.configName, kc.gateway)
-	}
-	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
-		t.Fatalf("expected kubeconfig temp file to be removed, stat err=%v", err)
+	if kc.clientset != nil || kc.gateway != nil {
+		t.Fatalf("expected Close to clear clientset and gateway, got clientset=%v gateway=%v", kc.clientset, kc.gateway)
 	}
 	select {
 	case <-gw.connClosed:
@@ -230,61 +308,150 @@ func TestKubernetesClientInitAndCloseCleanup(t *testing.T) {
 		t.Fatal("gateway SSH connection was not closed on KubernetesClient.Close()")
 	}
 
-	// Second Close must be a safe no-op.
+	// Second Close must be a safe no-op and subsequent GetTreeData must fail.
 	kc.Close()
+	if _, err := kc.GetTreeData(); err == nil {
+		t.Fatal("expected GetTreeData after Close to return an error")
+	}
 }
 
-func TestKubernetesClientReinitReplacesPriorResourcesAndFailsAtomically(t *testing.T) {
-	gw1 := startTestSSHGateway(t, "gwuser", "gwpass")
-	defer gw1.closeFn()
-	gw2 := startTestSSHGateway(t, "gwuser", "gwpass")
-	defer gw2.closeFn()
+func TestKubernetesClientGetTreeDataNamespaceResolutionAndFallback(t *testing.T) {
+	t.Run("lists cluster namespaces and all-namespaces pods", func(t *testing.T) {
+		k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case testK8sSARPath:
+				writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+			case "/api/v1/namespaces":
+				writeK8sJSON(w, http.StatusOK, map[string]any{
+					"apiVersion": "v1",
+					"kind":       "NamespaceList",
+					"items": []map[string]any{
+						{"metadata": map[string]any{"name": "app"}},
+						{"metadata": map[string]any{"name": "empty-ns"}},
+					},
+				})
+			case "/api/v1/pods":
+				writeK8sJSON(w, http.StatusOK, newK8sPodList(newK8sPodItem("app", "api-1", "server", "sidecar")))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer k8sServer.Close()
+
+		kc, err := NewKubernetesClient(k8sServer.URL, "", testK8sGoodToken, nil)
+		if err != nil {
+			t.Fatalf("NewKubernetesClient failed: %v", err)
+		}
+		defer kc.Close()
+
+		treeJSON, err := kc.GetTreeData()
+		if err != nil {
+			t.Fatalf("GetTreeData() error = %v", err)
+		}
+		var tree map[string]Namespace
+		if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
+			t.Fatalf("unmarshal tree: %v", err)
+		}
+		if len(tree) != 2 || len(tree["app"].Pods) != 1 || len(tree["app"].Pods[0].Containers) != 2 {
+			t.Fatalf("unexpected cluster tree: %+v", tree)
+		}
+		if _, ok := tree["empty-ns"]; !ok {
+			t.Fatalf("expected empty-ns to be present in tree: %+v", tree)
+		}
+	})
+
+	t.Run("falls back to SA JWT namespace when namespace list is forbidden", func(t *testing.T) {
+		k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case testK8sSARPath:
+				writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+			case "/api/v1/namespaces":
+				w.WriteHeader(http.StatusForbidden)
+			case "/api/v1/namespaces/team-a/pods":
+				writeK8sJSON(w, http.StatusOK, newK8sPodList(newK8sPodItem("team-a", "worker-0", "main")))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer k8sServer.Close()
+
+		saPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"kubernetes.io/serviceaccount/namespace":"team-a"}`))
+		kc, err := NewKubernetesClient(k8sServer.URL, "", "hdr."+saPayload+".sig", nil)
+		if err != nil {
+			t.Fatalf("NewKubernetesClient failed: %v", err)
+		}
+		defer kc.Close()
+
+		treeJSON, err := kc.GetTreeData()
+		if err != nil {
+			t.Fatalf("GetTreeData() error = %v", err)
+		}
+		var tree map[string]Namespace
+		if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
+			t.Fatalf("unmarshal tree: %v", err)
+		}
+		if len(tree) != 1 || len(tree["team-a"].Pods) != 1 || tree["team-a"].Pods[0].Name != "worker-0" {
+			t.Fatalf("unexpected SA fallback tree: %+v", tree)
+		}
+	})
+}
+
+func TestKubernetesClientCloseCancelsInFlightGetTreeData(t *testing.T) {
+	listEntered := make(chan struct{})
+	release := make(chan struct{})
+	var (
+		enterOnce   sync.Once
+		releaseOnce sync.Once
+	)
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
 
 	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Header.Get("Authorization") != "Bearer good-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
+		switch r.URL.Path {
+		case testK8sSARPath:
+			writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+		case "/api/v1/namespaces":
+			enterOnce.Do(func() { close(listEntered) })
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":true}}`))
 	}))
-	defer k8sServer.Close()
+	t.Cleanup(func() {
+		unblock()
+		k8sServer.Close()
+	})
 
-	kc, err := NewKubernetesClient(k8sServer.URL, "default", "good-token", gw1.modelGateway("gwuser", "gwpass"))
+	kc, err := NewKubernetesClient(k8sServer.URL, "", testK8sGoodToken, nil)
 	if err != nil {
-		t.Fatalf("first NewKubernetesClient failed: %v", err)
-	}
-	defer kc.Close()
-
-	firstCfg := kc.configName
-	// Failed re-init must stop gw2 and leave first config intact.
-	if err := kc.InitClient(k8sServer.URL, "default", "bad-token", gw2.modelGateway("gwuser", "gwpass")); !errors.Is(err, srvconn.ErrValidToken) {
-		t.Fatalf("expected ErrValidToken on failed re-init, got: %v", err)
-	}
-	select {
-	case <-gw2.connClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("failed re-init gateway was not closed")
-	}
-	if kc.configName != firstCfg {
-		t.Fatalf("failed re-init mutated active configName from %q to %q", firstCfg, kc.configName)
+		t.Fatalf("NewKubernetesClient failed: %v", err)
 	}
 
-	// Successful re-init must replace and clean up first config and gw1.
-	if err := kc.InitClient(k8sServer.URL, "default", "good-token", gw2.modelGateway("gwuser", "gwpass")); err != nil {
-		t.Fatalf("second InitClient failed: %v", err)
-	}
-	if kc.configName == firstCfg {
-		t.Fatal("expected second InitClient to install a new kubeconfig file")
-	}
-	if _, err := os.Stat(firstCfg); !os.IsNotExist(err) {
-		t.Fatalf("expected previous kubeconfig %q to be removed, stat err=%v", firstCfg, err)
-	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, treeErr := kc.GetTreeData()
+		errCh <- treeErr
+	}()
+
 	select {
-	case <-gw1.connClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("previous gateway was not closed after re-init")
+	case <-listEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("GetTreeData did not reach namespace list request")
+	}
+
+	kc.Close()
+
+	select {
+	case treeErr := <-errCh:
+		if treeErr == nil {
+			t.Fatal("expected GetTreeData to return cancellation error after Close()")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("GetTreeData did not cancel promptly after Close()")
 	}
 }
 
@@ -293,14 +460,16 @@ func TestKubernetesClientConcurrentCloseAndDomainGatewayNilStopAreSafe(t *testin
 	(&domainGateway{}).Stop()
 	(&domainGateway{selectedGateway: &model.Gateway{Name: "unstarted"}}).Stop()
 
-	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":true}}`))
+	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == testK8sSARPath {
+			writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+			return
+		}
+		writeK8sJSON(w, http.StatusOK, newK8sPodList())
 	}))
 	defer k8sServer.Close()
 
-	kc, err := NewKubernetesClient(k8sServer.URL, "default", "good-token", nil)
+	kc, err := NewKubernetesClient(k8sServer.URL, testK8sDefaultNS, testK8sGoodToken, nil)
 	if err != nil {
 		t.Fatalf("NewKubernetesClient failed: %v", err)
 	}
@@ -325,50 +494,6 @@ func TestKubernetesClientConcurrentCloseAndDomainGatewayNilStopAreSafe(t *testin
 	}
 }
 
-func TestKubernetesClientCloseDuringInFlightInitCleansUpGatewayAndConfig(t *testing.T) {
-	gw := startTestSSHGateway(t, "gwuser", "gwpass")
-	defer gw.closeFn()
-
-	reached := make(chan struct{})
-	release := make(chan struct{})
-	var reachOnce sync.Once
-	k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		reachOnce.Do(func() { close(reached) })
-		<-release
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":true}}`))
-	}))
-	defer k8sServer.Close()
-
-	kc := &KubernetesClient{}
-	initErrCh := make(chan error, 1)
-	go func() {
-		initErrCh <- kc.InitClient(k8sServer.URL, "default", "good-token", gw.modelGateway("gwuser", "gwpass"))
-	}()
-
-	select {
-	case <-reached:
-	case <-time.After(3 * time.Second):
-		t.Fatal("InitClient did not reach token check in time")
-	}
-
-	kc.Close()
-	close(release)
-
-	if err := <-initErrCh; err == nil {
-		t.Fatal("expected InitClient to fail when Close ran concurrently")
-	}
-	if kc.configName != "" || kc.gateway != nil {
-		t.Fatalf("expected closed client to have empty configName and nil gateway, got configName=%q gateway=%v", kc.configName, kc.gateway)
-	}
-	select {
-	case <-gw.connClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("gateway SSH connection was not closed after concurrent Close during InitClient")
-	}
-}
-
 func TestExtractNamespaceFromSATokenTrimsWhitespace(t *testing.T) {
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"kubernetes.io/serviceaccount/namespace":"  prod-ns \n"}`))
 	ns, err := extractNamespaceFromSAToken("hdr." + payload + ".sig")
@@ -377,37 +502,5 @@ func TestExtractNamespaceFromSATokenTrimsWhitespace(t *testing.T) {
 	}
 	if ns != "prod-ns" {
 		t.Fatalf("expected trimmed namespace %q, got %q", "prod-ns", ns)
-	}
-}
-
-func TestNewKubectlCommandSelectsTrustedPath(t *testing.T) {
-	origCheck := isExecutableFile
-	t.Cleanup(func() { isExecutableFile = origCheck })
-
-	isExecutableFile = func(path string) bool {
-		return path == "/usr/local/bin/kubectl"
-	}
-	cmd, err := newKubectlCommand(context.Background(), "version")
-	if err != nil {
-		t.Fatalf("newKubectlCommand failed: %v", err)
-	}
-	if cmd.Path != "/usr/local/bin/kubectl" {
-		t.Fatalf("expected /usr/local/bin/kubectl, got %q", cmd.Path)
-	}
-
-	isExecutableFile = func(string) bool { return false }
-	if _, err := newKubectlCommand(context.Background(), "version"); err == nil {
-		t.Fatal("expected error when kubectl is missing from trusted paths")
-	}
-
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable failed: %v", err)
-	}
-	if !origCheck(exePath) {
-		t.Fatalf("expected test executable %q to be detected as executable", exePath)
-	}
-	if origCheck(t.TempDir()) {
-		t.Fatal("expected directory not to be detected as executable")
 	}
 }

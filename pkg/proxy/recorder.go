@@ -562,7 +562,7 @@ func (r *FTPFileRecorder) CreateFTPFileInfo(logData *model.FTPLog) (info *FTPFil
 		return nil, err
 	}
 	defer root.Close()
-	fd, err := root.OpenFile(logData.ID, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	fd, err := root.OpenFile(logData.ID, os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
 		logger.Errorf("Create FTP file %s error: %s\n", absFilePath, err)
 		return nil, err
@@ -711,23 +711,29 @@ func (r *FTPFileRecorder) activeChunkLimit(info *FTPFileInfo) (int64, bool) {
 	return min(r.MaxFileSize, info.maxWrittenSize), true
 }
 
-func (f *FTPFileInfo) writeChunkedLocked(id string, readerAt io.ReaderAt, offset, totalSize int64) (string, error) {
-	if f.discarded || f.uploading || f.closed || f.fd == nil {
-		return "", nil
+type ftpInfoReaderAt struct {
+	info   *FTPFileInfo
+	reader io.ReaderAt
+}
+
+func (r ftpInfoReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.info.isWriteStopped() {
+		return 0, io.EOF
 	}
-	if f.isExceedWrittenSize() || exceedsChunkLimit(offset, totalSize, f.maxWrittenSize) ||
-		(totalSize > 0 && f.writtenBytes >= f.maxWrittenSize-totalSize) {
-		logger.Errorf(ftpExceedMaxLimitMsg, id)
-		f.discarded = true
-		_ = f.closeLocked()
-		return f.absFilePath, nil
+	return r.reader.ReadAt(p, off)
+}
+
+type ftpInfoWriterAt struct {
+	info *FTPFileInfo
+}
+
+func (w ftpInfoWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	w.info.mu.Lock()
+	defer w.info.mu.Unlock()
+	if w.info.discarded || w.info.uploading || w.info.closed || w.info.fd == nil {
+		return len(p), nil
 	}
-	if err := common.ChunkedFileTransfer(f.fd, readerAt, offset, totalSize); err != nil {
-		logger.Errorf("FTP file %s write err: %s", id, err)
-		return "", err
-	}
-	f.writtenBytes += totalSize
-	return "", nil
+	return w.info.fd.WriteAt(p, off)
 }
 
 func (r *FTPFileRecorder) ChunkedRecord(ftpLog *model.FTPLog, readerAt io.ReaderAt, offset, totalSize int64) (err error) {
@@ -755,13 +761,24 @@ func (r *FTPFileRecorder) ChunkedRecord(ftpLog *model.FTPLog, readerAt io.Reader
 		if err != nil {
 			return err
 		}
+		limit, active = r.activeChunkLimit(info)
+		if !active {
+			return nil
+		}
+		if exceedsChunkLimit(offset, totalSize, limit) {
+			logger.Errorf(ftpExceedMaxLimitMsg, ftpLog.ID)
+			r.markFTPFileDiscarded(ftpLog)
+			return nil
+		}
 	}
 
-	info.mu.Lock()
-	removePath, writeErr := info.writeChunkedLocked(ftpLog.ID, readerAt, offset, totalSize)
-	info.mu.Unlock()
-	removeIncompleteFTPFile(ftpLog.ID, removePath)
-	return writeErr
+	wrappedReader := ftpInfoReaderAt{info: info, reader: readerAt}
+	wrappedWriter := ftpInfoWriterAt{info: info}
+	if err = common.ChunkedFileTransfer(wrappedWriter, wrappedReader, offset, totalSize); err != nil {
+		logger.Errorf("FTP file %s write err: %s", ftpLog.ID, err)
+		return err
+	}
+	return nil
 }
 
 func (r *FTPFileRecorder) isNullStorage() bool {
@@ -902,7 +919,18 @@ func (f *FTPFileInfo) WriteChunk(p []byte) error {
 	return f.writeChunkLocked(p)
 }
 
-func (f *FTPFileInfo) writeReaderChunkLocked(data []byte) (stop bool, err error) {
+func (f *FTPFileInfo) isWriteStopped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.discarded || f.uploading || f.closed || f.fd == nil
+}
+
+func (f *FTPFileInfo) writeReaderChunk(data []byte) (stop bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.discarded || f.uploading || f.closed || f.fd == nil {
+		return true, nil
+	}
 	nw, ew := f.fd.Write(data)
 	if nw > 0 {
 		f.writtenBytes += int64(nw)
@@ -921,16 +949,17 @@ func (f *FTPFileInfo) writeReaderChunkLocked(data []byte) (stop bool, err error)
 }
 
 func (f *FTPFileInfo) WriteFromReader(r io.Reader) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.discarded || f.uploading || f.closed || f.fd == nil {
+	if f.isWriteStopped() {
 		return nil
 	}
 	buf := make([]byte, 32*1024)
 	for {
+		if f.isWriteStopped() {
+			return nil
+		}
 		nr, er := r.Read(buf)
 		if nr > 0 {
-			if stop, err := f.writeReaderChunkLocked(buf[:nr]); stop {
+			if stop, err := f.writeReaderChunk(buf[:nr]); stop {
 				return err
 			}
 		}
