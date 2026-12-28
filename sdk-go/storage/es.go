@@ -26,6 +26,8 @@ import (
 const (
 	defaultESProbeTimeout   = 10 * time.Second
 	defaultESRequestTimeout = 30 * time.Second
+	maxESProbeBodyBytes     = 1 << 20
+	maxESBulkRespBodyBytes  = 64 << 20
 )
 
 type ESCommandStorage struct {
@@ -63,7 +65,7 @@ func (es ESCommandStorage) normalizedHosts() ([]string, error) {
 		}
 		u, err := url.Parse(host)
 		if err != nil {
-			return nil, fmt.Errorf("invalid elasticsearch host: %w", err)
+			return nil, errors.New("invalid elasticsearch host")
 		}
 		if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return nil, fmt.Errorf("invalid elasticsearch host %q", u.Redacted())
@@ -77,11 +79,23 @@ func (es ESCommandStorage) normalizedHosts() ([]string, error) {
 }
 
 func (es ESCommandStorage) newHTTPTransport() *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: es.InsecureSkipVerify,
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
 	}
+	var tlsCfg *tls.Config
+	if transport.TLSClientConfig != nil {
+		tlsCfg = transport.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	if tlsCfg.MinVersion < tls.VersionTLS12 {
+		tlsCfg.MinVersion = tls.VersionTLS12
+	}
+	tlsCfg.InsecureSkipVerify = es.InsecureSkipVerify
+	transport.TLSClientConfig = tlsCfg
 	return transport
 }
 
@@ -93,7 +107,7 @@ func (es ESCommandStorage) BulkSave(commands []*model.Command) error {
 	if err != nil {
 		return err
 	}
-	if major == 6 || major == 7 {
+	if major > 0 && major < 8 {
 		return es.BulkSaveEs(commands)
 	}
 	// ES 8/9+ and restricted clusters without version access use typeless bulk.
@@ -244,13 +258,15 @@ func (es ESCommandStorage) handleResp(action string, status int, reader io.Reade
 		return service.ErrCommandUnconfirmed
 	}
 	var blk bulkResponse
-	if json.NewDecoder(reader).Decode(&blk) != nil || len(blk.Items) != len(commands) {
+	limited := io.LimitReader(reader, maxESBulkRespBodyBytes)
+	if json.NewDecoder(limited).Decode(&blk) != nil || len(blk.Items) != len(commands) {
 		return service.ErrCommandUnconfirmed
 	}
 	var result PartialBulkError
 	for i, d := range blk.Items {
 		item := d[action]
 		if item == nil {
+			logger.Warnf("ES bulk response item %d missing expected %q action", i, action)
 			continue
 		}
 		switch {
@@ -259,6 +275,8 @@ func (es ESCommandStorage) handleResp(action string, status int, reader io.Reade
 		case service.CommandWriteRejected(item.Status, nil):
 			logger.Errorf("ES command rejected (HTTP %d, %s)", item.Status, item.Error.Type)
 			result.Failed = append(result.Failed, commands[i])
+		default:
+			logger.Warnf("ES command write unconfirmed (HTTP %d, %s)", item.Status, item.Error.Type)
 		}
 	}
 	if result.Stored != len(commands) {
@@ -285,17 +303,10 @@ func parseESMajorVersion(version string) int {
 }
 
 func isESProbeTransientFailure(statusCode int) bool {
-	switch statusCode {
-	case http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+	if statusCode == http.StatusRequestTimeout || statusCode == http.StatusTooManyRequests {
 		return true
-	default:
-		return false
 	}
+	return statusCode >= http.StatusInternalServerError && statusCode != http.StatusNotImplemented
 }
 
 func (es ESCommandStorage) probeMajorVersion() (int, error) {
@@ -315,15 +326,20 @@ func (es ESCommandStorage) probeMajorVersion() (int, error) {
 		}
 		return 0, err
 	}
-	if resp == nil || resp.Body == nil {
+	if resp == nil {
 		return 0, nil
 	}
-	defer resp.Body.Close()
+	if resp.Body != nil {
+		defer resp.Body.Close()
+	}
 	if isESProbeTransientFailure(resp.StatusCode) {
 		return 0, fmt.Errorf("ES version probe rejected (HTTP %d)", resp.StatusCode)
 	}
+	if resp.Body == nil || resp.IsError() {
+		return 0, nil
+	}
 	var info InfoResponse
-	if resp.IsError() || json.NewDecoder(resp.Body).Decode(&info) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, maxESProbeBodyBytes)).Decode(&info) != nil {
 		return 0, nil
 	}
 	return parseESMajorVersion(info.Version.Number), nil

@@ -23,6 +23,15 @@ const (
 )
 
 func TestAzureReplayStorageUploadValidation(t *testing.T) {
+	built, err := buildAzureContainerURL(testAzureAccount, testAzureSuffix, testAzureContainer)
+	if err != nil {
+		t.Fatalf("buildAzureContainerURL() unexpected error = %v", err)
+	}
+	const wantURL = "https://acct.blob.core.windows.net/replays"
+	if built.String() != wantURL {
+		t.Fatalf("buildAzureContainerURL() = %q, want %q", built.String(), wantURL)
+	}
+
 	replayPath := filepath.Join(t.TempDir(), testAzureFileName)
 	if err := os.WriteFile(replayPath, []byte("replay"), 0o600); err != nil {
 		t.Fatalf("write test file: %v", err)
@@ -99,12 +108,20 @@ func TestAzureUploadFileToContainerSuccessAndError(t *testing.T) {
 
 	var statusCode atomic.Int32
 	statusCode.Store(http.StatusCreated)
-	var receivedBody atomic.Value
+	var (
+		receivedMethod atomic.Value
+		receivedPath   atomic.Value
+		receivedAuth   atomic.Value
+		receivedBody   atomic.Value
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, readErr := io.ReadAll(r.Body)
 		if readErr != nil {
 			t.Errorf("read upload body: %v", readErr)
 		}
+		receivedMethod.Store(r.Method)
+		receivedPath.Store(r.URL.Path)
+		receivedAuth.Store(r.Header.Get("Authorization"))
 		receivedBody.Store(string(body))
 		w.WriteHeader(int(statusCode.Load()))
 	}))
@@ -128,6 +145,15 @@ func TestAzureUploadFileToContainerSuccessAndError(t *testing.T) {
 	replayPath := filepath.Join(dir, testAzureFileName)
 	if err = uploadFileToAzureContainer(context.Background(), file, containerURL, replayPath, blobTarget); err != nil {
 		t.Fatalf("expected successful upload, got: %v", err)
+	}
+	if got, _ := receivedMethod.Load().(string); got != http.MethodPut {
+		t.Fatalf("upload method = %q, want %q", got, http.MethodPut)
+	}
+	if got, _ := receivedPath.Load().(string); got != "/"+testAzureContainer+"/"+blobTarget {
+		t.Fatalf("upload path = %q, want %q", got, "/"+testAzureContainer+"/"+blobTarget)
+	}
+	if got, _ := receivedAuth.Load().(string); got == "" {
+		t.Fatal("expected non-empty Authorization header on Azure upload")
 	}
 	if got, _ := receivedBody.Load().(string); got != payload {
 		t.Fatalf("uploaded body = %q, want %q", got, payload)

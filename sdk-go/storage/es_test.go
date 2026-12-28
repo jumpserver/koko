@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,6 +165,16 @@ func TestESCommandStorageValidationAndEmptyCommands(t *testing.T) {
 			t.Fatalf("expected retryable error for hosts %v, got result=%+v err=%v", hosts, result, err)
 		}
 	}
+
+	// Malformed host URLs with embedded credentials must not leak plaintext passwords in errors.
+	const secret = "My%SecretPass"
+	_, err := (ESCommandStorage{Hosts: []string{"https://elastic:" + secret + "@es.local:9200"}, Index: "commands"}).normalizedHosts()
+	if err == nil {
+		t.Fatal("expected error for malformed host with invalid percent escape")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("normalizedHosts error leaked plaintext credentials: %v", err)
+	}
 }
 
 func TestESCommandStorageVersionAndDataStream(t *testing.T) {
@@ -212,7 +223,12 @@ func TestESCommandStorageVersionAndDataStream(t *testing.T) {
 }
 
 func TestESCommandStorageProbeErrorsAbortBeforePost(t *testing.T) {
-	for _, code := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusRequestTimeout} {
+	for _, code := range []int{
+		http.StatusServiceUnavailable,
+		http.StatusTooManyRequests,
+		http.StatusRequestTimeout,
+		http.StatusInsufficientStorage,
+	} {
 		var posts atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
@@ -240,7 +256,10 @@ func TestESCommandStorageProbeErrorsAbortBeforePost(t *testing.T) {
 func TestESCommandStorageTimeouts(t *testing.T) {
 	unblock := make(chan struct{})
 	// 0: hang probe, 1: hang v8 bulk POST, 2: hang v7 bulk POST
-	var hangMode atomic.Int32
+	var (
+		hangMode atomic.Int32
+		posts    atomic.Int32
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := hangMode.Load()
 		if r.Method == http.MethodGet && r.URL.Path == "/" {
@@ -255,6 +274,9 @@ func TestESCommandStorageTimeouts(t *testing.T) {
 				return
 			}
 		}
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+		}
 		select {
 		case <-unblock:
 		case <-r.Context().Done():
@@ -265,30 +287,43 @@ func TestESCommandStorageTimeouts(t *testing.T) {
 		server.Close()
 	}()
 
-	store := ESCommandStorage{
+	probeStore := ESCommandStorage{
 		Hosts:          []string{server.URL},
 		Index:          "commands",
 		DocType:        "_doc",
 		probeTimeout:   100 * time.Millisecond,
 		requestTimeout: 120 * time.Millisecond,
 	}
-	if err := store.BulkSaveEs([]*model.Command{{Input: "whoami"}}); !errors.Is(err, context.DeadlineExceeded) {
+	if err := probeStore.BulkSaveEs([]*model.Command{{Input: "whoami"}}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on hung v7 product probe, got: %v", err)
 	}
-	if store.IsEs8() {
+	if probeStore.IsEs8() {
 		t.Fatal("expected IsEs8() to return false on hung probe")
+	}
+	probeRes, probeErr := UploadCommands(nil, probeStore, []*model.Command{{Input: "whoami"}})
+	if !errors.Is(probeErr, context.DeadlineExceeded) || len(probeRes.Retry) != 1 || posts.Load() != 0 {
+		t.Fatalf("expected retryable probe timeout before POST, got result=%+v posts=%d err=%v", probeRes, posts.Load(), probeErr)
+	}
+
+	// Use generous probeTimeout so GET / never races with the short POST requestTimeout under CI load.
+	postStore := ESCommandStorage{
+		Hosts:          []string{server.URL},
+		Index:          "commands",
+		DocType:        "_doc",
+		probeTimeout:   2 * time.Second,
+		requestTimeout: 150 * time.Millisecond,
 	}
 
 	hangMode.Store(1)
-	result, err := UploadCommands(nil, store, []*model.Command{{Input: "whoami"}})
-	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 {
-		t.Fatalf("expected unconfirmed on hung v8 bulk POST, got result=%+v err=%v", result, err)
+	result, err := UploadCommands(nil, postStore, []*model.Command{{Input: "whoami"}})
+	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 || posts.Load() != 1 {
+		t.Fatalf("expected unconfirmed on hung v8 bulk POST, got result=%+v posts=%d err=%v", result, posts.Load(), err)
 	}
 
 	hangMode.Store(2)
-	result, err = UploadCommands(nil, store, []*model.Command{{Input: "whoami"}})
-	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 {
-		t.Fatalf("expected unconfirmed on hung v7 bulk POST, got result=%+v err=%v", result, err)
+	result, err = UploadCommands(nil, postStore, []*model.Command{{Input: "whoami"}})
+	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 || posts.Load() != 2 {
+		t.Fatalf("expected unconfirmed on hung v7 bulk POST, got result=%+v posts=%d err=%v", result, posts.Load(), err)
 	}
 }
 
@@ -327,7 +362,7 @@ func TestESCommandStorageHandleRespAmbiguousItems(t *testing.T) {
 			{"create": map[string]int{"status": 201}},
 		},
 	})
-	if err := store.BulkSave([]*model.Command{{Input: "id"}}); !errors.Is(err, service.ErrCommandUnconfirmed) {
+	if err = store.BulkSave([]*model.Command{{Input: "id"}}); !errors.Is(err, service.ErrCommandUnconfirmed) {
 		t.Fatalf("expected ErrCommandUnconfirmed on action mismatch, got %v", err)
 	}
 }

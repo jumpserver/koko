@@ -4,7 +4,6 @@ go 1.26.10
 
 require (
 	gitee.com/chunanyong/dm v1.8.23
-	github.com/Azure/azure-storage-blob-go v0.15.0
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/ClickHouse/clickhouse-go/v2 v2.49.0
 	github.com/LeeEirc/tclientlib v0.1.3-0.20261221073145-8b328da02e00
@@ -85,6 +84,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.1 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.14.1 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/internal v1.12.0 // indirect
+	github.com/Azure/azure-storage-blob-go v0.15.0 // indirect
 	github.com/AzureAD/microsoft-authentication-library-for-go v1.8.0 // indirect
 	github.com/LeeEirc/httpsig v1.2.1 // indirect
 	github.com/andybalholm/brotli v1.2.6 // indirect
