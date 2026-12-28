@@ -41,6 +41,17 @@ func TestCompatibleCodexVersion(t *testing.T) {
 	}
 }
 
+func TestDirectModelCatalog(t *testing.T) {
+	var catalog struct{ Models []map[string]any }
+	if err := json.Unmarshal(modelCatalog, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if len(catalog.Models) != 1 || catalog.Models[0]["slug"] != modelgateway.CodexModel ||
+		catalog.Models[0]["tool_mode"] != "direct" || catalog.Models[0]["use_responses_lite"] != false {
+		t.Fatal("Codex must expose only the Kael alias with direct function tools")
+	}
+}
+
 func TestScreenReceiptReplay(t *testing.T) {
 	// The fifth image evicts the first. Replay every call, then retry the
 	// oldest write under a new ID to cover both forms of redelivery.
@@ -94,7 +105,7 @@ func codexBinary(t *testing.T) string {
 	return binary
 }
 
-func fixtureHarness(t *testing.T, ctx context.Context, binary, upstream, apiType string) *Harness {
+func fixtureHarness(t *testing.T, ctx context.Context, binary, upstream, apiType, modelName string) *Harness {
 	t.Helper()
 	gateway, err := modelgateway.New(nil)
 	if err != nil {
@@ -102,7 +113,7 @@ func fixtureHarness(t *testing.T, ctx context.Context, binary, upstream, apiType
 	}
 	t.Cleanup(gateway.Close)
 	harness, err := NewHarness(ctx, binary, t.TempDir(), func(context.Context) (model.Config, error) {
-		return model.Config{Provider: "openai", Model: "gpt-5.4", APIKey: "fixture-key", BaseURL: upstream + "/v1", APIType: apiType}, nil
+		return model.Config{Provider: "openai", Model: modelName, APIKey: "fixture-key", BaseURL: upstream + "/v1", APIType: apiType}, nil
 	}, gateway)
 	if err != nil {
 		t.Fatal(err)
@@ -111,9 +122,35 @@ func fixtureHarness(t *testing.T, ctx context.Context, binary, upstream, apiType
 	return harness
 }
 
+func checkDirectTools(t *testing.T, r *http.Request, tools []any) {
+	t.Helper()
+	if r.Header.Get("Authorization") != "Bearer fixture-key" || r.Header.Get("X-Client-Request-Id") == "" {
+		t.Error("missing model gateway headers")
+	}
+	chat := r.URL.Path == "/v1/chat/completions"
+	inspect := false
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		kind := tool["type"]
+		if chat {
+			tool, _ = tool["function"].(map[string]any)
+		}
+		name, _ := tool["name"].(string)
+		registered := name == "kael_inspect" || (!chat && name == "kael_desktop_read_screen")
+		if kind != "function" || (!registered && name != "update_plan" && name != "request_user_input" && name != "skills") {
+			t.Errorf("unexpected tool: type=%v name=%q", kind, name)
+		}
+		inspect = inspect || name == "kael_inspect"
+	}
+	if !inspect {
+		t.Error("missing direct kael_inspect function")
+	}
+}
+
 // Runs an actual compatible Codex executable against a local Responses fixture.
 // No real model request or external API credential is used.
 func TestCodexAppServerIntegration(t *testing.T) {
+	const modelName = "gpt-6.2-sol"
 	const screenPNG = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPIXnIOK2IYWhIAf7p3QRyuQkYAAAAASUVORK5CYII="
 	binary := codexBinary(t)
 	var mu sync.Mutex
@@ -130,22 +167,17 @@ func TestCodexAppServerIntegration(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer fixture-key" {
-			t.Error("missing configured provider authentication")
-		}
 		var body map[string]any
 		if json.NewDecoder(r.Body).Decode(&body) != nil {
 			t.Error("invalid model request")
 			w.WriteHeader(400)
 			return
 		}
-		for _, raw := range body["tools"].([]any) {
-			tool := raw.(map[string]any)
-			name, _ := tool["name"].(string)
-			if name != "kael_inspect" && name != "kael_desktop_read_screen" && name != "update_plan" && name != "request_user_input" && name != "skills" {
-				t.Errorf("unexpected environment tool: %v", tool["name"])
-			}
+		if body["model"] != modelName {
+			t.Errorf("unexpected provider model: %v", body["model"])
 		}
+		tools, _ := body["tools"].([]any)
+		checkDirectTools(t, r, tools)
 		encodedInput, _ := json.Marshal(body["input"])
 		if strings.Contains(string(encodedInput), "cancel fixture") {
 			select {
@@ -210,7 +242,7 @@ func TestCodexAppServerIntegration(t *testing.T) {
 			w.(http.Flusher).Flush()
 		}
 		responseID := fmt.Sprintf("resp_%d", n)
-		base := map[string]any{"id": responseID, "object": "response", "created_at": 1, "status": "in_progress", "model": "gpt-5.4", "output": []any{}}
+		base := map[string]any{"id": responseID, "object": "response", "created_at": 1, "status": "in_progress", "model": modelName, "output": []any{}}
 		emit("response.created", map[string]any{"response": base})
 		var item map[string]any
 		if n%2 == 1 {
@@ -236,7 +268,7 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	defer close(releaseCancelledRequest)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	harness := fixtureHarness(t, ctx, binary, server.URL, "responses")
+	harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.Responses, modelName)
 	input := Input{Run: domain.Run{SubjectID: "user", OrganizationID: "org", ConversationID: "conversation", PanelSessionID: "panel"}, OutputMessageID: "out-1", Messages: []domain.Message{{ID: "in-1", Role: "user", Content: "Inspect the service and verify health."}}, Registrations: []domain.Registration{{ID: "registration", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`), AnnotationsJSON: json.RawMessage(`{"readOnlyHint":true}`)}}}
 	input.Messages[0].Parts = json.RawMessage(`[{"type":"text","text":"Inspect the service and verify health."},{"type":"artifact","artifact_id":"script"}]`)
 	input.Artifacts = map[string][]model.ContentPart{"script": {{Type: "text", Text: script}}}
@@ -246,7 +278,12 @@ func TestCodexAppServerIntegration(t *testing.T) {
 	calls := 0
 	input.Context = &domain.ContextSnapshot{Data: json.RawMessage(`{"response_language":"zh"}`)}
 	output := ""
-	callbacks := Callbacks{ModelStarted: func(int, model.Info) error { return nil }, ModelCompleted: func(int, model.Result, time.Duration) error { return nil }, MessageDelta: func(text string) error { output += text; return nil }, CallTool: func(_ context.Context, reg domain.Registration, args json.RawMessage, _ int64) (ToolObservation, error) {
+	callbacks := Callbacks{ModelStarted: func(_ int, info model.Info) error {
+		if info.Model != modelName {
+			t.Errorf("unexpected model reported for the turn: %s", info.Model)
+		}
+		return nil
+	}, ModelCompleted: func(int, model.Result, time.Duration) error { return nil }, MessageDelta: func(text string) error { output += text; return nil }, CallTool: func(_ context.Context, reg domain.Registration, args json.RawMessage, _ int64) (ToolObservation, error) {
 		calls++
 		if string(args) != "{}" {
 			t.Error("lost tool binding")
@@ -305,6 +342,14 @@ func TestCodexAppServerIntegration(t *testing.T) {
 
 func TestCodexAutoChatCompletions(t *testing.T) {
 	binary := codexBinary(t)
+	for _, modelName := range []string{"gpt-5.4", "gpt-5.6-sol"} {
+		t.Run(modelName, func(t *testing.T) {
+			testCodexAutoChatCompletions(t, binary, modelName)
+		})
+	}
+}
+
+func testCodexAutoChatCompletions(t *testing.T, binary, modelName string) {
 	var probes, requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/responses" {
@@ -313,24 +358,23 @@ func TestCodexAutoChatCompletions(t *testing.T) {
 			return
 		}
 		var body struct {
+			Model    string
 			Stream   bool
-			Tools    json.RawMessage
+			Tools    []any
 			Messages []struct {
 				Role       string
 				ToolCallID string `json:"tool_call_id"`
 				Content    json.RawMessage
 			}
 		}
-		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil || !body.Stream || len(body.Messages) == 0 {
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != modelName || !body.Stream || len(body.Messages) == 0 {
 			t.Error("invalid Chat Completions request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		checkDirectTools(t, r, body.Tools)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests.Add(1) == 1 {
-			if !strings.Contains(string(body.Tools), `"kael_inspect"`) {
-				t.Error("missing registered tool")
-			}
 			fmt.Fprint(w, `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"kael_inspect","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
 		} else {
 			last := body.Messages[len(body.Messages)-1]
@@ -344,7 +388,7 @@ func TestCodexAutoChatCompletions(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	harness := fixtureHarness(t, ctx, binary, server.URL, "auto")
+	harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.Auto, modelName)
 	input := Input{
 		Messages:      []domain.Message{{ID: "input", Role: "user", Content: "Inspect the service."}},
 		Registrations: []domain.Registration{{ID: "reg", Name: "inspect", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)}},
@@ -369,7 +413,7 @@ func TestCodexChatOutputLimit(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.ChatCompletions)
+	harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.ChatCompletions, "gpt-5.4")
 	input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
 	result, err := harness.Execute(ctx, input, callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
 		t.Fatal("unexpected tool execution")
@@ -411,7 +455,7 @@ func TestCodexModelFailureRetries(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			harness := fixtureHarness(t, ctx, binary, server.URL, "auto")
+			harness := fixtureHarness(t, ctx, binary, server.URL, modelgateway.Auto, "gpt-5.4")
 			input := Input{Messages: []domain.Message{{ID: "input", Role: "user", Content: "hello"}}}
 			callbacks := callbacksFor(func(context.Context, domain.Registration, json.RawMessage, int64) (ToolObservation, error) {
 				t.Fatal("unexpected tool execution")

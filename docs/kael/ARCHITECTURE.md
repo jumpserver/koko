@@ -68,11 +68,13 @@ Message、Run 和结果提交各有幂等校验：同一个幂等键或回执序
 
 ### 引擎与模型配置
 
-智能体 Run 使用 Codex App Server 作为推理引擎，通过子进程 stdio 双向 JSON-RPC 接入，不开放 Codex 网络监听。Kael 启动时验证 `CODEX_BINARY` 可执行，版本不低于 `codex-cli 0.153.2`；这是最低版本要求。
+智能体 Run 使用 Codex App Server 作为推理引擎，通过子进程 stdio 双向 JSON-RPC 接入，不开放 Codex 网络监听。Kael 启动时验证 `CODEX_BINARY` 可执行，版本不低于 `codex-cli 0.153.2`。
+
+Kael 将[固定模型目录](../../internal/kael/runtime/models.json)嵌入二进制文件。创建普通会话或桌面模型检查时，Kael 将目录写入该进程的私有 `CODEX_HOME`，通过 `model_catalog_json` 让 Codex 只加载内部别名 `kael-agent`。该配置使用 `tool_mode=direct`，关闭 Responses Lite，直接调用注册的函数。上下文窗口按 272000 个 token 估算，实际限制由上游模型决定。
 
 Core TerminalConfig 的 `CHAT_AI_*` 是模型配置与凭据来源。每次 Run 执行前读取配置，已开始的 turn 不热切模型。Chat AI 关闭或模型未配置不阻止 Kael 启动，但会拒绝执行 Run；Core 保存有效配置后可再次发起请求。
 
-Kael 内置的模型网关只在 `127.0.0.1` 随机端口提供 `POST /v1/responses`。Codex 子进程使用网关地址和随机会话令牌。令牌仅在对应 Run 执行期间生效，结束时撤销绑定并取消在途请求。网关按会话使用 Core 下发的模型、地址、密钥和代理，子进程不接收上游密钥。
+Kael 内置的模型网关只在 `127.0.0.1` 随机端口提供 `POST /v1/responses`。Codex 子进程使用网关地址和随机会话令牌。令牌仅在对应 Run 执行期间生效，结束时撤销绑定并取消在途请求。网关校验令牌和 `kael-agent` 别名后，在协议转换和转发前将请求顶层的 `model` 替换为该会话绑定的 `CHAT_AI_MODEL`。日志和审计记录真实模型名。终端命令补全直接使用配置的模型名，不进行别名替换。网关按会话使用 Core 下发的地址、密钥和代理，子进程不接收上游密钥。
 
 管理员在 Lina 的 Chat AI 设置中配置模型协议、网络代理和证书校验。Core 独立执行模型发现和连接测试。Kael 在下一次 Run 或终端补全时使用 Core 已保存的配置，无需重启。旧版 Core 未下发新字段时默认自动识别协议并校验证书。
 

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,8 @@ const (
 	Auto            = "auto"
 	Responses       = "responses"
 	ChatCompletions = "chat_completions"
+	// CodexModel is local to the Codex provider. Upstreams use the configured model.
+	CodexModel = "kael-agent"
 	// Includes the JSON-encoded conversation, attachments and tool schemas.
 	maxRequestBytes = 16 << 20
 )
@@ -52,6 +55,7 @@ type Session struct {
 	chat    atomic.Bool
 	key     string
 	model   string
+	codex   bool
 	client  *http.Client
 	timeout time.Duration
 }
@@ -172,6 +176,16 @@ func (g *Gateway) NewSession(cfg model.Config) (*Session, error) {
 	return session, nil
 }
 
+// NewCodexSession binds the fixed Codex model name to this session's upstream.
+func (g *Gateway) NewCodexSession(cfg model.Config) (*Session, error) {
+	s, err := g.NewSession(cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.codex = true
+	return s, nil
+}
+
 func (s *Session) BaseURL() string { return s.gateway.baseURL }
 func (s *Session) Token() string   { return s.token }
 
@@ -244,6 +258,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.log(logger, id, protocol, b.session.model, time.Since(start))
 	}()
 	body, history := readModelRequest(r, protocol == Responses)
+	if b.session.codex && body != nil && len(body) <= maxRequestBytes {
+		body = replaceCodexModel(body, b.session.model)
+		if body == nil {
+			out.writeError(http.StatusBadRequest, "invalid_request_error")
+			return
+		}
+	}
 	if body == nil || len(body) > maxRequestBytes {
 		http.Error(out, "invalid or oversized model request", http.StatusRequestEntityTooLarge)
 		return
@@ -291,6 +312,38 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out = &responseWriter{ResponseWriter: w, stream: params.Stream, attempt: attempt, desktop: out.desktop}
 		start = time.Now()
 	}
+}
+
+// Replace exactly one top-level model value. Preserve other wire bytes, including
+// nested model fields, opaque extensions and numbers beyond float64 precision.
+func replaceCodexModel(body []byte, upstream string) []byte {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	var start, end int
+	var raw json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil || dec.Decode(&raw) != nil {
+			return nil
+		}
+		name, _ := key.(string)
+		if !strings.EqualFold(name, "model") {
+			continue
+		}
+		var alias string
+		if name != "model" || end != 0 || json.Unmarshal(raw, &alias) != nil || alias != CodexModel {
+			return nil
+		}
+		end = int(dec.InputOffset())
+		start = end - len(raw)
+	}
+	if end == 0 {
+		return nil
+	}
+	encoded, _ := json.Marshal(upstream)
+	return slices.Replace(body, start, end, encoded...)
 }
 
 func (b *binding) waitRetry(ctx context.Context, attempt, status int) bool {
