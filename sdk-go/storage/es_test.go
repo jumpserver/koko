@@ -186,11 +186,14 @@ func TestESCommandStorageVersionAndDataStream(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Elastic-Product", "Elasticsearch")
 				if r.Method == http.MethodGet && r.URL.Path == "/" {
-					_, _ = w.Write([]byte(`{"version":{"number":"` + tc.version + `"}}`))
+					_ = json.NewEncoder(w).Encode(InfoResponse{Version: Version{Number: tc.version}})
 					return
 				}
 				bulkPath.Store(r.URL.Path)
-				_, _ = w.Write([]byte(`{"errors":false,"items":[{"` + tc.itemKey + `":{"status":201}}]}`))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errors": false,
+					"items":  []map[string]any{{tc.itemKey: map[string]int{"status": 201}}},
+				})
 			}))
 			defer server.Close()
 
@@ -235,20 +238,22 @@ func TestESCommandStorageProbeErrorsAbortBeforePost(t *testing.T) {
 }
 
 func TestESCommandStorageTimeouts(t *testing.T) {
-	oldProbe, oldReq := esProbeTimeout, esRequestTimeout
-	esProbeTimeout, esRequestTimeout = 100*time.Millisecond, 120*time.Millisecond
-	t.Cleanup(func() {
-		esProbeTimeout, esRequestTimeout = oldProbe, oldReq
-	})
-
 	unblock := make(chan struct{})
-	var hangMode atomic.Int32 // 0: hang probe, 1: hang bulk POST
+	// 0: hang probe, 1: hang v8 bulk POST, 2: hang v7 bulk POST
+	var hangMode atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hangMode.Load() == 1 && r.Method == http.MethodGet && r.URL.Path == "/" {
+		mode := hangMode.Load()
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Elastic-Product", "Elasticsearch")
-			_, _ = w.Write([]byte(`{"version":{"number":"8.14.0"}}`))
-			return
+			switch mode {
+			case 1:
+				_ = json.NewEncoder(w).Encode(InfoResponse{Version: Version{Number: "8.14.0"}})
+				return
+			case 2:
+				_ = json.NewEncoder(w).Encode(InfoResponse{Version: Version{Number: "7.17.10"}})
+				return
+			}
 		}
 		select {
 		case <-unblock:
@@ -260,7 +265,13 @@ func TestESCommandStorageTimeouts(t *testing.T) {
 		server.Close()
 	}()
 
-	store := ESCommandStorage{Hosts: []string{server.URL}, Index: "commands", DocType: "_doc"}
+	store := ESCommandStorage{
+		Hosts:          []string{server.URL},
+		Index:          "commands",
+		DocType:        "_doc",
+		probeTimeout:   100 * time.Millisecond,
+		requestTimeout: 120 * time.Millisecond,
+	}
 	if err := store.BulkSaveEs([]*model.Command{{Input: "whoami"}}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on hung v7 product probe, got: %v", err)
 	}
@@ -271,33 +282,51 @@ func TestESCommandStorageTimeouts(t *testing.T) {
 	hangMode.Store(1)
 	result, err := UploadCommands(nil, store, []*model.Command{{Input: "whoami"}})
 	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 {
-		t.Fatalf("expected unconfirmed on hung bulk POST, got result=%+v err=%v", result, err)
+		t.Fatalf("expected unconfirmed on hung v8 bulk POST, got result=%+v err=%v", result, err)
+	}
+
+	hangMode.Store(2)
+	result, err = UploadCommands(nil, store, []*model.Command{{Input: "whoami"}})
+	if !errors.Is(err, service.ErrCommandUnconfirmed) || result.Unknown != 1 || len(result.Retry) != 0 {
+		t.Fatalf("expected unconfirmed on hung v7 bulk POST, got result=%+v err=%v", result, err)
 	}
 }
 
 func TestESCommandStorageHandleRespAmbiguousItems(t *testing.T) {
-	var body atomic.Value
+	var respPayload atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Elastic-Product", "Elasticsearch")
 		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"version":{"number":"8.14.0"}}`))
+			_ = json.NewEncoder(w).Encode(InfoResponse{Version: Version{Number: "8.14.0"}})
 			return
 		}
-		_, _ = w.Write([]byte(body.Load().(string)))
+		_ = json.NewEncoder(w).Encode(respPayload.Load())
 	}))
 	defer server.Close()
 
 	store := ESCommandStorage{Hosts: []string{server.URL}, Index: "commands"}
 
-	body.Store(`{"errors":true,"items":[{"index":{"status":201}},{"index":{"status":504}},{"index":{"status":429}}]}`)
+	respPayload.Store(map[string]any{
+		"errors": true,
+		"items": []map[string]any{
+			{"index": map[string]int{"status": 201}},
+			{"index": map[string]int{"status": 504}},
+			{"index": map[string]int{"status": 429}},
+		},
+	})
 	cmds := []*model.Command{{Input: "a"}, {Input: "b"}, {Input: "c"}}
 	result, err := UploadCommands(nil, store, cmds)
 	if err == nil || result.Stored != 1 || result.Unknown != 1 || len(result.Retry) != 1 || result.Retry[0] != cmds[2] {
 		t.Fatalf("expected 1 stored, 1 unknown (504), 1 retry (429), got result=%+v err=%v", result, err)
 	}
 
-	body.Store(`{"errors":false,"items":[{"create":{"status":201}}]}`)
+	respPayload.Store(map[string]any{
+		"errors": false,
+		"items": []map[string]any{
+			{"create": map[string]int{"status": 201}},
+		},
+	})
 	if err := store.BulkSave([]*model.Command{{Input: "id"}}); !errors.Is(err, service.ErrCommandUnconfirmed) {
 		t.Fatalf("expected ErrCommandUnconfirmed on action mismatch, got %v", err)
 	}

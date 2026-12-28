@@ -23,9 +23,9 @@ import (
 	"github.com/jumpserver/koko/sdk-go/service"
 )
 
-var (
-	esProbeTimeout   = 10 * time.Second
-	esRequestTimeout = 30 * time.Second
+const (
+	defaultESProbeTimeout   = 10 * time.Second
+	defaultESRequestTimeout = 30 * time.Second
 )
 
 type ESCommandStorage struct {
@@ -35,6 +35,23 @@ type ESCommandStorage struct {
 
 	IsDataStream       bool
 	InsecureSkipVerify bool
+
+	probeTimeout   time.Duration
+	requestTimeout time.Duration
+}
+
+func (es ESCommandStorage) effectiveProbeTimeout() time.Duration {
+	if es.probeTimeout > 0 {
+		return es.probeTimeout
+	}
+	return defaultESProbeTimeout
+}
+
+func (es ESCommandStorage) effectiveRequestTimeout() time.Duration {
+	if es.requestTimeout > 0 {
+		return es.requestTimeout
+	}
+	return defaultESRequestTimeout
 }
 
 func (es ESCommandStorage) normalizedHosts() ([]string, error) {
@@ -61,7 +78,10 @@ func (es ESCommandStorage) normalizedHosts() ([]string, error) {
 
 func (es ESCommandStorage) newHTTPTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: es.InsecureSkipVerify}
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: es.InsecureSkipVerify,
+	}
 	return transport
 }
 
@@ -142,7 +162,7 @@ func (es ESCommandStorage) BulkSaveEs(commands []*model.Command) error {
 	}
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), esRequestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), es.effectiveRequestTimeout())
 	defer cancel()
 	opts := []func(*esapi.BulkRequest){
 		esClient.Bulk.WithContext(ctx),
@@ -185,7 +205,7 @@ func (es ESCommandStorage) bulkSaveEs8(commands []*model.Command, tryLegacy bool
 	}
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), esRequestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), es.effectiveRequestTimeout())
 	defer cancel()
 	response, err := esClient.Bulk(buf,
 		esClient.Bulk.WithContext(ctx),
@@ -220,8 +240,11 @@ func (es ESCommandStorage) handleResp(action string, status int, reader io.Reade
 	if service.CommandWriteRejected(status, nil) {
 		return fmt.Errorf("ES bulk request rejected (HTTP %d)", status)
 	}
+	if reader == nil || status < 200 || status >= 300 {
+		return service.ErrCommandUnconfirmed
+	}
 	var blk bulkResponse
-	if reader == nil || status < 200 || status >= 300 || json.NewDecoder(reader).Decode(&blk) != nil || len(blk.Items) != len(commands) {
+	if json.NewDecoder(reader).Decode(&blk) != nil || len(blk.Items) != len(commands) {
 		return service.ErrCommandUnconfirmed
 	}
 	var result PartialBulkError
@@ -261,6 +284,20 @@ func parseESMajorVersion(version string) int {
 	return major
 }
 
+func isESProbeTransientFailure(statusCode int) bool {
+	switch statusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func (es ESCommandStorage) probeMajorVersion() (int, error) {
 	esClient, transport, err := es.createEsClient()
 	if err != nil {
@@ -268,7 +305,7 @@ func (es ESCommandStorage) probeMajorVersion() (int, error) {
 	}
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), esProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), es.effectiveProbeTimeout())
 	defer cancel()
 	// Client.Info would perform its own additional product probe before GET /.
 	resp, err := (esapi.InfoRequest{}).Do(ctx, esClient.Transport)
@@ -282,9 +319,7 @@ func (es ESCommandStorage) probeMajorVersion() (int, error) {
 		return 0, nil
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= http.StatusInternalServerError ||
-		resp.StatusCode == http.StatusTooManyRequests ||
-		resp.StatusCode == http.StatusRequestTimeout {
+	if isESProbeTransientFailure(resp.StatusCode) {
 		return 0, fmt.Errorf("ES version probe rejected (HTTP %d)", resp.StatusCode)
 	}
 	var info InfoResponse
