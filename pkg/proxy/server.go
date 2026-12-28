@@ -647,11 +647,11 @@ func (s *Server) getSSHConn() (srvConn *srvconn.SSHConnection, err error) {
 			q := questions[i]
 			vt.SetPrompt(questions[i])
 			logger.Debugf("Conn[%s] keyboard auth question %d [ %s ]", s.UserConn.ID(), i, q)
-			if strings.Contains(strings.ToLower(q), "password") {
-				if password != "" {
-					ans[i] = password
-					continue
-				}
+			if password != "" && strings.Contains(strings.ToLower(q), "password") {
+				ans[i] = password
+				// Later prompts in this or subsequent rounds may ask for a one-time password.
+				password = ""
+				continue
 			}
 			var (
 				line string
