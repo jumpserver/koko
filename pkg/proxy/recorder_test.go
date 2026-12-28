@@ -492,11 +492,19 @@ func TestFTPFileRecorderRejectsInvalidIDs(t *testing.T) {
 	withTempFTPFolder(t)
 	recorder := NewFTPFileRecord(nil, &stubProxyFTPStorage{typeName: "s3"}, 1024)
 	for _, badID := range []string{"", ".", "..", "../escape", "sub/id", "..\\escape", "bad\x00id"} {
-		if _, err := recorder.CreateFTPFileInfo(&model.FTPLog{
+		ftpLog := &model.FTPLog{
 			ID:        badID,
 			DateStart: sdkcommon.NewUTCTime(time.Now()),
-		}); err == nil {
+		}
+		if _, err := recorder.CreateFTPFileInfo(ftpLog); err == nil {
 			t.Fatalf("expected error for invalid FTP file ID %q", badID)
+		}
+		// Even an oversized chunk must reject invalid IDs instead of inserting into ftpLogMap.
+		if err := recorder.ChunkedRecord(ftpLog, bytes.NewReader(nil), 0, 2048); err == nil {
+			t.Fatalf("expected ChunkedRecord error for invalid FTP file ID %q", badID)
+		}
+		if recorder.getFTPFile(badID) != nil {
+			t.Fatalf("invalid FTP file ID %q was inserted into ftpLogMap", badID)
 		}
 	}
 }
@@ -524,8 +532,26 @@ func TestFTPFileRecorderDiscardDuringInFlightFailingUploadRemovesFile(t *testing
 	withTempFTPFolder(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(unblock)
+
+	var coreUploads atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		coreUploads.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer core.Close()
+	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	blockingStore := &blockingFailingProxyFTPStorage{started: started, release: release}
-	recorder := NewFTPFileRecord(nil, blockingStore, 1024*1024)
+	recorder := NewFTPFileRecord(api, blockingStore, 1024*1024)
 	ftpLog := &model.FTPLog{
 		ID:        "finish-then-discard",
 		DateStart: sdkcommon.NewUTCTime(time.Now()),
@@ -544,11 +570,17 @@ func TestFTPFileRecorderDiscardDuringInFlightFailingUploadRemovesFile(t *testing
 		t.Fatal("upload did not start")
 	}
 	recorder.DiscardFTPFile(ftpLog.ID)
-	close(release)
+	unblock()
 
 	waitForFTPMapRemoval(t, recorder, ftpLog.ID)
 	if _, err := os.Stat(absPath); !os.IsNotExist(err) {
 		t.Fatalf("expected discarded local file to be removed, stat err=%v", err)
+	}
+	if blockingStore.attempts.Load() != 1 {
+		t.Fatalf("expected discard to stop further primary retries, got %d attempts", blockingStore.attempts.Load())
+	}
+	if coreUploads.Load() != 0 {
+		t.Fatalf("expected discard to prevent Core fallback upload, got %d uploads", coreUploads.Load())
 	}
 }
 
@@ -561,14 +593,16 @@ func (f failingReader) Read(_ []byte) (int, error) {
 }
 
 type blockingFailingProxyFTPStorage struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+	started  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	attempts atomic.Int32
 }
 
 func (b *blockingFailingProxyFTPStorage) TypeName() string { return "s3" }
 
 func (b *blockingFailingProxyFTPStorage) Upload(_, _ string) error {
+	b.attempts.Add(1)
 	b.once.Do(func() { close(b.started) })
 	<-b.release
 	return errors.New("simulated upload failure")

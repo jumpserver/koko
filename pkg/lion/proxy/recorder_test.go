@@ -138,6 +138,12 @@ func TestLionFTPFileRecorderRemoveFtpLogCleansUpInFlightUpload(t *testing.T) {
 	lionDir := withTempLionFTPPath(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(unblock)
+
 	recorder := NewFTPFileRecord(nil, &blockingLionFTPStorage{started: started, release: release}, 1024*1024)
 	ftpLog := &model.FTPLog{ID: "lion-inflight", DateStart: common.NewUTCTime(time.Now())}
 	if err := recorder.RecordWrite(ftpLog, []byte("partial")); err != nil {
@@ -150,7 +156,7 @@ func TestLionFTPFileRecorderRemoveFtpLogCleansUpInFlightUpload(t *testing.T) {
 		t.Fatal("upload did not start")
 	}
 	recorder.RemoveFtpLog(ftpLog.ID)
-	close(release)
+	unblock()
 
 	expectedPath := filepath.Join(lionDir, ftpLog.DateStart.UTC().Format("2006-01-02"), ftpLog.ID)
 	deadline := time.Now().Add(2 * time.Second)

@@ -372,7 +372,7 @@ func (g *GuacamoleTunnelServer) DownloadFile(ctx *gin.Context) {
 		}
 		tun.outputFilter.addOutStream(out)
 		if err := out.Wait(); err != nil {
-			tun.outputFilter.closeInterceptedStream(index)
+			tun.outputFilter.abortInterceptedStream(index)
 			logger.Errorf("Session[%s] download file %s err: %s", tun, filename, err)
 			ctx.JSON(http.StatusBadRequest, ErrorResponse(err))
 			g.SessionService.AuditFileOperation(fileLog)

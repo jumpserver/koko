@@ -92,6 +92,9 @@ func (filter *OutputStreamInterceptingFilter) handleBlob(unfilteredInstruction *
 			logger.Errorf("OutputStream filter stream %s record write err: %+v", stream.streamIndex, err1)
 		}
 		stream.mu.Unlock()
+		if stream.isClosed() {
+			return nil
+		}
 		if !filter.acknowledgeBlobs {
 			filter.acknowledgeBlobs = true
 			ins := guacd.NewInstruction(guacd.InstructionStreamingBlob, index, "")
@@ -143,13 +146,26 @@ func (filter *OutputStreamInterceptingFilter) sendAck(index, msg string, status 
 
 }
 
-func (filter *OutputStreamInterceptingFilter) closeInterceptedStream(index string) {
+func (filter *OutputStreamInterceptingFilter) closeInterceptedStream(index string) bool {
 	filter.Lock()
 	outStream, ok := filter.streams[index]
 	delete(filter.streams, index)
 	filter.Unlock()
 	if ok && outStream != nil {
 		outStream.close()
+		return true
+	}
+	return false
+}
+
+func (filter *OutputStreamInterceptingFilter) abortInterceptedStream(index string) {
+	if !filter.closeInterceptedStream(index) {
+		return
+	}
+	if err := filter.tunnel.WriteTunnelMessage(guacd.NewInstruction(
+		guacd.InstructionStreamingAck, index, "FAIL",
+		strconv.Itoa(guacd.StatusResourceClosed.GuaCode))); err != nil {
+		logger.Errorf("OutputStream filter abort ack index %s err: %+v", index, err)
 	}
 }
 
@@ -159,7 +175,9 @@ func (filter *OutputStreamInterceptingFilter) addOutStream(out *OutStreamResourc
 	err := filter.sendAck(out.streamIndex, "OK", guacd.StatusSuccess)
 	if err != nil {
 		logger.Errorf("OutputStream filter sendAck index %s err: %+v", out.streamIndex, err)
+		out.mu.Lock()
 		out.err = err
+		out.mu.Unlock()
 		out.close()
 		return
 	}
@@ -182,6 +200,12 @@ type OutStreamResource struct {
 	recorder *proxy.FTPFileRecorder
 }
 
+func (r *OutStreamResource) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
 func (r *OutStreamResource) close() {
 	r.mu.Lock()
 	if !r.closed {
@@ -197,5 +221,8 @@ func (r *OutStreamResource) Wait() error {
 	case <-r.ctx.Done():
 		return fmt.Errorf("closed request %s", r.streamIndex)
 	}
-	return r.err
+	r.mu.Lock()
+	err := r.err
+	r.mu.Unlock()
+	return err
 }

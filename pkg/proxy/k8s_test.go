@@ -219,6 +219,37 @@ func newSARAllowedResponse() map[string]any {
 	}
 }
 
+func newK8sNamespaceList(names ...string) map[string]any {
+	items := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		items = append(items, map[string]any{"metadata": map[string]any{"name": name}})
+	}
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "NamespaceList",
+		"items":      items,
+	}
+}
+
+func mustGetK8sTree(t *testing.T, serverURL, token string) map[string]Namespace {
+	t.Helper()
+	kc, err := NewKubernetesClient(serverURL, "", token, nil)
+	if err != nil {
+		t.Fatalf("NewKubernetesClient failed: %v", err)
+	}
+	defer kc.Close()
+
+	treeJSON, err := kc.GetTreeData()
+	if err != nil {
+		t.Fatalf("GetTreeData() error = %v", err)
+	}
+	var tree map[string]Namespace
+	if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
+		t.Fatalf("unmarshal tree: %v", err)
+	}
+	return tree
+}
+
 func newK8sPodList(items ...map[string]any) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -322,14 +353,7 @@ func TestKubernetesClientGetTreeDataNamespaceResolutionAndFallback(t *testing.T)
 			case testK8sSARPath:
 				writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
 			case "/api/v1/namespaces":
-				writeK8sJSON(w, http.StatusOK, map[string]any{
-					"apiVersion": "v1",
-					"kind":       "NamespaceList",
-					"items": []map[string]any{
-						{"metadata": map[string]any{"name": "app"}},
-						{"metadata": map[string]any{"name": "empty-ns"}},
-					},
-				})
+				writeK8sJSON(w, http.StatusOK, newK8sNamespaceList("app", "empty-ns"))
 			case "/api/v1/pods":
 				writeK8sJSON(w, http.StatusOK, newK8sPodList(newK8sPodItem("app", "api-1", "server", "sidecar")))
 			default:
@@ -338,25 +362,37 @@ func TestKubernetesClientGetTreeDataNamespaceResolutionAndFallback(t *testing.T)
 		}))
 		defer k8sServer.Close()
 
-		kc, err := NewKubernetesClient(k8sServer.URL, "", testK8sGoodToken, nil)
-		if err != nil {
-			t.Fatalf("NewKubernetesClient failed: %v", err)
-		}
-		defer kc.Close()
-
-		treeJSON, err := kc.GetTreeData()
-		if err != nil {
-			t.Fatalf("GetTreeData() error = %v", err)
-		}
-		var tree map[string]Namespace
-		if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
-			t.Fatalf("unmarshal tree: %v", err)
-		}
+		tree := mustGetK8sTree(t, k8sServer.URL, testK8sGoodToken)
 		if len(tree) != 2 || len(tree["app"].Pods) != 1 || len(tree["app"].Pods[0].Containers) != 2 {
 			t.Fatalf("unexpected cluster tree: %+v", tree)
 		}
 		if _, ok := tree["empty-ns"]; !ok {
 			t.Fatalf("expected empty-ns to be present in tree: %+v", tree)
+		}
+	})
+
+	t.Run("falls back to per-namespace pod list when all-namespaces pods is forbidden", func(t *testing.T) {
+		k8sServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case testK8sSARPath:
+				writeK8sJSON(w, http.StatusCreated, newSARAllowedResponse())
+			case "/api/v1/namespaces":
+				writeK8sJSON(w, http.StatusOK, newK8sNamespaceList("ns-ok", "ns-denied"))
+			case "/api/v1/pods":
+				w.WriteHeader(http.StatusForbidden)
+			case "/api/v1/namespaces/ns-ok/pods":
+				writeK8sJSON(w, http.StatusOK, newK8sPodList(newK8sPodItem("ns-ok", "svc-0", "app")))
+			case "/api/v1/namespaces/ns-denied/pods":
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer k8sServer.Close()
+
+		tree := mustGetK8sTree(t, k8sServer.URL, testK8sGoodToken)
+		if len(tree["ns-ok"].Pods) != 1 || tree["ns-ok"].Pods[0].Name != "svc-0" {
+			t.Fatalf("expected ns-ok pods to be returned on partial fallback, got %+v", tree)
 		}
 	})
 
@@ -376,20 +412,7 @@ func TestKubernetesClientGetTreeDataNamespaceResolutionAndFallback(t *testing.T)
 		defer k8sServer.Close()
 
 		saPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"kubernetes.io/serviceaccount/namespace":"team-a"}`))
-		kc, err := NewKubernetesClient(k8sServer.URL, "", "hdr."+saPayload+".sig", nil)
-		if err != nil {
-			t.Fatalf("NewKubernetesClient failed: %v", err)
-		}
-		defer kc.Close()
-
-		treeJSON, err := kc.GetTreeData()
-		if err != nil {
-			t.Fatalf("GetTreeData() error = %v", err)
-		}
-		var tree map[string]Namespace
-		if err = json.Unmarshal([]byte(treeJSON), &tree); err != nil {
-			t.Fatalf("unmarshal tree: %v", err)
-		}
+		tree := mustGetK8sTree(t, k8sServer.URL, "hdr."+saPayload+".sig")
 		if len(tree) != 1 || len(tree["team-a"].Pods) != 1 || tree["team-a"].Pods[0].Name != "worker-0" {
 			t.Fatalf("unexpected SA fallback tree: %+v", tree)
 		}

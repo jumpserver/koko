@@ -468,6 +468,8 @@ const (
 	ftpExceedMaxLimitMsg = "FTP file %s is exceeds the max limit and discard it"
 )
 
+var errInvalidFTPFileID = errors.New("invalid FTP file ID")
+
 type FTPFileRecorder struct {
 	jmsService *service.JMService
 	storage    FTPFileStorage
@@ -500,21 +502,26 @@ func (r *FTPFileRecorder) finishUploadCleanup(info *FTPFileInfo, uploaded bool) 
 	if info == nil || info.ftpLog == nil {
 		return
 	}
-	var removePath string
-	r.lock.Lock()
-	info.mu.Lock()
-	if r.ftpLogMap[info.ftpLog.ID] == info {
-		delete(r.ftpLogMap, info.ftpLog.ID)
-	}
-	info.uploading = false
-	if !uploaded && info.discarded && info.absFilePath != "" {
-		removePath = info.absFilePath
-	}
-	info.mu.Unlock()
-	r.lock.Unlock()
+	for {
+		var removePath string
+		r.lock.Lock()
+		info.mu.Lock()
+		if !uploaded && info.discarded && info.absFilePath != "" {
+			removePath = info.absFilePath
+			info.absFilePath = ""
+		} else {
+			if r.ftpLogMap[info.ftpLog.ID] == info {
+				delete(r.ftpLogMap, info.ftpLog.ID)
+			}
+			info.uploading = false
+			info.mu.Unlock()
+			r.lock.Unlock()
+			return
+		}
+		info.mu.Unlock()
+		r.lock.Unlock()
 
-	if removePath != "" {
-		_ = os.Remove(removePath)
+		removeIncompleteFTPFile(info.ftpLog.ID, removePath)
 	}
 }
 
@@ -528,7 +535,7 @@ func isValidFTPFileID(id string) bool {
 
 func (r *FTPFileRecorder) CreateFTPFileInfo(logData *model.FTPLog) (info *FTPFileInfo, err error) {
 	if logData == nil || !isValidFTPFileID(logData.ID) {
-		return nil, fmt.Errorf("invalid FTP file ID")
+		return nil, errInvalidFTPFileID
 	}
 	info = &FTPFileInfo{
 		ftpLog: logData,
@@ -593,7 +600,7 @@ func (r *FTPFileRecorder) claimForUpload(id string, logMissing bool) *FTPFileInf
 		info.mu.Unlock()
 		r.lock.Unlock()
 		if shouldRemove {
-			_ = os.Remove(absPath)
+			removeIncompleteFTPFile(id, absPath)
 		}
 		return nil
 	}
@@ -608,9 +615,7 @@ func (r *FTPFileRecorder) claimForUpload(id string, logMissing bool) *FTPFileInf
 		absPath := info.absFilePath
 		info.mu.Unlock()
 		r.lock.Unlock()
-		if absPath != "" {
-			_ = os.Remove(absPath)
-		}
+		removeIncompleteFTPFile(id, absPath)
 		return nil
 	}
 	info.uploading = true
@@ -673,8 +678,8 @@ func (r *FTPFileRecorder) markFTPFileDiscarded(ftpLog *model.FTPLog) {
 }
 
 func (r *FTPFileRecorder) Record(ftpLog *model.FTPLog, reader io.Reader) (err error) {
-	if ftpLog == nil {
-		return fmt.Errorf("invalid FTP file ID")
+	if ftpLog == nil || !isValidFTPFileID(ftpLog.ID) {
+		return errInvalidFTPFileID
 	}
 	if r.isNullStorage() {
 		return
@@ -737,8 +742,8 @@ func (w ftpInfoWriterAt) WriteAt(p []byte, off int64) (int, error) {
 }
 
 func (r *FTPFileRecorder) ChunkedRecord(ftpLog *model.FTPLog, readerAt io.ReaderAt, offset, totalSize int64) (err error) {
-	if ftpLog == nil {
-		return fmt.Errorf("invalid FTP file ID")
+	if ftpLog == nil || !isValidFTPFileID(ftpLog.ID) {
+		return errInvalidFTPFileID
 	}
 	if r.isNullStorage() {
 		return nil
@@ -796,8 +801,8 @@ func (r *FTPFileRecorder) exceedFileMaxSize(info *FTPFileInfo) bool {
 }
 
 func (r *FTPFileRecorder) RecordWrite(ftpLog *model.FTPLog, p []byte) (err error) {
-	if ftpLog == nil {
-		return fmt.Errorf("invalid FTP file ID")
+	if ftpLog == nil || !isValidFTPFileID(ftpLog.ID) {
+		return errInvalidFTPFileID
 	}
 	if r.isNullStorage() {
 		return
@@ -842,12 +847,9 @@ func (r *FTPFileRecorder) uploadFTPFileInfo(maxRetry int, info *FTPFileInfo) {
 		r.finishUploadCleanup(info, uploaded)
 	}()
 
-	info.mu.Lock()
-	if info.discarded {
-		info.mu.Unlock()
+	if info.isDiscarded() {
 		return
 	}
-	info.mu.Unlock()
 
 	if !common.FileExists(info.absFilePath) {
 		logger.Infof("FTP file not found: %s", info.absFilePath)
@@ -862,7 +864,10 @@ func (r *FTPFileRecorder) uploadFTPFileInfo(maxRetry int, info *FTPFileInfo) {
 	logger.Infof("FTPLog %s: FTP File recorder is uploading", info.ftpLog.ID)
 
 	uploaded = r.uploadFileWithStorage(r.storage, maxRetry, info)
-	if !uploaded && r.storage.TypeName() != "server" && r.jmsService != nil {
+	if uploaded || info.isDiscarded() {
+		return
+	}
+	if r.storage.TypeName() != "server" && r.jmsService != nil {
 		logger.Errorf("Session[%s] using server storage retry upload", info.ftpLog.ID)
 		serverStorage := recorderstorage.FTPServerStorage{StorageType: "server", JmsService: r.jmsService}
 		uploaded = r.uploadFileWithStorage(serverStorage, 3, info)
@@ -871,6 +876,9 @@ func (r *FTPFileRecorder) uploadFTPFileInfo(maxRetry int, info *FTPFileInfo) {
 
 func (r *FTPFileRecorder) uploadFileWithStorage(store FTPFileStorage, maxRetry int, info *FTPFileInfo) bool {
 	for i := 0; i <= maxRetry; i++ {
+		if info.isDiscarded() {
+			return false
+		}
 		logger.Infof("Upload FTP file: %s, type: %s", info.absFilePath, store.TypeName())
 		err := store.Upload(info.absFilePath, info.Target)
 		if err == nil {
@@ -917,6 +925,12 @@ func (f *FTPFileInfo) WriteChunk(p []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.writeChunkLocked(p)
+}
+
+func (f *FTPFileInfo) isDiscarded() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.discarded
 }
 
 func (f *FTPFileInfo) isWriteStopped() bool {
