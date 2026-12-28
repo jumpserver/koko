@@ -1,0 +1,29 @@
+{
+  "models": [
+    {
+      "slug": "kael-agent",
+      "display_name": "Kael",
+      "base_instructions": "Assist JumpServer users through the registered Kael tools.",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "tool_mode": "direct",
+      "use_responses_lite": false,
+      "supports_search_tool": false,
+      "experimental_supported_tools": [],
+      "shell_type": "disabled",
+      "node_repl_disabled": true,
+      "include_apps_usage_instructions": false,
+      "input_modalities": ["text", "image"],
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {"effort": "low", "description": "Low reasoning effort"}
+      ],
+      "default_reasoning_summary": "none",
+      "supports_reasoning_summary_parameter": false,
+      "support_verbosity": false,
+      "context_window": 272000,
+      "truncation_policy": {"mode": "tokens", "limit": 10000}
+    }
+  ]
+}

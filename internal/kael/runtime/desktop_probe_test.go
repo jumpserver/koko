@@ -99,6 +99,8 @@ func readProbeField(screen image.Image) (image.Rectangle, error) {
 	return rect, nil
 }
 
+const probeModel = "gpt-5.6-sol"
+
 func writeProbeReply(w http.ResponseWriter, step int, tool, args string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	emit := func(kind string, item map[string]any) {
@@ -106,7 +108,7 @@ func writeProbeReply(w http.ResponseWriter, step int, tool, args string) {
 		raw, _ := json.Marshal(item)
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw)
 	}
-	base := map[string]any{"id": fmt.Sprint("resp_", step), "object": "response", "created_at": 1, "status": "in_progress", "model": "gpt-5.4", "output": []any{}}
+	base := map[string]any{"id": fmt.Sprint("resp_", step), "object": "response", "created_at": 1, "status": "in_progress", "model": probeModel, "output": []any{}}
 	emit("response.created", map[string]any{"response": base})
 	item := map[string]any{"id": fmt.Sprint("call_", step), "type": "function_call", "name": tool, "call_id": fmt.Sprint("call_", step), "arguments": args, "status": "completed"}
 	if tool == "" {
@@ -140,6 +142,7 @@ func TestCheckDesktopModel(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := int(requests.Add(1))
 				var body struct {
+					Model string
 					Input []map[string]any
 					Tools []map[string]any
 				}
@@ -147,7 +150,7 @@ func TestCheckDesktopModel(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if r.URL.Path != "/v1/responses" || len(body.Input) == 0 {
+				if r.URL.Path != "/v1/responses" || body.Model != probeModel || len(body.Input) == 0 {
 					t.Error("invalid Responses request")
 					return
 				}
@@ -270,7 +273,7 @@ func TestCheckDesktopModel(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			h := fixtureHarness(t, ctx, binary, server.URL, modelgateway.Responses)
+			h := fixtureHarness(t, ctx, binary, server.URL, modelgateway.Responses, probeModel)
 			got, err := h.CheckDesktopModel(ctx)
 			if got != tc.want || int(requests.Load()) != tc.requests || (err != nil) != (tc.name == "authentication") {
 				t.Fatalf("got %s, requests=%d, err=%v", got, requests.Load(), err)

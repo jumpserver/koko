@@ -84,6 +84,50 @@ func TestGatewayResponses(t *testing.T) {
 	}
 }
 
+func TestGatewayCodexModel(t *testing.T) {
+	const prefix = `{"input":{"model":"kael-agent","value":9007199254740993}, "model" : `
+	const modelID = `vendor/model-"v2"`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != prefix+`"vendor/model-\"v2\""}` {
+			t.Errorf("unexpected upstream body: %s", body)
+		}
+		_, _ = io.WriteString(w, `{"status":"completed"}`)
+	}))
+	defer upstream.Close()
+	core, logs := observer.New(zap.InfoLevel)
+	g, err := New(zap.New(core))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	s, err := g.NewCodexSession(model.Config{BaseURL: upstream.URL, APIKey: "key", Model: modelID, APIType: Responses})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := s.Activate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for input, want := range map[string]int{
+		prefix + `"kael-agent"}`:                      http.StatusOK,
+		`{"model":"vendor/model-\"v2\""}`:             http.StatusBadRequest,
+		`{"model":"kael-agent","model":"kael-agent"}`: http.StatusBadRequest,
+		`{"MODEL":"other","model":"kael-agent"}`:      http.StatusBadRequest,
+		`{"input":{"model":"kael-agent"}}`:            http.StatusBadRequest,
+	} {
+		req := httptest.NewRequest(http.MethodPost, s.BaseURL()+"/responses", strings.NewReader(input))
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		entries := logs.TakeAll()
+		if w.Code != want || len(entries) != 1 || entries[0].ContextMap()["model"] != modelID {
+			t.Errorf("incorrect status or logged model for %s: status %d", input, w.Code)
+		}
+	}
+}
+
 func TestGatewayConcurrentStreams(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")

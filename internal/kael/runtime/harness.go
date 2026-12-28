@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,9 @@ import (
 // The gateway owns the retry budget and reports every attempt to the panel.
 // Keep both Codex retry loops disabled to avoid replaying tools or output.
 const modelRequestMaxRetries = 5
+
+//go:embed models.json
+var modelCatalog []byte
 
 type ToolObservation struct {
 	// Image is resolved by the service for the authenticated tool call.
@@ -307,7 +311,16 @@ func (h *Harness) acquire(ctx context.Context, key, signature string, config mod
 	if err = os.MkdirAll(workspace, 0700); err != nil {
 		return nil, false, err
 	}
-	upstream, err := h.gateway.NewSession(config)
+	// Codex loads the catalog from a file at app-server startup. The gateway
+	// keeps the real model name and maps the private alias for each request.
+	catalogPath, err := filepath.Abs(filepath.Join(home, "models.json"))
+	if err != nil {
+		return nil, false, err
+	}
+	if err = os.WriteFile(catalogPath, modelCatalog, 0600); err != nil {
+		return nil, false, err
+	}
+	upstream, err := h.gateway.NewCodexSession(config)
 	if err != nil {
 		return nil, false, err
 	}
@@ -326,6 +339,8 @@ func (h *Harness) acquire(ctx context.Context, key, signature string, config mod
 	// when thread/start explicitly selects the same provider.
 	policy := fmt.Sprintf(`web_search = "disabled"
 project_doc_max_bytes = 0
+model_catalog_json = %q
+model = %q
 model_provider = "kael"
 [model_providers.kael]
 name = "Kael"
@@ -336,12 +351,18 @@ supports_websockets = false
 request_max_retries = 0
 stream_max_retries = 0
 stream_idle_timeout_ms = %d
+# These built-ins add tool namespaces on some supported CLI versions.
+[orchestrator.skills]
+enabled = false
+[tools.experimental_request_user_input]
+enabled = false
 [features]
 goals = false
 view_image = false
 shell_tool = false
 unified_exec = false
 code_mode = false
+code_mode_only = false
 code_mode_host = false
 apps = false
 browser_use = false
@@ -356,7 +377,7 @@ multi_agent = false
 [memories]
 generate_memories = false
 use_memories = false
-`, baseURL, modelIdleTimeout(config).Milliseconds())
+`, catalogPath, modelgateway.CodexModel, baseURL, modelIdleTimeout(config).Milliseconds())
 	if err = os.WriteFile(filepath.Join(home, "config.toml"), []byte(policy), 0600); err != nil {
 		return nil, false, err
 	}
@@ -378,7 +399,7 @@ use_memories = false
 	for _, tool := range tools {
 		dynamic = append(dynamic, map[string]any{"type": "function", "name": tool.Name, "description": tool.Description, "inputSchema": tool.Parameters, "deferLoading": false})
 	}
-	params := map[string]any{"model": config.Model, "modelProvider": "kael", "cwd": workspace, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never", "environments": []any{}, "dynamicTools": dynamic, "developerInstructions": instructions(input), "config": map[string]any{
+	params := map[string]any{"model": modelgateway.CodexModel, "modelProvider": "kael", "cwd": workspace, "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never", "environments": []any{}, "dynamicTools": dynamic, "developerInstructions": instructions(input), "config": map[string]any{
 		"model_providers.kael": map[string]any{"name": "Kael", "base_url": upstream.BaseURL(), "env_key": "KAEL_MODEL_API_KEY", "wire_api": "responses", "supports_websockets": false, "request_max_retries": 0, "stream_max_retries": 0, "stream_idle_timeout_ms": modelIdleTimeout(config).Milliseconds()},
 	}}
 	var response struct {
