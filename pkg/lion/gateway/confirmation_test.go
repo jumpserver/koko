@@ -42,11 +42,15 @@ func confirmationAgent(t *testing.T, version, result string) *ssh.Client {
 		defer c.Close()
 		for req := range requests {
 			if req.Type != "svnc-confirm@jumpvnc" || !req.WantReply || len(req.Payload) != 0 {
-				req.Reply(false, nil)
+				if err := req.Reply(false, nil); err != nil {
+					return
+				}
 				continue
 			}
 			if result != "" {
-				req.Reply(true, []byte(result))
+				if err := req.Reply(true, []byte(result)); err != nil {
+					return
+				}
 			}
 		}
 	}()
