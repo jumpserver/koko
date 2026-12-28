@@ -254,6 +254,54 @@ func newTestTunnelSession(sessionID, storageType string) *session.TunnelSession 
 	}
 }
 
+func startTestReplayRecorder(
+	t *testing.T,
+	sessionID string,
+	addr string,
+	maxSize int,
+	apiClient *service.JMService,
+) (*ReplayRecorder, context.CancelFunc) {
+	t.Helper()
+	recorder := &ReplayRecorder{
+		tunnelSession: newTestTunnelSession(sessionID, "server"),
+		SessionId:     sessionID,
+		guacdAddr:     addr,
+		conf:          guacd.NewConfiguration(),
+		info:          guacd.NewClientInformation(),
+		newPartChan:   make(chan struct{}, 1),
+		MaxSize:       maxSize,
+		apiClient:     apiClient,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	recorder.Start(ctx)
+	return recorder, cancel
+}
+
+func assertStopWaitsUntilRelease(
+	t *testing.T,
+	recorder *ReplayRecorder,
+	cancel context.CancelFunc,
+	release func(),
+) {
+	t.Helper()
+	cancel()
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		recorder.Stop()
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Stop() returned before in-flight recording finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+	waitChannel(t, stopDone, 3*time.Second, "Stop() completion after release")
+}
+
 func TestPartRecorderSkipsEmptyAndInvalidSyncArgs(t *testing.T) {
 	addr := startMockGuacdServer(t, nil, func(_ int, _ net.Conn, rw *bufio.ReadWriter, dec *guacd.InstructionDecoder) {
 		_ = writeGuacInstruction(rw, guacd.InstructionClientSync)
@@ -274,22 +322,31 @@ func TestPartRecorderSkipsEmptyAndInvalidSyncArgs(t *testing.T) {
 	}
 	defer joinTunnel.Close()
 
+	const (
+		partFilename = "sess-sync.0.part"
+		metaFilename = "sess-sync.0.part.meta"
+	)
 	dir := t.TempDir()
-	partFilename := "sess-sync.0.part"
 	partPath := filepath.Join(dir, partFilename)
-	metaPath := partPath + MetaSuffix
+	metaPath := filepath.Join(dir, metaFilename)
 	recorder := PartRecorder{
 		Id:           "sess-sync",
 		PartFilename: partFilename,
 		PartFilePath: partPath,
-		MetaFilename: partFilename + MetaSuffix,
+		MetaFilename: metaFilename,
 		MetaFilePath: metaPath,
 		MaxSize:      1024 * 1024,
 	}
 	recorder.Start(context.Background(), joinTunnel)
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("open temp dir root: %v", err)
+	}
+	defer root.Close()
+
 	var meta PartMeta
-	metaBytes, err := os.ReadFile(metaPath)
+	metaBytes, err := root.ReadFile(metaFilename)
 	if err != nil {
 		t.Fatalf("read part meta: %v", err)
 	}
@@ -300,7 +357,7 @@ func TestPartRecorderSkipsEmptyAndInvalidSyncArgs(t *testing.T) {
 		t.Fatalf("unexpected part meta = %+v", meta)
 	}
 
-	rawPart, err := os.ReadFile(partPath)
+	rawPart, err := root.ReadFile(partFilename)
 	if err != nil {
 		t.Fatalf("read part file: %v", err)
 	}
@@ -381,39 +438,12 @@ func TestReplayRecorderStopWaitsForRotatedPartOnCancel(t *testing.T) {
 	t.Cleanup(release)
 
 	sessionID := "sess-rotate-stop"
-	recorder := &ReplayRecorder{
-		tunnelSession: newTestTunnelSession(sessionID, "server"),
-		SessionId:     sessionID,
-		guacdAddr:     addr,
-		conf:          guacd.NewConfiguration(),
-		info:          guacd.NewClientInformation(),
-		newPartChan:   make(chan struct{}, 1),
-		MaxSize:       5 * 1024,
-		apiClient:     uploadServer.apiClient,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	recorder.Start(ctx)
+	recorder, cancel := startTestReplayRecorder(t, sessionID, addr, 5*1024, uploadServer.apiClient)
 
 	waitChannel(t, part0Closed, 3*time.Second, "part 0 rotation completion")
 	waitChannel(t, part1Ready, 3*time.Second, "rotated part 1 start")
 
-	cancel()
-	stopDone := make(chan struct{})
-	go func() {
-		defer close(stopDone)
-		recorder.Stop()
-	}()
-
-	select {
-	case <-stopDone:
-		t.Fatal("Stop() returned before rotated part 1 finished recording")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	release()
-	waitChannel(t, stopDone, 3*time.Second, "Stop() after rotated part 1 finished")
+	assertStopWaitsUntilRelease(t, recorder, cancel, release)
 	if !part1Finished.Load() {
 		t.Fatal("Stop() returned before part 1 handler completed")
 	}
@@ -479,39 +509,12 @@ func TestReplayRecorderCancelDuringRotationHandshakeDoesNotLeaveEmptyTail(t *tes
 	t.Cleanup(release)
 
 	sessionID := "sess-rotate-handshake-cancel"
-	recorder := &ReplayRecorder{
-		tunnelSession: newTestTunnelSession(sessionID, "server"),
-		SessionId:     sessionID,
-		guacdAddr:     addr,
-		conf:          guacd.NewConfiguration(),
-		info:          guacd.NewClientInformation(),
-		newPartChan:   make(chan struct{}, 1),
-		MaxSize:       5 * 1024,
-		apiClient:     uploadServer.apiClient,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	recorder.Start(ctx)
+	recorder, cancel := startTestReplayRecorder(t, sessionID, addr, 5*1024, uploadServer.apiClient)
 
 	waitChannel(t, part0Closed, 3*time.Second, "part 0 completion")
 	waitChannel(t, part1HandshakeEntered, 3*time.Second, "part 1 handshake")
 
-	cancel()
-	stopDone := make(chan struct{})
-	go func() {
-		defer close(stopDone)
-		recorder.Stop()
-	}()
-
-	select {
-	case <-stopDone:
-		t.Fatal("Stop() returned before in-flight part 1 tunnel handshake exited")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	release()
-	waitChannel(t, stopDone, 3*time.Second, "Stop() after part 1 handshake unblocked")
+	assertStopWaitsUntilRelease(t, recorder, cancel, release)
 	waitChannel(t, uploadServer.uploadSuccess, 5*time.Second, "upload success after canceled rotation handshake")
 	waitDirRemoved(t, recorder.RootPath, 3*time.Second)
 
@@ -548,18 +551,7 @@ func TestReplayRecorderConcurrentCancelAndRotationNoRace(t *testing.T) {
 		})
 
 		sessionID := fmt.Sprintf("sess-race-%d", i)
-		recorder := &ReplayRecorder{
-			tunnelSession: newTestTunnelSession(sessionID, "server"),
-			SessionId:     sessionID,
-			guacdAddr:     addr,
-			conf:          guacd.NewConfiguration(),
-			info:          guacd.NewClientInformation(),
-			newPartChan:   make(chan struct{}, 1),
-			MaxSize:       1,
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		recorder.Start(ctx)
+		recorder, cancel := startTestReplayRecorder(t, sessionID, addr, 1, nil)
 
 		waitChannel(t, rotating, 3*time.Second, fmt.Sprintf("iteration %d rotation signal", i))
 
