@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 func TestVideoChunksAreOrderedAndIdempotent(t *testing.T) {

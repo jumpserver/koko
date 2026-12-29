@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/pkg/logger"
-	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 const screenWidth, screenHeight = 1280, 720

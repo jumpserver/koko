@@ -311,6 +311,10 @@ func (c targetTestCore) SessionDisconnect(string) (model.Session, error) {
 
 func (c targetTestCore) UploadReplay(string, string, model.ReplayVersion) error { return nil }
 
+func (c targetTestCore) GetTerminalConfig() (model.TerminalConfig, error) {
+	return model.TerminalConfig{}, nil
+}
+
 func (c targetTestCore) FinishReplyWithSize(string, int64) (model.Session, error) {
 	return model.Session{}, nil
 }

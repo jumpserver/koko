@@ -14,6 +14,7 @@ import (
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 
 	"github.com/jumpserver/koko/pkg/config"
@@ -198,12 +199,7 @@ func (r *ReplayRecorder) GetPartFilenameByIndex(index int) string {
 	return fmt.Sprintf("%s.%d.part", r.SessionId, index)
 }
 
-type PartMeta struct {
-	StartTime int64 `json:"start,omitempty"`
-	EndTime   int64 `json:"end,omitempty"`
-	Duration  int64 `json:"duration,omitempty"`
-	Size      int64 `json:"size,omitempty"`
-}
+type PartMeta = replay.PartMeta
 
 const (
 	PartSuffix = ".part"

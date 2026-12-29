@@ -14,14 +14,13 @@ import (
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 
-	"github.com/jumpserver/koko/pkg/asciinema"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
-	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/webproxy"
 )
@@ -48,8 +47,9 @@ func uploadRemainReplay(jmsService *service.JMService, cutoff time.Time, delay t
 	logger.Infof("Upload %d remaining replays after %s", count, delay)
 	time.Sleep(delay)
 	uploadLegacyReplayFiles(jmsService, replayStorage, replayDir, files)
+	sign := conf.ReplaySignerWithRefresh(jmsService.GetTerminalConfig)
 	for _, recording := range recordings {
-		uploadRemainingRecording(jmsService, replayStorage, recording)
+		uploadRemainingRecording(jmsService, replayStorage, recording, sign)
 	}
 	logger.Info("Upload remain replay done")
 }
@@ -178,9 +178,9 @@ func collectRemainingRecordings(client *service.JMService, recordingsDir string,
 	return recordings
 }
 
-func uploadRemainingRecording(client *service.JMService, storage proxy.ReplayStorage, recording remainingRecording) {
+func uploadRemainingRecording(client *service.JMService, storage proxy.ReplayStorage, recording remainingRecording, sign model.ReplaySigner) {
 	id := filepath.Base(recording.dir)
-	uploaded, err := recoverReplayBundle(client, storage, recording.dir)
+	uploaded, err := recoverReplayBundle(client, storage, recording.dir, sign)
 	if err != nil {
 		logger.Errorf("Recover session %s replay: %v", id, err)
 		recordReplayLifecycle(client, id, model.ReplayUploadFailure, err.Error())
@@ -206,7 +206,7 @@ func finishRecoveredSession(client *service.JMService, id string, lastActivity t
 }
 
 // Rebuild a missing manifest from the local recording before uploading the bundle.
-func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage, dir string) (bool, error) {
+func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage, dir string, sign model.ReplaySigner) (bool, error) {
 	id := filepath.Base(dir)
 	manifest, err := replay.Load(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -215,7 +215,7 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 			return false, videoErr
 		}
 		if !video {
-			err = asciinema.PrepareReplay(dir)
+			err = replay.PrepareCastReplay(dir)
 			if errors.Is(err, replay.ErrEmptyReplay) {
 				return false, nil
 			}
@@ -228,12 +228,11 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 	if err != nil {
 		return false, err
 	}
-	var size int64
-	if manifest.Type == "mp4" && manifest.Protocol != model.ProtocolSSH {
-		size, err = replay.Upload(dir, func(path, _ string) error { return client.UploadReplay(id, path, model.Version5) })
-	} else {
-		size, err = proxy.UploadCastReplay(client, storage, dir)
+	uploader := replay.Uploader{Core: client, Sign: sign}
+	if manifest.Type != "mp4" || manifest.Protocol == model.ProtocolSSH {
+		uploader.Storage = storage
 	}
+	size, err := uploader.Upload(dir)
 	if err != nil {
 		return false, err
 	}
@@ -465,7 +464,7 @@ func isGzipFile(filename string) bool {
 }
 
 func isReplayFile(filename string) (id string, version model.ReplayVersion, ok bool) {
-	if strings.HasSuffix(filename, ".part.cast.gz") {
+	if strings.HasSuffix(filename, model.SuffixPartCastGz) {
 		return "", model.UnKnown, false
 	}
 	suffixesMap := map[string]model.ReplayVersion{

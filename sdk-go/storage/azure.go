@@ -28,10 +28,13 @@ func (a AzureReplayStorage) Upload(gZipFilePath, target string) (err error) {
 		logger.Errorf("Invalid credentials with error: %s", err.Error())
 		return err
 	}
-	p := azblob.NewPipeline(credential, azblob.PipelineOptions{})
 	endpoint := fmt.Sprintf("https://%s.blob.%s/%s", a.AccountName, a.EndpointSuffix, a.ContainerName)
-	URL, _ := url.Parse(endpoint)
-	containerURL := azblob.NewContainerURL(*URL, p)
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid Azure replay endpoint: %w", err)
+	}
+	p := azblob.NewPipeline(credential, azblob.PipelineOptions{})
+	containerURL := azblob.NewContainerURL(*parsed, p)
 	blobURL := containerURL.NewBlockBlobURL(target)
 
 	commonResp, err := azblob.UploadFileToBlockBlob(context.TODO(), file, blobURL, azblob.UploadToBlockBlobOptions{

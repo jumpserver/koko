@@ -1,6 +1,7 @@
 package model
 
 type TerminalConfig struct {
+	TerminalID          string        `json:"TERMINAL_ID"`
 	AssetListPageSize   string        `json:"TERMINAL_ASSET_LIST_PAGE_SIZE"`
 	AssetListSortBy     string        `json:"TERMINAL_ASSET_LIST_SORT_BY"`
 	HeaderTitle         string        `json:"TERMINAL_HEADER_TITLE"`
@@ -14,6 +15,7 @@ type TerminalConfig struct {
 	MaxSessionTime      int           `json:"SECURITY_MAX_SESSION_TIME"`
 	HeartbeatDuration   int           `json:"TERMINAL_HEARTBEAT_INTERVAL"`
 	HostKey             string        `json:"TERMINAL_HOST_KEY"`
+	ReplayCertificate   []string      `json:"REPLAY_SIGNING_CERTIFICATE"`
 	EnableSessionShare  bool          `json:"SECURITY_SESSION_SHARE"`
 	MaxStoreFTPFileSize int           `json:"FTP_FILE_MAX_STORE"`
 	ChatAIEnabled       bool          `json:"CHAT_AI_ENABLED"`

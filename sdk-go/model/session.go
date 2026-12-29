@@ -80,27 +80,33 @@ const (
 	SuffixGz            = ".gz"
 	SuffixReplayGz      = ".replay.gz"
 	SuffixCastGz        = ".cast.gz"
+	SuffixPartCastGz    = ".part.cast.gz"
 	SuffixCast          = ".cast"
 	SuffixGuac          = ".guac"
 	SuffixPartReplay    = ".part.gz"
 	SuffixReplayJson    = ".replay.json"
+	SuffixReplaySig     = ".replay.sig"
 	SuffixReplayMP4     = ".replay.mp4"
 	SuffixReplayPartMp4 = ".part.mp4"
 )
 
 var SuffixVersionMap = map[string]ReplayVersion{
+	SuffixPartCastGz:    Version5,
 	SuffixReplayPartMp4: Version5,
 	SuffixPartReplay:    Version5,
 	SuffixReplayJson:    Version5,
+	SuffixReplaySig:     Version5,
 	SuffixReplayGz:      Version2,
 	SuffixCastGz:        Version3,
 	SuffixReplayMP4:     Version4,
 }
 
 func ParseReplayVersion(gzFile string, defaultValue ReplayVersion) ReplayVersion {
+	// A V5 .part.cast.gz also matches the V3 .cast.gz suffix.
+	longest := 0
 	for suffix, version := range SuffixVersionMap {
-		if strings.HasSuffix(gzFile, suffix) {
-			return version
+		if len(suffix) > longest && strings.HasSuffix(gzFile, suffix) {
+			defaultValue, longest = version, len(suffix)
 		}
 	}
 	return defaultValue

@@ -19,6 +19,33 @@ func (licensedRecordingService) GetPublicSetting() (model.PublicSetting, error) 
 	return model.PublicSetting{ValidLicense: true}, nil
 }
 
+type recordingConfigCore struct {
+	targetTestCore
+	requests int
+}
+
+func (c *recordingConfigCore) GetTerminalConfig() (model.TerminalConfig, error) {
+	c.requests++
+	return model.TerminalConfig{}, os.ErrPermission
+}
+
+func TestRecordingUploadRetriesTerminalConfig(t *testing.T) {
+	core := &recordingConfigCore{}
+	s := Server{coreService: core}
+	result := recordingResult{SessionID: "sid", Path: filepath.Join(t.TempDir(), "sid.0.part.mp4")}
+	if err := os.WriteFile(result.Path, []byte("media"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := s.uploadRecording(result); !errors.Is(err, os.ErrPermission) || core.requests != attempt {
+			t.Fatalf("terminal config requests %d on attempt %d: %v", core.requests, attempt, err)
+		}
+	}
+	if _, err := os.Stat(result.Path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProxySessionOwnsOneRecording(t *testing.T) {
 	const sessionID = "01234567-89ab-4cde-8fab-0123456789ab"
 	root := t.TempDir()

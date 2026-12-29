@@ -482,7 +482,11 @@ func (s *Server) startX11(ctx context.Context, sess ssh.Session, client *srvconn
 	}
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(expires)+1, 0))
 	recorder, err := proxy.NewReplayRecord(info.ID, s.jmsService, proxy.NewReplayStorage(s.jmsService, &cfg),
-		&proxy.ReplyInfo{Session: info, TimeStamp: time.Now()})
+		&proxy.ReplyInfo{
+			Sign:      cfg.ReplaySignerWithRefresh(s.jmsService.GetTerminalConfig),
+			Session:   info,
+			TimeStamp: time.Now(),
+		})
 	if err == nil {
 		err = recorder.ForwardX11(ctx, client.Client, remote, nil)
 	}

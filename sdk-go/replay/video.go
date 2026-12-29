@@ -16,17 +16,21 @@ var ErrEmptyReplay = fmt.Errorf("no recorded session output: %w", os.ErrNotExist
 // PrepareVideoReplay indexes a standalone MP4. A graphical SSH command can
 // produce an empty cast, in which case its X11 capture becomes part zero.
 func PrepareVideoReplay(dir string) error {
+	// A retry must preserve the committed bytes and the signing policy.
+	if _, err := Load(dir); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	m := Manifest{ID: filepath.Base(dir), Type: "mp4"}
-	dst := filepath.Join(dir, m.PartName())
-	part, start, err := videoPart(dst)
+	name := m.PartName()
+	part, start, err := videoPart(dir, name)
 	if errors.Is(err, os.ErrNotExist) {
 		part, start, err = x11Part(dir)
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrEmptyReplay
 		}
 		if err == nil {
-			err = os.Rename(filepath.Join(dir, part.Name), dst)
-			part.Name = m.PartName()
+			err = os.Rename(filepath.Join(dir, part.Name), filepath.Join(dir, name))
+			part.Name = name
 		}
 	}
 	if err != nil {
@@ -39,31 +43,31 @@ func PrepareVideoReplay(dir string) error {
 	}
 	part.End = part.Duration
 	m.DateStart, m.Files = start, []Part{part}
-	return m.publish(dir)
+	return m.publish(dir, nil)
 }
 
 func x11Part(dir string) (Part, time.Time, error) {
-	path := filepath.Join(dir, filepath.Base(dir)+".1.part.mp4")
-	part, start, err := videoPart(path)
+	name := filepath.Base(dir) + ".1.part.mp4"
+	part, start, err := videoPart(dir, name)
 	if !errors.Is(err, os.ErrNotExist) {
 		return part, start, err
 	}
 	// FFmpeg may have closed a complete movie before KoKo could rename it.
 	// Until finalization its mtime is the last write, not the capture start.
-	part, end, err := videoPart(path + ".tmp.mp4")
+	part, end, err := videoPart(dir, name+".tmp.mp4")
 	if err != nil {
 		return Part{}, time.Time{}, err
 	}
 	start = end.Add(-time.Duration(part.Duration) * time.Millisecond)
-	part.Name = filepath.Base(path)
-	return part, start, FinalizeX11Video(path, start, end)
+	part.Name = name
+	return part, start, FinalizeX11Video(filepath.Join(dir, name), start, end)
 }
 
 // FinalizeX11Video publishes the completed MP4 with its capture start as mtime.
 // A failed rename must leave the temporary file dated at the end for recovery.
 func FinalizeX11Video(path string, start, end time.Time) error {
 	tmp := path + ".tmp.mp4"
-	if err := os.Chmod(tmp, 0600); err != nil {
+	if err := os.Chmod(tmp, replayFileMode); err != nil {
 		return err
 	}
 	if err := os.Chtimes(tmp, start, start); err != nil {
@@ -82,8 +86,8 @@ func videoIOError(err error) bool {
 	return errors.As(err, &pathErr) || errors.As(err, &linkErr)
 }
 
-func videoPart(path string) (Part, time.Time, error) {
-	f, err := os.Open(path)
+func videoPart(dir, name string) (Part, time.Time, error) {
+	f, err := os.OpenInRoot(dir, name)
 	if err != nil {
 		return Part{}, time.Time{}, err
 	}

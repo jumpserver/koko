@@ -30,5 +30,6 @@ type FileMeta struct {
 	End      int64  `json:"end"`
 	Duration int64  `json:"duration"`
 	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256,omitempty"`
 	Checksum string `json:"checksum,omitempty"`
 }

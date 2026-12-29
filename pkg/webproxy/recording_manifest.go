@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 // RecoverVideoReplay recognizes both a published MP4 and closed inputs that

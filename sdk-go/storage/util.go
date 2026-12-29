@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
 
@@ -127,6 +128,20 @@ func NewReplayStorage(jmsService *service.JMService, cfg model.ReplayConfig) Rep
 		replayStorage = ServerStorage{StorageType: "server", JmsService: jmsService}
 	}
 	return replayStorage
+}
+
+// NewReplayUploader binds V5 storage and signing to the same terminal configuration.
+func NewReplayUploader(client *service.JMService, cfg model.TerminalConfig) replay.Uploader {
+	var uploader replay.Uploader
+	if client == nil {
+		uploader.Sign = cfg.ReplaySigner()
+		uploader.Storage = GetStorage(cfg.ReplayStorage)
+	} else {
+		uploader.Sign = cfg.ReplaySignerWithRefresh(client.GetTerminalConfig)
+		uploader.Storage = NewReplayStorage(client, cfg.ReplayStorage)
+		uploader.Core = client
+	}
+	return uploader
 }
 
 func NewFTPFileStorage(jmsService *service.JMService, cfg model.ReplayConfig) FTPFileStorage {
