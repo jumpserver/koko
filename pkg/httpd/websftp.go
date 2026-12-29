@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jumpserver/koko/internal/sessiontools"
 	"github.com/jumpserver/koko/pkg/i18n"
@@ -135,8 +136,9 @@ func (h *webSftp) WebsocketCapabilities() map[string]any {
 
 	return map[string]any{
 		"web_sftp": webSftpCapabilities{
-			SchemaVersion:  1,
-			TransferBinary: true,
+			SchemaVersion:   1,
+			TransferBinary:  true,
+			DownloadArchive: 1,
 			FileEditor: webSftpFileEditorCapability{
 				Enabled: readAllowed && writeAllowed,
 				Read:    readAllowed,
@@ -165,28 +167,31 @@ func (h *webSftp) getMCP() *sessiontools.MCPDispatcher {
 }
 
 type webSftpRequest struct {
-	Path            string  `json:"path"`
-	NewName         string  `json:"new_name"`
-	Chunk           bool    `json:"chunk"`
-	Merge           bool    `json:"merge"`
-	OffSet          int64   `json:"offset"`
-	Size            int64   `json:"size"`
-	IsDir           bool    `json:"is_dir"`
-	ExpectedVersion *string `json:"expected_version"`
-	Force           bool    `json:"force"`
-	TransferID      string  `json:"transfer_id"`
-	Length          int64   `json:"length"`
-	SHA256          string  `json:"sha256"`
-	ChunkSize       int64   `json:"chunk_size"`
-	ConflictPolicy  string  `json:"conflict_policy"`
-	Discard         bool    `json:"discard"`
-	Binary          bool    `json:"binary"`
+	Path            string   `json:"path"`
+	Paths           []string `json:"paths"`
+	NewName         string   `json:"new_name"`
+	Chunk           bool     `json:"chunk"`
+	Merge           bool     `json:"merge"`
+	OffSet          int64    `json:"offset"`
+	Size            int64    `json:"size"`
+	IsDir           bool     `json:"is_dir"`
+	ExpectedVersion *string  `json:"expected_version"`
+	Force           bool     `json:"force"`
+	TransferID      string   `json:"transfer_id"`
+	Length          int64    `json:"length"`
+	SHA256          string   `json:"sha256"`
+	ChunkSize       int64    `json:"chunk_size"`
+	ConflictPolicy  string   `json:"conflict_policy"`
+	Discard         bool     `json:"discard"`
+	Binary          bool     `json:"binary"`
 }
 
 type webSftpCapabilities struct {
 	SchemaVersion  int                         `json:"schema_version"`
 	TransferBinary bool                        `json:"transfer_binary"`
 	FileEditor     webSftpFileEditorCapability `json:"file_editor"`
+	// DownloadArchive 1: download accepts paths and streams one zip.
+	DownloadArchive int `json:"download_archive"`
 }
 
 type webSftpFileEditorCapability struct {
@@ -299,15 +304,26 @@ func (h *webSftp) handleList(request *webSftpRequest, response *Message) {
 }
 
 func (h *webSftp) handleDownload(request *webSftpRequest, response *Message) {
-	file, filename, err := h.volume.Download(request.Path, request.IsDir)
-	if err != nil {
-		h.sendError(response, err)
-		return
+	writer := &sftpChunkWriter{h: h, response: response, buf: make([]byte, 0, transferChunkMaxSize)}
+	var filename string
+	var err error
+	switch {
+	case len(request.Paths) > 0:
+		filename, err = h.volume.WriteArchive(writer, request.Paths, false)
+	case request.IsDir:
+		filename, err = h.volume.WriteArchive(writer, []string{request.Path}, true)
+	default:
+		var file io.ReadCloser
+		file, filename, err = h.volume.Download(request.Path)
+		if err == nil {
+			_, err = io.Copy(writer, file)
+			_ = file.Close()
+		}
 	}
-
-	defer file.Close()
-
-	if err := h.streamFileContent(file, response); err != nil {
+	if err == nil {
+		err = writer.Flush()
+	}
+	if err != nil {
 		h.sendError(response, err)
 		return
 	}
@@ -316,30 +332,49 @@ func (h *webSftp) handleDownload(request *webSftpRequest, response *Message) {
 	h.ws.SendMessage(response)
 }
 
-func (h *webSftp) streamFileContent(reader io.Reader, response *Message) error {
-	buf := make([]byte, transferChunkMaxSize)
-	for {
-		select {
-		case <-h.done:
-			return context.Canceled
-		case <-h.ws.done:
-			return context.Canceled
-		default:
-		}
-		n, err := reader.Read(buf)
-		if n > 0 {
-			part := *response
-			part.Type = SFTPBinary
-			part.Raw = append([]byte(nil), buf[:n]...)
-			h.ws.SendMessage(&part)
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
+// sftpChunkWriter sends bytes as SFTPBinary frames of at most cap(buf), so a
+// download streams with bounded memory and stops once the websocket closes.
+// Partial frames also go out every second, keeping the client's idle timer and
+// progress alive while well-compressing archives produce little output.
+type sftpChunkWriter struct {
+	h        *webSftp
+	response *Message
+	buf      []byte
+	sentAt   time.Time
+}
+
+func (w *sftpChunkWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		n := copy(w.buf[len(w.buf):cap(w.buf)], p)
+		w.buf, p, written = w.buf[:len(w.buf)+n], p[n:], written+n
+		if len(w.buf) == cap(w.buf) || time.Since(w.sentAt) > time.Second {
+			if err := w.Flush(); err != nil {
+				return written, err
+			}
 		}
 	}
+	return written, nil
+}
+
+func (w *sftpChunkWriter) Flush() error {
+	select {
+	case <-w.h.done:
+		return context.Canceled
+	case <-w.h.ws.done:
+		return context.Canceled
+	default:
+	}
+	if len(w.buf) == 0 {
+		return nil
+	}
+	part := *w.response
+	part.Type = SFTPBinary
+	part.Raw = append([]byte(nil), w.buf...)
+	w.h.ws.SendMessage(&part)
+	w.buf = w.buf[:0]
+	w.sentAt = time.Now()
+	return nil
 }
 
 func (h *webSftp) handleUpload(request *webSftpRequest, msg *Message, response *Message) {
