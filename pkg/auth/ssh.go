@@ -45,13 +45,14 @@ func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService, finish FinishSSH
 		if req, ok := parseDirectLoginReq(jmsService, ctx); ok {
 			if req.IsToken() {
 				if req.Authenticate(password) {
-					// Reusable credentials and authentication retries may come from
-					// cache. Recheck the current policy before accepting either.
 					if ctx.Err() != nil {
 						return authErr
 					}
 					status, err := jmsService.CheckTokenStatus(req.ConnectToken.Id)
-					if err != nil || status.Code != model.CodePermOk || ctx.Err() != nil {
+					// Core may have just consumed a one-time token for this handshake.
+					// A token reused from another SSH connection must still be valid.
+					if err != nil || status.Code != model.CodePermOk ||
+						(req.tokenFromCache && status.Expired) || ctx.Err() != nil {
 						logger.Errorf("SSH conn[%s] connection token authorization failed", ctx.SessionID())
 						return authErr
 					}
@@ -255,6 +256,7 @@ type DirectLoginAssetReq struct {
 	AccountUsername string
 	AssetTarget     string
 	ConnectToken    *model.ConnectToken
+	tokenFromCache  bool
 }
 
 func (d *DirectLoginAssetReq) Authenticate(password string) bool {
@@ -362,8 +364,11 @@ func parseJMSTokenLoginReq(jmsService *service.JMService, ctx ssh.Context) (*Dir
 			// it from the connection-token cache; reusable tokens ask Core for a
 			// fresh certificate instead.
 			if !connectToken.Account.IsSSHCertificate() {
-				req := DirectLoginAssetReq{ConnectToken: connectToken,
-					Protocol: connectToken.Protocol}
+				req := DirectLoginAssetReq{
+					ConnectToken:   connectToken,
+					Protocol:       connectToken.Protocol,
+					tokenFromCache: true,
+				}
 				return &req, true
 			}
 		}

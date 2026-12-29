@@ -42,7 +42,7 @@ func TestDirectSFTPInteractive(t *testing.T) {
 		return ln
 	}
 	var attempts atomic.Int32
-	var passwordOnly, revoked, platformMFA, slowOTP atomic.Bool
+	var passwordOnly, revoked, expired, platformMFA, slowOTP atomic.Bool
 	asset := &ssh.Server{
 		PasswordHandler: func(_ ssh.Context, pwd string) error {
 			if passwordOnly.Load() && pwd == "stored" {
@@ -73,6 +73,9 @@ func TestDirectSFTPInteractive(t *testing.T) {
 	}
 	target := listen(asset)
 
+	// The SFTP token cache outlives this test's SSH servers.
+	tokenID := fmt.Sprintf("target-%d", time.Now().UnixNano())
+	tokenUser := "JMS-" + tokenID
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -98,21 +101,22 @@ func TestDirectSFTPInteractive(t *testing.T) {
 			if !platformMFA.Load() {
 				t.Error("created asset token before platform MFA")
 			}
-			fmt.Fprint(w, `{"id":"target"}`)
+			fmt.Fprintf(w, `{"id":%q}`, tokenID)
 		case service.SuperConnectTokenSecretURL:
-			fmt.Fprintf(w, `{"id":"target","value":"ticket","protocol":"sftp","expire_at":%d,"user":{"id":"user"},"account":{"username":"asset","secret":"stored"},"platform":{"protocols":[{"name":"sftp","setting":{"sftp_home":"/"}}]},"asset":{"id":"host","name":"host","address":"127.0.0.1","protocols":[{"name":"sftp","port":%d}]}}`, time.Now().Add(time.Hour).Unix(), target.Addr().(*net.TCPAddr).Port)
-		case fmt.Sprintf(service.SuperConnectTokenCheckURL, "target"):
+			fmt.Fprintf(w, `{"id":%q,"value":"ticket","protocol":"sftp","expire_at":%d,"user":{"id":"user"},"account":{"username":"asset","secret":"stored"},"platform":{"protocols":[{"name":"sftp","setting":{"sftp_home":"/"}}]},"asset":{"id":"host","name":"host","address":"127.0.0.1","protocols":[{"name":"sftp","port":%d}]}}`, tokenID, time.Now().Add(time.Hour).Unix(), target.Addr().(*net.TCPAddr).Port)
+		case fmt.Sprintf(service.SuperConnectTokenCheckURL, tokenID):
 			code := model.CodePermOk
 			if revoked.Load() {
 				code = model.CodePermExpired
 			}
-			fmt.Fprintf(w, `{"code":%q}`, code)
+			fmt.Fprintf(w, `{"code":%q,"expired":%t}`, code, expired.Load())
 		default:
 			fmt.Fprint(w, `{"id":"session"}`)
 		}
 	}))
 	defer core.Close()
 	conf := config.GetConf()
+	conf.ConnectionTokenReusable = true
 	conf.AccessKeyFilePath = filepath.Join(t.TempDir(), "key")
 	ak := model.AccessKey{ID: "id", Secret: "0123456789abcdef"}
 	if err := ak.SaveToFile(conf.AccessKeyFilePath); err != nil {
@@ -148,21 +152,23 @@ func TestDirectSFTPInteractive(t *testing.T) {
 			})},
 		})
 	}
-	if client, err := dial("JMS-target", "invalid", "otp"); err == nil {
+	if client, err := dial(tokenUser, "invalid", "otp"); err == nil {
 		client.Close()
 		t.Fatal("accepted invalid JumpServer token")
 	}
 	if attempts.Load() != 0 {
 		t.Fatal("connected to asset before user authentication")
 	}
-	if client, err := dial("JMS-target", "ticket", "wrong"); err == nil {
+	if client, err := dial(tokenUser, "ticket", "wrong"); err == nil {
 		client.Close()
 		t.Fatal("accepted invalid asset OTP")
 	}
 	// Answering the asset slower than SSHTimeout must still succeed.
 	conf.SSHTimeout = 1
 	slowOTP.Store(true)
-	client, err := dial("JMS-target", "ticket", "otp")
+	// Core has already consumed a one-time token when it checks this login.
+	expired.Store(true)
+	client, err := dial(tokenUser, "ticket", "otp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +188,11 @@ func TestDirectSFTPInteractive(t *testing.T) {
 	if got := attempts.Load(); got != 2 {
 		t.Fatalf("got %d asset handshakes, want one failed and one shared", got)
 	}
+	if other, err := dial(tokenUser, "ticket", "otp"); err == nil {
+		other.Close()
+		t.Fatal("accepted an expired token from the SFTP cache on a new SSH connection")
+	}
+	expired.Store(false)
 	revoked.Store(true)
 	if files, err := sftp.NewClient(client); err == nil {
 		files.Close()
@@ -197,7 +208,7 @@ func TestDirectSFTPInteractive(t *testing.T) {
 
 	passwordOnly.Store(true)
 	noninteractive := &gossh.ClientConfig{
-		User: "JMS-target", HostKeyCallback: gossh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second,
+		User: tokenUser, HostKeyCallback: gossh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second,
 		Auth: []gossh.AuthMethod{gossh.Password("ticket")},
 	}
 	batch, err := gossh.Dial("tcp", entry.Addr().String(), noninteractive)
