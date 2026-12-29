@@ -1,23 +1,26 @@
 package proxy
 
 import (
-	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"os/exec"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/jumpserver/koko/pkg/srvconn"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/sdk-go/model"
 )
 
@@ -25,6 +28,9 @@ const (
 	ResourceNamespace = "namespace"
 	ResourcePod       = "pod"
 	ResourceContainer = "container"
+
+	defaultK8sClientTimeout = 15 * time.Second
+	defaultK8sCmdTimeout    = 30 * time.Second
 )
 
 type Container struct {
@@ -45,9 +51,12 @@ type Namespace struct {
 }
 
 type KubernetesClient struct {
-	configName string
-	token      string
-	gateway    *domainGateway
+	mu        sync.RWMutex
+	clientset *kubernetes.Clientset
+	namespace string
+	token     string
+	gateway   *domainGateway
+	done      chan struct{}
 }
 
 func NewKubernetesClient(address, namespace, token string, gateway *model.Gateway) (*KubernetesClient, error) {
@@ -59,8 +68,18 @@ func NewKubernetesClient(address, namespace, token string, gateway *model.Gatewa
 }
 
 func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway *model.Gateway) error {
-	kubeConfigYAML, err := kc.GetKubeConfig(address, namespace, token)
-	if err != nil {
+	var (
+		startedGateway *domainGateway
+		success        bool
+	)
+	defer func() {
+		if success {
+			return
+		}
+		cleanupK8sResources(nil, startedGateway)
+	}()
+
+	if _, err := kc.GetKubeConfig(address, namespace, token); err != nil {
 		return err
 	}
 
@@ -73,7 +92,7 @@ func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway
 		if err = dGateway.Start(); err != nil {
 			return fmt.Errorf("start domain gateway failed: %v", err)
 		}
-		kc.gateway = dGateway
+		startedGateway = dGateway
 		proxyAddr = dGateway.GetListenAddr()
 	}
 
@@ -83,33 +102,42 @@ func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway
 			return err
 		}
 		address = ReplaceURLHostAndPort(originUrl, "127.0.0.1", proxyAddr.Port)
-		kubeConfigYAML, err = kc.GetKubeConfig(address, namespace, token)
-		if err != nil {
+		if _, err = kc.GetKubeConfig(address, namespace, token); err != nil {
 			return err
 		}
 	}
 
 	kubeConf := &rest.Config{
-		Host:        address,
-		BearerToken: token,
+		Host:            address,
+		BearerToken:     token,
+		Timeout:         defaultK8sClientTimeout,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
 	}
-	kubeConf.Insecure = true
 
 	if !srvconn.IsValidK8sUserToken(kubeConf) {
 		return srvconn.ErrValidToken
 	}
 
-	tmpFile, err := os.CreateTemp("", "kubeconfig-*.yaml")
+	listConf := rest.CopyConfig(kubeConf)
+	listConf.Timeout = defaultK8sCmdTimeout
+	clientset, err := kubernetes.NewForConfig(listConf)
 	if err != nil {
-		return fmt.Errorf("error creating temp file: %w", err)
+		return fmt.Errorf("create kubernetes client failed: %w", err)
 	}
-	defer tmpFile.Close()
 
-	if _, err := tmpFile.Write([]byte(kubeConfigYAML)); err != nil {
-		return fmt.Errorf("error writing to temp file: %w", err)
-	}
-	kc.configName = tmpFile.Name()
+	sessionDone := make(chan struct{})
+	kc.mu.Lock()
+	oldDone := kc.done
+	oldGateway := kc.gateway
+	kc.clientset = clientset
+	kc.namespace = strings.TrimSpace(namespace)
 	kc.token = token
+	kc.gateway = startedGateway
+	kc.done = sessionDone
+	kc.mu.Unlock()
+	success = true
+
+	cleanupK8sResources(oldDone, oldGateway)
 	return nil
 }
 
@@ -146,17 +174,30 @@ func (kc *KubernetesClient) GetKubeConfig(address, namespace, token string) (str
 	return string(data), err
 }
 
-var (
-	getNamespacesLineAll     = "kubectl get namespaces -o custom-columns=NAME:.metadata.name --no-headers"
-	getPodsAllNamespacesLine = "kubectl get pods --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,CONTAINER:.spec.containers[*].name --no-headers"
-	getPodsInNamespaceFmt    = "kubectl get pods -n %s -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,CONTAINER:.spec.containers[*].name --no-headers"
-	getCurrentNSLine         = "kubectl config view --minify -o jsonpath='{..namespace}'"
-)
-
 func (kc *KubernetesClient) GetTreeData() (string, error) {
-	env := append(os.Environ(), "KUBECONFIG="+kc.configName)
+	kc.mu.RLock()
+	clientset := kc.clientset
+	configuredNS := kc.namespace
+	token := kc.token
+	done := kc.done
+	kc.mu.RUnlock()
+	if clientset == nil {
+		return "{}", errors.New("kubernetes client is closed")
+	}
 
-	nsList, err := kc.resolveNamespaces(env)
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if done != nil {
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-baseCtx.Done():
+			}
+		}()
+	}
+
+	nsList, err := kc.resolveNamespaces(baseCtx, clientset, configuredNS, token)
 	if err != nil {
 		logger.Debugf("resolveNamespaces failed: %v", err)
 		return "{}", err
@@ -165,30 +206,27 @@ func (kc *KubernetesClient) GetTreeData() (string, error) {
 		return "{}", fmt.Errorf("no accessible namespaces detected for current credentials")
 	}
 
-	podLines, err := kc.listPodsSmart(env, nsList)
+	pods, err := kc.listPodsSmart(baseCtx, clientset, nsList)
 	if err != nil {
 		logger.Debugf("listPodsSmart failed: %v", err)
 		return "{}", err
 	}
 
 	k8sTree := NewTree()
-	for _, line := range podLines {
-		record := strings.Fields(line)
-		if len(record) < 3 {
-			continue
-		}
-		nsName, podName, containerNames := record[0], record[1], record[2]
-		for _, containerName := range strings.Split(containerNames, ",") {
-			if strings.TrimSpace(containerName) == "" {
+	for i := range pods {
+		pod := &pods[i]
+		for j := range pod.Spec.Containers {
+			containerName := strings.TrimSpace(pod.Spec.Containers[j].Name)
+			if containerName == "" {
 				continue
 			}
-			k8sTree.InsertResource(nsName, podName, containerName)
+			k8sTree.InsertResource(pod.Namespace, pod.Name, containerName)
 		}
 	}
 
 	namespaces := make(map[string]*Namespace)
 	for _, ns := range nsList {
-		namespaces[ns] = &Namespace{Name: ns, Type: "namespace"}
+		namespaces[ns] = &Namespace{Name: ns, Type: ResourceNamespace}
 	}
 	for _, ns := range k8sTree.SearchNamespaces() {
 		namespaces[ns.Name] = &ns
@@ -203,15 +241,25 @@ func (kc *KubernetesClient) GetTreeData() (string, error) {
 }
 
 func (kc *KubernetesClient) Close() {
-	var err error
-	if removeErr := os.Remove(kc.configName); removeErr != nil {
-		err = errors.Join(err, fmt.Errorf("failed to remove kubeconfig file: %w", removeErr))
+	kc.mu.Lock()
+	done := kc.done
+	gw := kc.gateway
+	kc.clientset = nil
+	kc.namespace = ""
+	kc.token = ""
+	kc.gateway = nil
+	kc.done = nil
+	kc.mu.Unlock()
+
+	cleanupK8sResources(done, gw)
+}
+
+func cleanupK8sResources(done chan struct{}, gw *domainGateway) {
+	if done != nil {
+		close(done)
 	}
-	if kc.gateway != nil {
-		kc.gateway.Stop()
-	}
-	if err != nil {
-		logger.Error(err)
+	if gw != nil {
+		gw.Stop()
 	}
 }
 
@@ -293,39 +341,86 @@ func (tree *K8sResourceTree) InsertResource(ns, pod, container string) {
 		insert(container, ResourceContainer)
 }
 
-func (kc *KubernetesClient) resolveNamespaces(env []string) ([]string, error) {
-	if curNS := strings.TrimSpace(shellOutOrEmpty(env, getCurrentNSLine)); curNS != "" {
-		return []string{curNS}, nil
+func (kc *KubernetesClient) resolveNamespaces(
+	ctx context.Context,
+	clientset *kubernetes.Clientset,
+	configuredNS, token string,
+) ([]string, error) {
+	if configuredNS != "" {
+		return []string{configuredNS}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	if out, err := runCmd(env, getNamespacesLineAll); err == nil {
-		return nonEmptyLines(out), nil
+	callCtx, cancel := context.WithTimeout(ctx, defaultK8sCmdTimeout)
+	nsResp, err := clientset.CoreV1().Namespaces().List(callCtx, metav1.ListOptions{})
+	cancel()
+	if err == nil {
+		nsList := make([]string, 0, len(nsResp.Items))
+		for i := range nsResp.Items {
+			if name := strings.TrimSpace(nsResp.Items[i].Name); name != "" {
+				nsList = append(nsList, name)
+			}
+		}
+		return nsList, nil
 	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	logger.Debugf("list namespaces failed: %v", err)
 
-	if ns, err := extractNamespaceFromSAToken(kc.token); err == nil && ns != "" {
+	if ns, tokenErr := extractNamespaceFromSAToken(token); tokenErr == nil && ns != "" {
 		return []string{ns}, nil
 	} else {
-		logger.Debugf("extractNamespaceFromSAToken failed: %v", err)
+		logger.Debugf("extractNamespaceFromSAToken failed: %v", tokenErr)
 	}
 
 	return nil, fmt.Errorf("cannot determine accessible namespaces: no list permission, no SA token namespace, no context namespace")
 }
 
-func (kc *KubernetesClient) listPodsSmart(env []string, nsList []string) ([]string, error) {
+func (kc *KubernetesClient) listPodsSmart(
+	ctx context.Context,
+	clientset *kubernetes.Clientset,
+	nsList []string,
+) ([]corev1.Pod, error) {
 	if len(nsList) > 1 {
-		if out, err := runCmd(env, getPodsAllNamespacesLine); err == nil {
-			return nonEmptyLines(out), nil
+		callCtx, cancel := context.WithTimeout(ctx, defaultK8sCmdTimeout)
+		podList, err := clientset.CoreV1().Pods(metav1.NamespaceAll).List(callCtx, metav1.ListOptions{})
+		cancel()
+		if err == nil {
+			return podList.Items, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
 		}
 	}
-	var all []string
+
+	var (
+		all       []corev1.Pod
+		lastErr   error
+		succeeded bool
+	)
 	for _, ns := range nsList {
-		cmd := fmt.Sprintf(getPodsInNamespaceFmt, shellEscape(ns))
-		out, err := runCmd(env, cmd)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		callCtx, cancel := context.WithTimeout(ctx, defaultK8sCmdTimeout)
+		podList, err := clientset.CoreV1().Pods(ns).List(callCtx, metav1.ListOptions{})
+		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			lastErr = err
 			logger.Debugf("list pods in ns %q failed: %v", ns, err)
 			continue
 		}
-		all = append(all, nonEmptyLines(out)...)
+		succeeded = true
+		all = append(all, podList.Items...)
+	}
+	if !succeeded && lastErr != nil {
+		return nil, lastErr
 	}
 	return all, nil
 }
@@ -352,56 +447,11 @@ func extractNamespaceFromSAToken(token string) (string, error) {
 	}
 
 	if v, ok := claims["kubernetes.io/serviceaccount/namespace"]; ok {
-		if ns, ok := v.(string); ok && strings.TrimSpace(ns) != "" {
-			return ns, nil
+		if ns, ok := v.(string); ok {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				return trimmed, nil
+			}
 		}
 	}
 	return "", fmt.Errorf("no serviceaccount namespace claim in token")
-}
-
-func runCmd(env []string, line string) (string, error) {
-	cmd := exec.Command("bash", "-c", line)
-	cmd.Env = env
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-
-	if err != nil {
-		return "", fmt.Errorf("cmd failed: %s, err: %w, stderr: %s", line, err, strings.TrimSpace(stderr.String()))
-	}
-
-	return stdout.String(), nil
-}
-
-func shellOutOrEmpty(env []string, line string) string {
-	out, err := runCmd(env, line)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
-func nonEmptyLines(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	raw := strings.Split(strings.TrimSpace(s), "\n")
-	dst := make([]string, 0, len(raw))
-	for _, v := range raw {
-		v = strings.TrimSpace(v)
-		if v != "" && !strings.HasPrefix(v, "error:") {
-			dst = append(dst, v)
-		}
-	}
-	return dst
-}
-
-func shellEscape(s string) string {
-	if !strings.ContainsAny(s, " \t\n'\"\\$`") {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
