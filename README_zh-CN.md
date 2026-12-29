@@ -18,9 +18,9 @@ Koko 使用 Golang 来实现，名字来自 Dota 英雄 [Kunkka](https://www.dot
 
 ## 通过 TCP 代理接入 SSH 和 SFTP
 
-将环境变量 `TRUSTED_PROXY_CIDRS` 设为直接连接 KoKo 的代理所在的 IPv4 或 IPv6 网段，多个网段用逗号分隔。只信任单个地址时使用 `/32` 或 `/128`。SSH 和 SFTP 接受这些来源发送的 PROXY v1 和 v2 头，拒绝其他来源携带 PROXY 头的连接。未携带该头的客户端仍可正常直连。
+环境变量 `TRUSTED_PROXY_CIDRS` 未设置或留空时，SSH、SFTP 和 Web 代理均不检测 PROXY 协议。如果负载均衡器会发送 PROXY 头，请在升级前设置该变量，否则可能导致连接失败，或使 KoKo 将代理 IP 记录为客户端 IP。
 
-未设置或留空时，SSH 和 SFTP 保留原有行为，接受任意来源的 PROXY 头。若访问控制或审计依赖客户端 IP，请显式指定可信网段。Web 代理共用这份配置，只接受 PROXY v1 TCP 头，留空时不解析 PROXY 头。
+填写直接连接 KoKo 的代理所在的 IPv4 或 IPv6 网段，多个网段用逗号分隔。只信任单个地址时使用 `/32` 或 `/128`。SSH 和 SFTP 接受这些来源发送的 PROXY v1 和 v2 头，拒绝其他来源携带 PROXY 头的连接。未携带该头的客户端仍可正常直连。Web 代理共用这份配置，只接受 PROXY v1 TCP 头。
 
 ## Chen 数据库工作台
 

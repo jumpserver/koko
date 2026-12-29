@@ -35,12 +35,11 @@ type Server struct {
 	proxyPolicy proxyproto.ConnPolicyFunc
 }
 
-func sshProxyPolicy() (proxyproto.ConnPolicyFunc, error) {
-	// Older SSH/SFTP deployments accept both direct clients and optional
-	// PROXY v1/v2 headers. A nil ConnPolicy would require a header.
-	return proxytrust.FromEnv(func(proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
-		return proxyproto.USE, nil
-	})
+func (s *Server) wrapListener(ln net.Listener) net.Listener {
+	if s.proxyPolicy == nil {
+		return ln
+	}
+	return &proxyproto.Listener{Listener: ln, ConnPolicy: s.proxyPolicy}
 }
 
 func (s *Server) Start() {
@@ -50,8 +49,7 @@ func (s *Server) Start() {
 		logger.Errorf("Start SSH server failed: %s", err)
 		return
 	}
-	proxyListener := &proxyproto.Listener{Listener: ln, ConnPolicy: s.proxyPolicy}
-	if err = s.Srv.Serve(proxyListener); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
+	if err = s.Srv.Serve(s.wrapListener(ln)); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
 		logger.Errorf("SSH server stopped unexpectedly: %s", err)
 	}
 }
@@ -65,7 +63,7 @@ func (s *Server) Stop() {
 }
 
 func NewSSHServer(jmsService *service.JMService) *Server {
-	policy, err := sshProxyPolicy()
+	policy, err := proxytrust.FromEnv(nil)
 	if err != nil {
 		logger.Fatalf("Invalid SSH proxy configuration: %s", err)
 	}

@@ -18,9 +18,9 @@ Koko is implemented using Golang, and the name comes from a Dota hero [Kunkka](h
 
 ## SSH and SFTP behind a TCP proxy
 
-Set the `TRUSTED_PROXY_CIDRS` environment variable to the comma-separated IPv4 or IPv6 CIDRs of the proxies that connect directly to KoKo. Use a `/32` or `/128` for a single address. SSH and SFTP accept optional PROXY v1 and v2 headers from those peers and reject headers from other peers. Direct connections without a header still work from any address.
+When `TRUSTED_PROXY_CIDRS` is unset or blank, SSH, SFTP and the Web proxy skip PROXY protocol detection. If your load balancer sends PROXY headers, set this environment variable before upgrading. Otherwise, connections may fail or KoKo may record the proxy's IP instead of the client's.
 
-If the variable is unset or blank, SSH and SFTP retain their legacy behavior and accept headers from any peer. Set the ranges explicitly when relying on client IPs for access control or audit. The Web proxy shares these ranges, accepts only PROXY v1 TCP headers, and leaves header processing disabled when the variable is empty.
+List the IPv4 or IPv6 CIDRs of the proxies that connect directly to KoKo, separated by commas. Use a `/32` or `/128` for a single address. SSH and SFTP accept optional PROXY v1 and v2 headers from those peers and reject headers from other peers. Direct connections without a header still work from any address. The Web proxy uses the same ranges and accepts only PROXY v1 TCP headers.
 
 ## Chen database workspace
 

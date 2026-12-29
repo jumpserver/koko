@@ -4,10 +4,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pires/go-proxyproto"
+
+	"github.com/jumpserver/koko/internal/proxytrust"
 )
 
 func TestSSHProxyProtocol(t *testing.T) {
@@ -24,9 +27,8 @@ func TestSSHProxyProtocol(t *testing.T) {
 		version     byte
 		reject      bool
 	}{
-		{"legacy direct", "", 0, false},
-		{"legacy v1", "", 1, false},
-		{"legacy v2", "  ", 2, false},
+		{"default direct", "", 0, false},
+		{"blank direct", "  ", 0, false},
 		{"trusted direct", trusted, 0, false},
 		{"trusted v1", trusted, 1, false},
 		{"trusted v2", trusted, 2, false},
@@ -36,11 +38,15 @@ func TestSSHProxyProtocol(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("TRUSTED_PROXY_CIDRS", tt.cidrs)
-			policy, err := sshProxyPolicy()
+			policy, err := proxytrust.FromEnv(nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			listener := &proxyproto.Listener{Listener: ln, ConnPolicy: policy}
+			s := Server{proxyPolicy: policy}
+			listener := s.wrapListener(ln)
+			if strings.TrimSpace(tt.cidrs) == "" && listener != ln {
+				t.Fatal("expected the original TCP listener without trusted proxies")
+			}
 			client, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
 			if err != nil {
 				t.Fatal(err)
@@ -84,7 +90,7 @@ func TestSSHProxyProtocol(t *testing.T) {
 func TestInvalidSSHTrustedProxies(t *testing.T) {
 	for _, cidrs := range []string{"127.0.0.1/32,bad", "0.0.0.0/0", "::/0", "::ffff:127.0.0.1/128"} {
 		t.Setenv("TRUSTED_PROXY_CIDRS", cidrs)
-		if _, err := sshProxyPolicy(); err == nil {
+		if _, err := proxytrust.FromEnv(nil); err == nil {
 			t.Errorf("accepted invalid proxy configuration %q", cidrs)
 		}
 	}
