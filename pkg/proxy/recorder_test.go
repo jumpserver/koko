@@ -305,7 +305,7 @@ func TestTerminalCastKeepsOriginalRows(t *testing.T) {
 func TestFTPFileRecordingRanges(t *testing.T) {
 	previous := config.GlobalConfig
 	cfg := config.GetConf()
-	cfg.FTPFileFolderPath = t.TempDir()
+	cfg.FTPFileFolderPath = filepath.Join(t.TempDir(), "ftp_files")
 	config.GlobalConfig = &cfg
 	t.Cleanup(func() { config.GlobalConfig = previous })
 	r := NewFTPFileRecord(nil, storage.FTPServerStorage{StorageType: "server"}, 9)
@@ -329,6 +329,32 @@ func TestFTPFileRecordingRanges(t *testing.T) {
 	f.Finish(&model.FTPLog{ID: "partial"}, -1)
 	if entries, err := os.ReadDir(cfg.FTPFileFolderPath); err != nil || len(entries) != 0 {
 		t.Fatalf("partial recording was retained: %v, %v", entries, err)
+	}
+}
+
+func TestFTPServerUploadNeedsNoPatch(t *testing.T) {
+	id := common.UUID()
+	file := filepath.Join(t.TempDir(), id+".2026-01-01")
+	if err := os.WriteFile(file, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != service.FTPLogListURL+id+"/upload/" {
+			t.Error(r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"url": "/file", "has_file": requests.Add(1) > 1})
+	}))
+	defer core.Close()
+	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewFTPFileRecord(api, recorderstorage.FTPServerStorage{StorageType: "server", JmsService: api}, 9)
+	r.uploadFile(id, file, "")
+	if _, err := os.Stat(file); !os.IsNotExist(err) || requests.Load() != 2 {
+		t.Fatalf("expected one retry and removal after confirmation: %v, requests=%d", err, requests.Load())
 	}
 }
 

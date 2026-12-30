@@ -28,6 +28,24 @@ func (u *UserSftpConn) CheckUploadSize(path string, size int64) error {
 	return con.checkFileSize(size, true)
 }
 
+func (ad *AssetDir) createUploadFile(con *SftpConn, path string, overwrite bool) (*sftp.File, bool, error) {
+	if overwrite {
+		return ad.openUploadFile(con, path, os.O_WRONLY, os.O_CREATE|os.O_TRUNC)
+	}
+	for {
+		file, writeOnly, err := ad.openUploadFile(con, path, os.O_WRONLY, os.O_CREATE|os.O_EXCL)
+		// SFTP v3 reports EEXIST as a generic failure. Only probe on that error.
+		var status *sftp.StatusError
+		if err == nil || !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxFailure {
+			return file, writeOnly, err
+		}
+		if _, statErr := con.client.Lstat(path); statErr != nil {
+			return nil, false, err
+		}
+		path = duplicateUploadPath(path)
+	}
+}
+
 // Native uploads record acknowledged bytes and only need write access.
 // Web transfers may reuse a readable stage to verify duplicate chunks.
 func (ad *AssetDir) openUploadFile(con *SftpConn, path string, access, flags int) (*sftp.File, bool, error) {
@@ -150,17 +168,26 @@ func (ad *AssetDir) commitUploadTemp(sourcePath, targetPath, policy string) (*mo
 	overwrite := policy == "overwrite"
 	if policy == "session" {
 		// IDE uploads inherit the same filename policy as the legacy Create path.
-		targetRealPath = targetConn.uploadTarget(targetRealPath)
 		_, posix := targetConn.client.HasExtension("posix-rename@openssh.com")
 		overwrite = targetConn.IsOverwriteFile() && posix
 	}
 	if overwrite {
 		err = sourceConn.client.PosixRename(sourceRealPath, targetRealPath)
 	} else {
+		suffix := policy == "session" && !targetConn.IsOverwriteFile()
+		stat := targetConn.client.Stat
+		if suffix {
+			stat = targetConn.client.Lstat
+		}
 		var info os.FileInfo
-		if info, err = sourceConn.client.Stat(targetRealPath); err == nil {
+		info, err = stat(targetRealPath)
+		for suffix && err == nil {
+			targetRealPath = duplicateUploadPath(targetRealPath)
+			info, err = stat(targetRealPath)
+		}
+		if err == nil {
 			// Servers without posix-rename can use the editor's replace/restore path.
-			if policy == "session" && targetConn.IsOverwriteFile() && info.Mode().IsRegular() {
+			if policy == "session" && info.Mode().IsRegular() {
 				err = ad.AtomicReplace(sourcePath, targetPath)
 			} else {
 				err = fmt.Errorf("file already exists")

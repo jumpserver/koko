@@ -134,28 +134,29 @@ func (r *FTPFileRecorder) UploadFile(maxRetry int, ftpLogId string) {
 	}
 	logger.Infof("FTPLog %s: FTP File recorder is uploading", info.ftpLog.ID)
 
-	for i := 0; i <= maxRetry; i++ {
-		logger.Infof("Upload FTP file: %s, type: %s", info.absFilePath, r.storage.TypeName())
-		err := r.storage.Upload(info.absFilePath, info.Target)
+	// A fallback must not change the notification path for other uploads.
+	dest := r.storage
+	for maxRetry >= 0 {
+		logger.Infof("Upload FTP file: %s, type: %s", info.absFilePath, dest.TypeName())
+		err := dest.Upload(info.absFilePath, info.Target)
 		if err == nil {
 			_ = os.Remove(info.absFilePath)
-			if err := r.jmsService.FinishFTPFile(info.ftpLog.ID); err != nil {
-				logger.Errorf("FTP file %s upload failed: %s", info.ftpLog.ID, err)
+			if dest.TypeName() != "server" {
+				if err := r.jmsService.FinishFTPFile(info.ftpLog.ID); err != nil {
+					logger.Errorf("FTP file %s upload failed: %s", info.ftpLog.ID, err)
+				}
 			}
 			r.removeFTPFile(info.ftpLog.ID)
-			break
+			return
 		}
 		logger.Errorf("Upload FTP file err: %s", err)
-		// 如果还是失败，上传 server 再传一次
-		if i == maxRetry {
-			if r.storage.TypeName() == "server" {
-				break
-			}
+		if maxRetry == 0 && dest.TypeName() != "server" {
 			logger.Errorf("Session[%s] using server storage retry upload", info.ftpLog.ID)
-			r.storage = storage.FTPServerStorage{StorageType: "server", JmsService: r.jmsService}
-			r.UploadFile(3, info.ftpLog.ID)
-			break
+			dest = storage.FTPServerStorage{StorageType: "server", JmsService: r.jmsService}
+			maxRetry = 3
+			continue
 		}
+		maxRetry--
 	}
 }
 

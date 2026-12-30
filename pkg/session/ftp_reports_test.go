@@ -57,6 +57,9 @@ func TestFTPReportRecovery(t *testing.T) {
 	if !FTPLogPending("a") || WaitFTPLog("a", 0) {
 		t.Fatal("lost the unconfirmed report")
 	}
+	if len(q.confirmed.Load().urgent) != 1 {
+		t.Fatal("waiting file did not request an immediate flush")
+	}
 	flushed := make(chan error, 1)
 	go func() {
 		_, err := q.flush()
@@ -64,6 +67,9 @@ func TestFTPReportRecovery(t *testing.T) {
 	}()
 	if !WaitFTPLog("a", time.Second) {
 		t.Fatal("file still waiting after log confirmation")
+	}
+	if len(q.confirmed.Load().urgent) != 0 {
+		t.Fatal("flush request leaked into the next batch")
 	}
 	if err := q.put(model.FTPLog{ID: "c", DateStart: common.NewNowUTCTime()}); err != nil {
 		t.Fatal(err)
