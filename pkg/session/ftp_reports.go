@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -29,10 +30,34 @@ type ftpOutbox struct {
 	api   *service.JMService
 	wake  chan struct{}
 	after string
+
+	confirmed atomic.Pointer[ftpConfirmation]
+	cleanup   chan ftpCleanup
+}
+
+// Only the latest batch can still be awaiting local cleanup.
+type ftpConfirmation struct {
+	ids  []string
+	next chan struct{}
+}
+
+type ftpCleanup struct {
+	ids  []string
+	done chan error
+}
+
+func (c ftpCleanup) apply(tx *bolt.Tx) error {
+	b := tx.Bucket(ftpBucket)
+	for _, id := range c.ids {
+		if err := b.Delete([]byte(id)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StartFTPReports runs before listeners start. Only metadata is journaled, never
-// credentials or file contents. A synchronous commit precedes the SFTP reply.
+// credentials or file contents. The commit precedes transfer completion.
 func StartFTPReports(ctx context.Context, dir string, api *service.JMService) func() {
 	q, err := openFTPOutbox(dir, api)
 	if err != nil {
@@ -64,7 +89,12 @@ func openFTPOutbox(dir string, api *service.JMService) (*ftpOutbox, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &ftpOutbox{db: db, api: api, wake: make(chan struct{}, 1)}, nil
+	// Share a durable commit between concurrent reports.
+	db.MaxBatchSize = ftpBatchSize
+	db.MaxBatchDelay = 100 * time.Microsecond
+	q := &ftpOutbox{db: db, api: api, wake: make(chan struct{}, 1), cleanup: make(chan ftpCleanup)}
+	q.confirmed.Store(&ftpConfirmation{next: make(chan struct{})})
+	return q, nil
 }
 
 func ReportFTPLog(api *service.JMService, log model.FTPLog) error {
@@ -84,9 +114,21 @@ func (q *ftpOutbox) put(log model.FTPLog) error {
 	if err != nil {
 		return err
 	}
-	if err = q.db.Update(func(tx *bolt.Tx) error {
+	var cleanup ftpCleanup
+	select {
+	case cleanup = <-q.cleanup:
+	default:
+	}
+	err = q.db.Batch(func(tx *bolt.Tx) error {
+		if err := cleanup.apply(tx); err != nil {
+			return err
+		}
 		return tx.Bucket(ftpBucket).Put([]byte(log.ID), data)
-	}); err == nil {
+	})
+	if cleanup.done != nil {
+		cleanup.done <- err
+	}
+	if err == nil {
 		select {
 		case q.wake <- struct{}{}:
 		default:
@@ -98,15 +140,41 @@ func (q *ftpOutbox) put(log model.FTPLog) error {
 // FTPLogPending prevents the payload and has_file update from overtaking the log.
 func FTPLogPending(id string) bool {
 	q := ftpReports.Load()
-	if q == nil {
-		return false
-	}
+	return q != nil && q.pending(id)
+}
+
+func (q *ftpOutbox) pending(id string) bool {
 	var pending bool
 	err := q.db.View(func(tx *bolt.Tx) error {
 		pending = tx.Bucket(ftpBucket).Get([]byte(id)) != nil
 		return nil
 	})
 	return err != nil || pending
+}
+
+// WaitFTPLog waits only for the caller's log. A timeout leaves the file on
+// disk for recovery if Core is unavailable.
+func WaitFTPLog(id string, timeout time.Duration) bool {
+	q := ftpReports.Load()
+	if q == nil {
+		return true
+	}
+	var deadline <-chan time.Time
+	for {
+		// Subscribe before checking the database so a commit cannot be missed.
+		batch := q.confirmed.Load()
+		if slices.Contains(batch.ids, id) || !q.pending(id) {
+			return true
+		}
+		if deadline == nil {
+			deadline = time.After(timeout)
+		}
+		select {
+		case <-batch.next:
+		case <-deadline:
+			return false
+		}
+	}
 }
 
 func (q *ftpOutbox) run(ctx context.Context) {
@@ -135,7 +203,7 @@ func (q *ftpOutbox) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-q.wake:
-			timer.Reset(30 * time.Millisecond)
+			timer.Reset(5 * time.Millisecond)
 		}
 	}
 }
@@ -169,21 +237,36 @@ func (q *ftpOutbox) flush() (bool, error) {
 	if len(confirmed) == 0 {
 		return false, sendErr
 	}
-	var more bool
-	err = q.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(ftpBucket)
-		for _, log := range confirmed {
-			if err := b.Delete([]byte(log.ID)); err != nil {
-				return err
-			}
-		}
-		k, _ := b.Cursor().First()
-		more = k != nil
-		return nil
-	})
+	// Publish successes (including partial batches) before local cleanup.
+	batch := &ftpConfirmation{ids: make([]string, len(confirmed)), next: make(chan struct{})}
+	for i, log := range confirmed {
+		batch.ids[i] = log.ID
+	}
+	close(q.confirmed.Swap(batch).next)
+
 	if sendErr == nil {
 		q.after = ""
 	}
+	// In a stream of small files let the next insert delete the confirmed
+	// rows in the same transaction. Drain idle queues independently.
+	cleanup := ftpCleanup{ids: batch.ids}
+	if len(logs) < ftpBatchSize {
+		cleanup.done = make(chan error, 1)
+		select {
+		case q.cleanup <- cleanup:
+			return true, errors.Join(sendErr, <-cleanup.done)
+		case <-time.After(8 * time.Millisecond):
+		}
+	}
+	var more bool
+	err = q.db.Update(func(tx *bolt.Tx) error {
+		if err := cleanup.apply(tx); err != nil {
+			return err
+		}
+		k, _ := tx.Bucket(ftpBucket).Cursor().First()
+		more = k != nil
+		return nil
+	})
 	return more, errors.Join(sendErr, err)
 }
 

@@ -149,6 +149,7 @@ type SftpFile struct {
 	WriteOnly bool
 
 	cleanupFunc func()
+	logDone     <-chan struct{}
 	uploadLimit int64
 	openInfo    os.FileInfo
 }
@@ -173,7 +174,11 @@ func (s *SftpFile) Close() error {
 	if s.cleanupFunc != nil {
 		s.cleanupFunc()
 	}
-	return s.File.Close()
+	err := s.File.Close()
+	if s.logDone != nil {
+		<-s.logDone
+	}
+	return err
 }
 
 type SftpConn struct {
