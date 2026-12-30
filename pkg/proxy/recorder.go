@@ -481,11 +481,12 @@ func (r *FTPFileRecorder) Begin(size int64) *FTPFileRecording {
 		return nil
 	}
 	dir := config.GetConf().FTPFileFolderPath
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		logger.Errorf("Create FTP audit folder: %s", err)
-		return nil
-	}
 	fd, err := os.CreateTemp(dir, ".upload-*")
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, 0700); err == nil {
+			fd, err = os.CreateTemp(dir, ".upload-*")
+		}
+	}
 	if err != nil {
 		logger.Errorf("Create FTP audit file: %s", err)
 		return nil
@@ -608,10 +609,12 @@ func (f *FTPFileRecording) Finish(log *model.FTPLog, size int64) {
 	dir := filepath.Join(filepath.Dir(tmp), ftpPendingDir)
 	path := filepath.Join(dir, log.ID+"."+log.DateStart.UTC().Format(dateTimeFormat))
 	if err == nil {
-		err = os.MkdirAll(dir, 0700)
-	}
-	if err == nil {
 		err = os.Rename(tmp, path)
+		if os.IsNotExist(err) {
+			if err = os.MkdirAll(dir, 0700); err == nil {
+				err = os.Rename(tmp, path)
+			}
+		}
 	}
 	if err != nil {
 		logger.Errorf("Finalize FTP audit %s: %s", log.ID, err)

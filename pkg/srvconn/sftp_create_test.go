@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -55,4 +56,12 @@ func TestWebSFTPUploadFallback(t *testing.T) {
 		t.Fatalf("native upload should only require write access: %v", err)
 	}
 	file.Close()
+	duplicate, _, err := ad.createUploadFile(conn, "/native", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer duplicate.Close()
+	if !strings.HasPrefix(duplicate.Name(), "/native_duplicate_") {
+		t.Fatalf("reopened an existing upload: %s", duplicate.Name())
+	}
 }

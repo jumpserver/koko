@@ -190,7 +190,12 @@ func (r *FTPFileRecorder) uploadFile(id, path, target string) {
 			logger.Errorf("Upload FTP file %s: %v", id, err)
 			return
 		}
-		// Retrying only the PATCH avoids sending a large payload twice.
+		if storage.TypeName() == "server" {
+			// Core confirms has_file in the upload response, including fallback uploads.
+			removeUploadedFTPFile(id, path)
+			return
+		}
+		// Direct storage still needs a separate, retryable notification.
 		if err := os.Rename(path, path+".sent"); err == nil {
 			path += ".sent"
 		} else {
@@ -201,6 +206,10 @@ func (r *FTPFileRecorder) uploadFile(id, path, target string) {
 		logger.Errorf("Notify FTP file %s upload failed: %v", id, err)
 		return
 	}
+	removeUploadedFTPFile(id, path)
+}
+
+func removeUploadedFTPFile(id, path string) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		logger.Errorf("Remove uploaded FTP file %s: %v", id, err)
 	}

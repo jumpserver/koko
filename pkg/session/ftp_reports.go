@@ -37,8 +37,13 @@ type ftpOutbox struct {
 
 // Only the latest batch can still be awaiting local cleanup.
 type ftpConfirmation struct {
-	ids  []string
-	next chan struct{}
+	ids    []string
+	next   chan struct{}
+	urgent chan struct{}
+}
+
+func newFTPConfirmation() *ftpConfirmation {
+	return &ftpConfirmation{next: make(chan struct{}), urgent: make(chan struct{}, 1)}
 }
 
 type ftpCleanup struct {
@@ -93,7 +98,7 @@ func openFTPOutbox(dir string, api *service.JMService) (*ftpOutbox, error) {
 	db.MaxBatchSize = ftpBatchSize
 	db.MaxBatchDelay = 100 * time.Microsecond
 	q := &ftpOutbox{db: db, api: api, wake: make(chan struct{}, 1), cleanup: make(chan ftpCleanup)}
-	q.confirmed.Store(&ftpConfirmation{next: make(chan struct{})})
+	q.confirmed.Store(newFTPConfirmation())
 	return q, nil
 }
 
@@ -170,6 +175,10 @@ func WaitFTPLog(id string, timeout time.Duration) bool {
 			deadline = time.After(timeout)
 		}
 		select {
+		case batch.urgent <- struct{}{}:
+		default:
+		}
+		select {
 		case <-batch.next:
 		case <-deadline:
 			return false
@@ -181,12 +190,15 @@ func (q *ftpOutbox) run(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	delay := time.Second
+	var urgent <-chan struct{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-urgent:
 		}
+		urgent = nil
 		more, err := q.flush()
 		if err != nil {
 			logger.Errorf("Send FTP operation logs, retry in %s: %v", delay, err)
@@ -203,6 +215,8 @@ func (q *ftpOutbox) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-q.wake:
+			// A waiting file can skip batching, never the retry backoff.
+			urgent = q.confirmed.Load().urgent
 			timer.Reset(5 * time.Millisecond)
 		}
 	}
@@ -238,7 +252,8 @@ func (q *ftpOutbox) flush() (bool, error) {
 		return false, sendErr
 	}
 	// Publish successes (including partial batches) before local cleanup.
-	batch := &ftpConfirmation{ids: make([]string, len(confirmed)), next: make(chan struct{})}
+	batch := newFTPConfirmation()
+	batch.ids = make([]string, len(confirmed))
 	for i, log := range confirmed {
 		batch.ids[i] = log.ID
 	}
