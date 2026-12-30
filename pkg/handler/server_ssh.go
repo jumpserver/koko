@@ -126,7 +126,7 @@ func (s *Server) SFTPHandler(sess ssh.Session) {
 		FileList: sftpHandler,
 	}
 	reqID := common.UUID()
-	logger.Infof("SFTP request %s: Handler start, read/write workers: %d", reqID, sftp.SftpServerWorkerCount)
+	logger.Infof("SFTP request %s: Handler start", reqID)
 	req := sftp.NewRequestServer(sess, handlers)
 	serveErr := req.Serve()
 	if errors.Is(serveErr, io.EOF) {
