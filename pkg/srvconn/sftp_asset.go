@@ -223,8 +223,8 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 		con.DecreaseRef()
 		return nil, err
 	}
-	ftpLog := ad.CreateFTPLog(su, operate, auditFilename, true)
-	f := &SftpFile{File: sf, FTPLog: ftpLog, WriteOnly: writeOnly, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
+	f := &SftpFile{File: sf, WriteOnly: writeOnly, cleanupFunc: con.DecreaseRef, uploadLimit: con.fileSizeLimit(true)}
+	f.FTPLog = ad.createFTPLog(su, operate, auditFilename, true, f)
 	return f, nil
 }
 
@@ -336,11 +336,10 @@ func (ad *AssetDir) openFile(path string, audit bool) (*SftpFile, error) {
 		con.DecreaseRef()
 		return nil, err
 	}
-	var ftpLog *model.FTPLog
+	f := &SftpFile{File: sf, cleanupFunc: con.DecreaseRef, openInfo: info}
 	if audit {
-		ftpLog = ad.CreateFTPLog(su, model.OperateDownload, realPath, true)
+		f.FTPLog = ad.createFTPLog(su, model.OperateDownload, realPath, true, f)
 	}
-	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef, openInfo: info}
 	return f, nil
 }
 
@@ -1294,7 +1293,14 @@ func (ad *AssetDir) close() {
 	}
 }
 
+// Saturated writers fall back to synchronous reporting instead of queuing.
+var ftpLogSlots = make(chan struct{}, 8)
+
 func (ad *AssetDir) CreateFTPLog(su *model.PermAccount, operate, filename string, isSuccess bool) *model.FTPLog {
+	return ad.createFTPLog(su, operate, filename, isSuccess, nil)
+}
+
+func (ad *AssetDir) createFTPLog(su *model.PermAccount, operate, filename string, isSuccess bool, file *SftpFile) *model.FTPLog {
 	sessionId := ""
 	if val, ok := ad.sftpSessions.Load(su.String()); ok {
 		traceSession := val.(*SftpSession)
@@ -1317,9 +1323,28 @@ func (ad *AssetDir) CreateFTPLog(su *model.PermAccount, operate, filename string
 		IsSuccess:  isSuccess,
 		Session:    sessionId,
 	}
-	if err := session.ReportFTPLog(ad.jmsService, data); err != nil {
-		logger.Errorf("Create ftp log err: %s", err)
+	report := func(log model.FTPLog) {
+		if err := session.ReportFTPLog(ad.jmsService, log); err != nil {
+			logger.Errorf("Create ftp log err: %s", err)
+		}
 	}
+	// Overlap the commit with native file I/O. Close waits for it before
+	// acknowledging the transfer and publishing the recording.
+	if file != nil && ad.opts.fromType == model.LoginFromSSH {
+		select {
+		case ftpLogSlots <- struct{}{}:
+			done := make(chan struct{})
+			file.logDone = done
+			go func(log model.FTPLog) {
+				report(log)
+				<-ftpLogSlots
+				close(done)
+			}(data)
+			return &data
+		default:
+		}
+	}
+	report(data)
 	return &data
 }
 

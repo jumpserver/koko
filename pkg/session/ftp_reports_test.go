@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -53,11 +54,22 @@ func TestFTPReportRecovery(t *testing.T) {
 	defer q.db.Close()
 	ftpReports.Store(q)
 	defer ftpReports.Store(nil)
-	if !FTPLogPending("a") {
+	if !FTPLogPending("a") || WaitFTPLog("a", 0) {
 		t.Fatal("lost the unconfirmed report")
 	}
-	if more, err := q.flush(); err != nil || more || FTPLogPending("a") {
-		t.Fatalf("batch not confirmed: %v", err)
+	flushed := make(chan error, 1)
+	go func() {
+		_, err := q.flush()
+		flushed <- err
+	}()
+	if !WaitFTPLog("a", time.Second) {
+		t.Fatal("file still waiting after log confirmation")
+	}
+	if err := q.put(model.FTPLog{ID: "c", DateStart: common.NewNowUTCTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-flushed; err != nil || FTPLogPending("a") || FTPLogPending("b") || !FTPLogPending("c") {
+		t.Fatalf("expected only the next report to remain: %v", err)
 	}
 }
 
@@ -82,9 +94,19 @@ func TestFTPReportIsolatesRejectedRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := ftpOutbox{api: api}
-	confirmed, err := q.send([]model.FTPLog{{ID: "a"}, {ID: "b"}, {ID: "c"}})
-	if err == nil || len(confirmed) != 2 || confirmed[0].ID != "a" || confirmed[1].ID != "c" {
-		t.Fatalf("expected only a and c to be confirmed, got %v, %v", confirmed, err)
+	q, err := openFTPOutbox(t.TempDir(), api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.db.Close()
+	ftpReports.Store(q)
+	defer ftpReports.Store(nil)
+	for _, id := range []string{"a", "b", "c"} {
+		if err := q.put(model.FTPLog{ID: id, DateStart: common.NewNowUTCTime()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := q.flush(); err == nil || !WaitFTPLog("a", 0) || WaitFTPLog("b", 0) || !WaitFTPLog("c", 0) {
+		t.Fatal("only accepted logs should release their files")
 	}
 }

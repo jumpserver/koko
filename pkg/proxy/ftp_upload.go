@@ -171,13 +171,8 @@ func retryFTP(send func() error) error {
 }
 
 func (r *FTPFileRecorder) uploadFile(id, path, target string) {
-	// The log is usually confirmed within one batch. A long outage leaves the
-	// payload on disk for the next scan, without tying up an upload worker.
-	for delay := 50 * time.Millisecond; session.FTPLogPending(id); delay *= 2 {
-		if delay > time.Second {
-			return
-		}
-		time.Sleep(delay)
+	if !session.WaitFTPLog(id, 1500*time.Millisecond) {
+		return
 	}
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return
