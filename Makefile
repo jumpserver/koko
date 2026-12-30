@@ -70,7 +70,6 @@ chen-resources:
 .PHONY: bundle-resources
 bundle-resources: chen-resources
 	cp tools/usql/UPSTREAM-LICENSE "$(DESTDIR)/licenses/usql-LICENSE"
-	cp pkg/handler/third_party/sftp/LICENSE "$(DESTDIR)/licenses/sftp-LICENSE"
 
 all:
 	$(call make_artifact_full,darwin,arm64)

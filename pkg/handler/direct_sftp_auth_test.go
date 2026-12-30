@@ -22,13 +22,6 @@ import (
 	"github.com/jumpserver/koko/pkg/config"
 )
 
-// An upstream version bump can bypass the versioned replacement in go.mod.
-func TestSFTPServerWorkerCount(t *testing.T) {
-	if sftp.SftpServerWorkerCount != 32 {
-		t.Fatalf("SFTP workers = %d, want 32", sftp.SftpServerWorkerCount)
-	}
-}
-
 // Exercise both SSH handshakes and the SFTP subsystem. Core is the only
 // external service replaced here.
 func TestDirectSFTPInteractive(t *testing.T) {
