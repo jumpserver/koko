@@ -1,7 +1,9 @@
 package recorderstorage
 
 import (
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -19,6 +21,8 @@ type S3ReplayStorage struct {
 	Endpoint  string
 }
 
+var s3Clients clientCache[S3ReplayStorage, s3manager.Uploader]
+
 func (s S3ReplayStorage) Upload(gZipFilePath, target string) (err error) {
 
 	file, err := os.Open(gZipFilePath)
@@ -27,23 +31,28 @@ func (s S3ReplayStorage) Upload(gZipFilePath, target string) (err error) {
 		return err
 	}
 	defer file.Close()
-	s3Config := &aws.Config{
-		Endpoint:         aws.String(s.Endpoint),
-		Region:           aws.String(s.Region),
-		S3ForcePathStyle: aws.Bool(true),
-	}
-	if s.AccessKey != "" && s.SecretKey != "" {
-		s3Config.Credentials = credentials.NewStaticCredentials(s.AccessKey, s.SecretKey, "")
-	}
-	sess, err := session.NewSession(s3Config)
+	uploader, err := s3Clients.get(s, func() (*s3manager.Uploader, error) {
+		s3Config := &aws.Config{
+			HTTPClient:       &http.Client{Timeout: 20 * time.Minute},
+			Endpoint:         aws.String(s.Endpoint),
+			Region:           aws.String(s.Region),
+			S3ForcePathStyle: aws.Bool(true),
+		}
+		if s.AccessKey != "" && s.SecretKey != "" {
+			s3Config.Credentials = credentials.NewStaticCredentials(s.AccessKey, s.SecretKey, "")
+		}
+		sess, err := session.NewSession(s3Config)
+		if err != nil {
+			return nil, err
+		}
+		return s3manager.NewUploader(sess, func(u *s3manager.Uploader) {
+			u.PartSize = 64 * 1024 * 1024 // 64MB per part
+			u.Concurrency = 2
+		}), nil
+	})
 	if err != nil {
-		logger.Errorf("S3 new session failed: %s", err)
 		return err
 	}
-
-	uploader := s3manager.NewUploader(sess, func(u *s3manager.Uploader) {
-		u.PartSize = 64 * 1024 * 1024 // 64MB per part
-	})
 	_, err = uploader.Upload(&s3manager.UploadInput{
 		Bucket: aws.String(s.Bucket),
 		Key:    aws.String(target),

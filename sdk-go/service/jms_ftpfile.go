@@ -1,16 +1,40 @@
 package service
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"net/http"
+)
 
 func (s *JMService) UploadFTPFile(fid, file string) error {
-	var res map[string]interface{}
+	var res struct {
+		URL string `json:"url"`
+	}
 	url := fmt.Sprintf(FTPLogFileURL, fid)
-	return s.authClient.PostFileWithFields(url, file, nil, &res)
+	if err := s.authClient.PostAuditFile(url, file, &res); err != nil {
+		return err
+	}
+	if res.URL == "" {
+		return errors.New("FTP file upload was not confirmed")
+	}
+	return nil
 }
 
 func (s *JMService) FinishFTPFile(fid string) error {
 	data := map[string]bool{"has_file": true}
 	url := fmt.Sprintf(FTPLogUpdateURL, fid)
-	_, err := s.authClient.Patch(url, data, nil)
-	return err
+	var result struct {
+		HasFile bool `json:"has_file"`
+	}
+	resp, err := s.authClient.Patch(url, data, &result)
+	if resp != nil && resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !result.HasFile {
+		return errors.New("FTP file notification was not confirmed")
+	}
+	return nil
 }

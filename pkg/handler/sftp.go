@@ -3,7 +3,6 @@ package handler
 import (
 	"io"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
@@ -78,26 +77,7 @@ func (s *SftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		return nil, err
 	}
 
-	go func() {
-		<-r.Context().Done()
-
-		fileInfo, err2 := f.Stat()
-		if err2 != nil {
-			logger.Errorf("Get file %s stat err: %s", r.Filepath, err2)
-			return
-		}
-
-		if err1 := s.recorder.ChunkedRecord(f.FTPLog, f, 0, fileInfo.Size()); err1 != nil {
-			logger.Errorf("Record file %s err: %s", r.Filepath, err1)
-		}
-
-		if err := f.Close(); err != nil {
-			logger.Errorf("Remote sftp file %s close err: %s", r.Filepath, err)
-		}
-		logger.Infof("Sftp file write %s done", r.Filepath)
-		s.recorder.FinishFTPFile(f.FTPLog.ID)
-	}()
-	return NewWriterAt(f, s.recorder), err
+	return &sftpTransfer{file: f, record: s.recorder.Begin(-1), size: -1}, nil
 }
 
 func (s *SftpHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
@@ -106,28 +86,15 @@ func (s *SftpHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	fileInfo, err := f.Stat()
+	if !s.recorder.Enabled() || f.FTPLog == nil {
+		return &sftpTransfer{file: f}, nil
+	}
+	info, err := f.OpenInfo()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-
-	go func() {
-		<-r.Context().Done()
-
-		if err1 := s.recorder.ChunkedRecord(f.FTPLog, f, 0, fileInfo.Size()); err1 != nil {
-			logger.Errorf("Record file %s err: %s", r.Filepath, err1)
-		}
-
-		if err2 := f.Close(); err2 != nil {
-			logger.Errorf("Remote sftp file %s close err: %s", r.Filepath, err2)
-		}
-
-		logger.Infof("Sftp File read %s done", r.Filepath)
-		s.recorder.FinishFTPFile(f.FTPLog.ID)
-	}()
-	// 包裹一层，兼容 WinSCP 目录的批量下载
-	return NewReaderAt(f), err
+	return &sftpTransfer{file: f, record: s.recorder.Begin(info.Size()), size: info.Size()}, nil
 }
 
 func (s *SftpHandler) Close() {
@@ -148,27 +115,45 @@ func (f listerat) ListAt(ls []os.FileInfo, offset int64) (int, error) {
 	return n, nil
 }
 
-func NewWriterAt(f *srvconn.SftpFile, recorder *proxy.FTPFileRecorder) io.WriterAt {
-	return &clientReadWritAt{f: f, mu: new(sync.RWMutex), recorder: recorder}
+// RequestServer drains all outstanding reads/writes before closing a handle.
+type sftpTransfer struct {
+	file   *srvconn.SftpFile
+	record *proxy.FTPFileRecording
+	size   int64
 }
 
-func NewReaderAt(f *srvconn.SftpFile) io.ReaderAt {
-	return &clientReadWritAt{f: f, mu: new(sync.RWMutex)}
+func (f *sftpTransfer) WriteAt(p []byte, off int64) (int, error) {
+	n, err := f.file.WriteAt(p, off)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		f.record.Discard()
+	} else {
+		f.record.RecordAt(p, off)
+	}
+	return n, err
 }
 
-type clientReadWritAt struct {
-	f  *srvconn.SftpFile
-	mu *sync.RWMutex
-
-	recorder *proxy.FTPFileRecorder
+func (f *sftpTransfer) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.file.ReadAt(p, off)
+	if err != nil && err != io.EOF {
+		f.record.Discard()
+	} else {
+		f.record.RecordAt(p[:n], off)
+	}
+	return n, err
 }
 
-func (c *clientReadWritAt) WriteAt(p []byte, off int64) (n int, err error) {
-	return c.f.WriteAt(p, off)
-}
+func (f *sftpTransfer) TransferError(error) { f.record.Discard() }
 
-func (c *clientReadWritAt) ReadAt(p []byte, off int64) (n int, err error) {
-	return c.f.ReadAt(p, off)
+func (f *sftpTransfer) Close() error {
+	if err := f.file.Close(); err != nil {
+		f.record.Discard()
+		return err
+	}
+	f.record.Finish(f.file.FTPLog, f.size)
+	return nil
 }
 
 type wrapperSFTPFileInfo struct {

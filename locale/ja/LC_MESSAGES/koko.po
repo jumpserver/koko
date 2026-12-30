@@ -781,6 +781,9 @@ msgstr "不明な状態"
 msgid "UpArrow"
 msgstr "上向き矢印"
 
+msgid "Upgrade your JumpServer client to upload or save files in the IDE."
+msgstr "IDE でファイルをアップロードまたは保存するには、JumpServer クライアントを更新してください。"
+
 msgid "Upload"
 msgstr "アップロード"
 

@@ -18,25 +18,36 @@ type AzureReplayStorage struct {
 	EndpointSuffix string
 }
 
+var azureClients clientCache[AzureReplayStorage, azblob.ContainerURL]
+
 func (a AzureReplayStorage) Upload(gZipFilePath, target string) (err error) {
 	file, err := os.Open(gZipFilePath)
 	if err != nil {
 		return
 	}
 	defer file.Close()
-	credential, err := azblob.NewSharedKeyCredential(a.AccountName, a.AccountKey)
+	containerURL, err := azureClients.get(a, func() (*azblob.ContainerURL, error) {
+		credential, err := azblob.NewSharedKeyCredential(a.AccountName, a.AccountKey)
+		if err != nil {
+			return nil, err
+		}
+		p := azblob.NewPipeline(credential, azblob.PipelineOptions{})
+		endpoint := fmt.Sprintf("https://%s.blob.%s/%s", a.AccountName, a.EndpointSuffix, a.ContainerName)
+		URL, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		container := azblob.NewContainerURL(*URL, p)
+		return &container, nil
+	})
 	if err != nil {
-		logger.Error("Invalid credentials with error: " + err.Error())
+		return err
 	}
-	p := azblob.NewPipeline(credential, azblob.PipelineOptions{})
-	endpoint := fmt.Sprintf("https://%s.blob.%s/%s", a.AccountName, a.EndpointSuffix, a.ContainerName)
-	URL, _ := url.Parse(endpoint)
-	containerURL := azblob.NewContainerURL(*URL, p)
 	blobURL := containerURL.NewBlockBlobURL(target)
 
 	commonResp, err := azblob.UploadFileToBlockBlob(context.TODO(), file, blobURL, azblob.UploadToBlockBlobOptions{
 		BlockSize:   4 * 1024 * 1024,
-		Parallelism: 16})
+		Parallelism: 4})
 	if err != nil {
 		logger.Errorf("Azure upload file %s failed: %s", gZipFilePath, err)
 		return err

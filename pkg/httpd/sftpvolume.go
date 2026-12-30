@@ -24,12 +24,11 @@ type sftpFileSystem interface {
 	Remove(string) error
 	RemoveDirectory(string) error
 	CheckUploadSize(string, int64) error
-	Create(string) (*srvconn.SftpFile, error)
 	CreateEditorTemp(string, string) (*srvconn.SftpFile, error)
 	Open(string) (*srvconn.SftpFile, error)
 	OpenUploadTemp(string, bool) (*srvconn.SftpFile, error)
 	OpenUploadReader(string) (*srvconn.SftpFile, error)
-	CommitUploadTemp(string, string, bool) (*model.FTPLog, error)
+	CommitUploadWithPolicy(string, string, string) (*model.FTPLog, error)
 	OpenForChecksum(string) (*srvconn.SftpFile, error)
 	AtomicCreate(string, string) (*model.FTPLog, error)
 	AtomicReplace(string, string) error
@@ -45,22 +44,18 @@ type sftpFileSystem interface {
 type sftpVolume struct {
 	conn      sftpFileSystem
 	recorder  *proxy.FTPFileRecorder
-	lock      sync.Mutex
-	writeIdle *sync.Cond
-	uploads   map[int]*sftpUpload
+	lock      sync.RWMutex
+	readIdle  *sync.Cond
 	closed    atomic.Bool
 	closeOnce sync.Once
 
-	transferRead  *cachedTransferFile
-	transferWrite *cachedTransferFile
+	transferRead   *cachedTransferFile
+	writeMu        sync.Mutex
+	writeIdle      *sync.Cond
+	transferWrites map[string]*cachedTransferFile
 
 	openRead  func(string) (transferIO, error)
 	openWrite func(string, bool) (transferIO, error)
-}
-
-type sftpUpload struct {
-	path string
-	file *srvconn.SftpFile
 }
 
 type transferIO interface {
@@ -76,17 +71,23 @@ type doneTransferChunk struct {
 }
 
 type cachedTransferFile struct {
-	id, path  string
-	file      transferIO
-	committed int64
-	inUse     int
-	closing   bool
-	inFlight  map[int64]int64
-	done      map[int64]doneTransferChunk
-	chain     checksumChain
-	digested  int64
+	id, path, target string
+	busy             bool
+	file             transferIO
+	committed        int64
+	total            int64
+	inUse            int
+	closing          bool
+	inFlight         map[int64]int64
+	done             map[int64]doneTransferChunk
+	chain            checksumChain
+	digested         int64
+	resumed          []doneTransferChunk
 
-	readRecord *transferReadRecord
+	record   *proxy.FTPFileRecording
+	readInfo os.FileInfo
+	readLog  *model.FTPLog
+	readEOF  bool
 }
 
 type fileMutationOptions struct {
@@ -96,8 +97,10 @@ type fileMutationOptions struct {
 }
 
 func newSFTPVolume(conn sftpFileSystem, recorder *proxy.FTPFileRecorder) *sftpVolume {
-	u := &sftpVolume{conn: conn, recorder: recorder, uploads: make(map[int]*sftpUpload)}
-	u.writeIdle = sync.NewCond(&u.lock)
+	u := &sftpVolume{conn: conn, recorder: recorder}
+	u.readIdle = sync.NewCond(&u.lock)
+	u.writeIdle = sync.NewCond(&u.writeMu)
+	u.transferWrites = make(map[string]*cachedTransferFile)
 	return u
 }
 
@@ -109,13 +112,16 @@ func (u *sftpVolume) Close() {
 		u.lock.Lock()
 		defer u.lock.Unlock()
 		u.closeTransferReadLocked()
-		u.closeTransferWriteLocked()
-		u.writeIdle.Broadcast()
-		for id, upload := range u.uploads {
-			_ = upload.file.Close()
-			u.discardFileRecord(upload.file)
-			delete(u.uploads, id)
+		u.readIdle.Broadcast()
+		u.writeMu.Lock()
+		for _, c := range u.transferWrites {
+			c.closing = true
+			if c.inUse == 0 {
+				u.closeTransferWriteLocked(c)
+			}
 		}
+		u.writeIdle.Broadcast()
+		u.writeMu.Unlock()
 	})
 }
 
@@ -231,16 +237,4 @@ func (u *sftpVolume) Remove(ctx context.Context, path string, recursive bool, op
 		return u.conn.RemoveDirectory(path)
 	}
 	return u.conn.Remove(path)
-}
-
-func (u *sftpVolume) discardFileRecord(file *srvconn.SftpFile) {
-	if u.recorder != nil && file.FTPLog != nil {
-		u.recorder.DiscardFTPFile(file.FTPLog.ID)
-	}
-}
-
-func (u *sftpVolume) finishFileRecord(file *srvconn.SftpFile) {
-	if u.recorder != nil && file.FTPLog != nil {
-		u.recorder.FinishFTPFile(file.FTPLog.ID)
-	}
 }

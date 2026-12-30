@@ -13,8 +13,12 @@ type OBSReplayStorage struct {
 	SecretKey string
 }
 
+var obsClients clientCache[OBSReplayStorage, obs.ObsClient]
+
 func (o OBSReplayStorage) Upload(gZipFilePath, target string) (err error) {
-	client, err := obs.New(o.AccessKey, o.SecretKey, o.Endpoint)
+	client, err := obsClients.get(o, func() (*obs.ObsClient, error) {
+		return obs.New(o.AccessKey, o.SecretKey, o.Endpoint)
+	})
 	if err != nil {
 		return
 	}

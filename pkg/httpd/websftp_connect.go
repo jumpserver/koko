@@ -108,5 +108,5 @@ func newWebSFTPVolume(ws *UserWebsocket) (*sftpVolume, error) {
 			}}))
 		}
 	}
-	return newSFTPVolume(srvconn.NewUserSftpConn(ws.apiClient, opts...), proxy.GetFTPFileRecorder(ws.apiClient)), nil
+	return newSFTPVolume(srvconn.NewUserSftpConn(ws.apiClient, opts...), proxy.NewFTPFileRecordFromConfig(ws.apiClient, &cfg)), nil
 }

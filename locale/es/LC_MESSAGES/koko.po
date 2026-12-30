@@ -781,6 +781,9 @@ msgstr "Estado desconocido"
 msgid "UpArrow"
 msgstr "Flecha hacia arriba"
 
+msgid "Upgrade your JumpServer client to upload or save files in the IDE."
+msgstr "Actualiza el cliente de JumpServer para subir o guardar archivos en el IDE."
+
 msgid "Upload"
 msgstr "Subir"
 

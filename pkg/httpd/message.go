@@ -14,7 +14,7 @@ type Message struct {
 	Version           int    `json:"version,omitempty"`
 	ResourceSessionID string `json:"resource_session_id,omitempty"`
 	Data              string `json:"data"`
-	Raw               []byte `json:"raw"`
+	Raw               []byte `json:"-"` // Binary frames only.
 	Err               string `json:"err"`
 	ErrorCode         string `json:"error_code,omitempty"`
 
@@ -81,9 +81,8 @@ const (
 	TerminalK8SResize = "TERMINAL_K8S_RESIZE"
 	K8SClose          = "K8S_CLOSE"
 
-	SFTPData           = "SFTP_DATA"
-	SFTPBinary         = "SFTP_BINARY"
-	SFTPTransferBinary = "SFTP_TRANSFER_BINARY"
+	SFTPData   = "SFTP_DATA"
+	SFTPBinary = "SFTP_BINARY"
 
 	TerminalCreate = "TERMINAL_CREATE"
 

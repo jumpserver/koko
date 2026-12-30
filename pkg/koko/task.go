@@ -244,49 +244,22 @@ func recoverReplayBundle(client *service.JMService, storage proxy.ReplayStorage,
 }
 
 // uploadRemainFTPFile 上传遗留的上传下载文件
-func uploadRemainFTPFile(jmsService *service.JMService) {
-	ftpFileDir := config.GetConf().FTPFileFolderPath
-	conf, err := jmsService.GetTerminalConfig()
-	if err != nil {
-		logger.Error(err)
-		return
-	}
-	ftpFileStorage := proxy.NewFTPFileStorage(jmsService, &conf)
-	allRemainFiles := make(map[string]RemainFTPFile)
-	_ = filepath.Walk(ftpFileDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+func uploadRemainFTPFile(cutoff time.Time) {
+	// Walk after the grace period instead of queuing every path in memory.
+	time.Sleep(10 * time.Minute)
+	root := config.GetConf().FTPFileFolderPath
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.IsDir() && strings.HasPrefix(info.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) || !common.IsUUID(info.Name()) {
 			return nil
 		}
-		if ftpFileInfo, ok := parseFTPFilename(info.Name()); ok {
-			allRemainFiles[path] = ftpFileInfo
+		if err = proxy.MigrateLegacyFTPFile(root, path); err != nil {
+			logger.Errorf("Migrate pending FTP file %s: %v", path, err)
 		}
 		return nil
 	})
-	if len(allRemainFiles) == 0 {
-		logger.Info("No remain ftp file to upload")
-		return
-	}
-	logger.Infof("Start upload remain %d ftp files 10 min later ", len(allRemainFiles))
-	time.Sleep(10 * time.Minute)
-
-	for absPath, remainFTPFile := range allRemainFiles {
-		absGzPath := absPath
-		dateTarget, _ := filepath.Rel(ftpFileDir, absGzPath)
-		targetName := strings.Join([]string{proxy.FtpTargetPrefix, dateTarget}, "/")
-		logger.Infof("Upload FTP file: %s, target: %s, type: %s", absGzPath,
-			targetName, ftpFileStorage.TypeName())
-		if err = ftpFileStorage.Upload(absGzPath, targetName); err != nil {
-			logger.Errorf("Upload remain FTP file %s failed: %s", absGzPath, err)
-			continue
-		}
-		if err := jmsService.FinishFTPFile(remainFTPFile.Id); err != nil {
-			logger.Errorf("Notify FTP file %s upload failed: %s", remainFTPFile.Id, err)
-			continue
-		}
-		_ = os.Remove(absGzPath)
-		logger.Infof("Upload remain FTP file %s success", absGzPath)
-	}
-	logger.Info("Upload remain FTP file done")
 }
 
 // keepHeartbeat 保持心跳
@@ -473,10 +446,6 @@ type RemainReplay struct {
 	Version model.ReplayVersion
 }
 
-type RemainFTPFile struct {
-	Id string // FTP log id
-}
-
 func parseReplayFilename(filename string) (replay RemainReplay, ok bool) {
 	// 未压缩的旧录像文件名格式是一个 UUID
 	if len(filename) == 36 {
@@ -487,15 +456,6 @@ func parseReplayFilename(filename string) (replay RemainReplay, ok bool) {
 	}
 	if replay.Id, replay.Version, ok = isReplayFile(filename); ok {
 		replay.IsGzip = isGzipFile(filename)
-	}
-	return
-}
-
-func parseFTPFilename(filename string) (ftpFile RemainFTPFile, ok bool) {
-	if len(filename) == 36 {
-		ftpFile.Id = filename
-		ok = true
-		return
 	}
 	return
 }

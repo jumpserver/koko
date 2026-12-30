@@ -249,7 +249,7 @@ func (e *webSFTPAgentToolExecutor) SaveText(
 	}
 	entry, err := e.volume.SaveFile(
 		ctx, path,
-		bytes.NewReader([]byte(content)),
+		[]byte(content),
 		int64(len(content)),
 		fileMutationOptions{expectedVersion: &volumeExpectedVersion, confined: true},
 	)

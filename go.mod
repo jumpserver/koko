@@ -257,6 +257,9 @@ replace github.com/jumpserver/koko/sdk-go => ./sdk-go
 
 replace github.com/gliderlabs/ssh => github.com/jumpserver-dev/ssh v0.3.11
 
+// RequestServer hard-codes its worker count. Keep all KoKo builds on the same patch.
+replace github.com/pkg/sftp v1.13.11 => ./pkg/handler/third_party/sftp
+
 replace github.com/bytebase/omni => github.com/Zxc4wonder/omni v0.0.0-20261028061125-c1e38b7dfe51
 
 replace github.com/go-db2/go-db2 => ./pkg/chen/third_party/go-db2

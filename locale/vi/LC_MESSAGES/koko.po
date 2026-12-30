@@ -781,6 +781,9 @@ msgstr "Trạng thái không xác định"
 msgid "UpArrow"
 msgstr "Mũi tên lên"
 
+msgid "Upgrade your JumpServer client to upload or save files in the IDE."
+msgstr "Hãy nâng cấp ứng dụng JumpServer để tải lên hoặc lưu tệp trong IDE."
+
 msgid "Upload"
 msgstr "Tải lên"
 

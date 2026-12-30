@@ -781,6 +781,9 @@ msgstr "未知状态"
 msgid "UpArrow"
 msgstr "向上箭头"
 
+msgid "Upgrade your JumpServer client to upload or save files in the IDE."
+msgstr "如需在 IDE 中上传或保存文件，请升级 JumpServer 客户端。"
+
 msgid "Upload"
 msgstr "上传"
 

@@ -4,8 +4,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jumpserver/koko/sdk-go/model"
 )
@@ -73,5 +75,30 @@ func TestHandleResponseFields(t *testing.T) {
 	}
 	if !fields.Result {
 		t.Fatal("upload response lost new fields")
+	}
+}
+
+func TestAuditUploadStall(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("stalled request was not canceled")
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.CreateTemp(t.TempDir(), "audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+	client.Timeout = 100 * time.Millisecond
+	if err := client.PostAuditFile("/upload", file.Name(), nil); err == nil {
+		t.Fatal("stalled upload succeeded")
 	}
 }

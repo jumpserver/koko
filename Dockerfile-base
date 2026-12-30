@@ -72,5 +72,6 @@ COPY go.mod go.sum ./
 COPY pkg/chen/third_party/dm/go.mod ./pkg/chen/third_party/dm/
 COPY pkg/chen/third_party/go-db2/go.mod ./pkg/chen/third_party/go-db2/
 COPY pkg/chen/third_party/go-ora/go.mod ./pkg/chen/third_party/go-ora/
+COPY pkg/handler/third_party/sftp/go.mod ./pkg/handler/third_party/sftp/
 
 RUN go mod download -x

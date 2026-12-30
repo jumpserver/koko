@@ -21,14 +21,17 @@ type sftpBinaryHeader struct {
 	ErrorCode string `json:"error_code,omitempty"`
 }
 
-func encodeSftpBinaryFrame(msg *Message) ([]byte, error) {
-	headerType := msg.Type
-	if headerType == SFTPTransferBinary {
-		headerType = SFTPBinary
+func sftpBinaryPayloadLimit(cmd string) int {
+	if cmd == "save" {
+		return maxWebEditorFileSize
 	}
+	return transferChunkMaxSize
+}
+
+func encodeSftpBinaryFrame(msg *Message) ([]byte, error) {
 	payload, err := json.Marshal(sftpBinaryHeader{
 		Id:        msg.Id,
-		Type:      headerType,
+		Type:      msg.Type,
 		Cmd:       msg.Cmd,
 		Data:      msg.Data,
 		Err:       msg.Err,
@@ -40,7 +43,7 @@ func encodeSftpBinaryFrame(msg *Message) ([]byte, error) {
 	if len(payload) > sftpBinaryJSONMax {
 		return nil, fmt.Errorf("sftp binary header too large")
 	}
-	if len(msg.Raw) > transferChunkMaxSize {
+	if len(msg.Raw) > sftpBinaryPayloadLimit(msg.Cmd) {
 		return nil, fmt.Errorf("sftp binary payload too large")
 	}
 	frame := make([]byte, sftpBinaryHeaderSize+len(payload)+len(msg.Raw))
@@ -55,26 +58,26 @@ func parseSftpBinaryFrame(frame []byte) (*Message, error) {
 	if len(frame) < sftpBinaryHeaderSize || frame[0] != sftpBinaryVersion {
 		return nil, fmt.Errorf("invalid sftp binary frame")
 	}
-	jsonLen := int(binary.BigEndian.Uint32(frame[1:5]))
+	jsonLen := binary.BigEndian.Uint32(frame[1:5])
 	if jsonLen > sftpBinaryJSONMax {
 		return nil, fmt.Errorf("invalid sftp binary header length")
 	}
-	headerEnd := sftpBinaryHeaderSize + jsonLen
+	headerEnd := sftpBinaryHeaderSize + int(jsonLen)
 	if headerEnd > len(frame) {
 		return nil, fmt.Errorf("invalid sftp binary frame")
 	}
 	payload := frame[headerEnd:]
-	if len(payload) > transferChunkMaxSize {
-		return nil, fmt.Errorf("sftp binary payload too large")
-	}
 	var header sftpBinaryHeader
 	if err := json.Unmarshal(frame[sftpBinaryHeaderSize:headerEnd], &header); err != nil {
 		return nil, fmt.Errorf("invalid sftp binary header")
 	}
-	if header.Id == "" || header.Type == "" {
+	if header.Id == "" || header.Type != SFTPData || (header.Cmd != "transfer_write" && header.Cmd != "save") {
 		return nil, fmt.Errorf("invalid sftp binary header")
 	}
-	raw := append([]byte(nil), payload...)
+	if len(payload) > sftpBinaryPayloadLimit(header.Cmd) {
+		return nil, fmt.Errorf("sftp binary payload too large")
+	}
+	// ReadMessage owns this frame for the lifetime of the request.
 	return &Message{
 		Id:        header.Id,
 		Type:      header.Type,
@@ -82,6 +85,6 @@ func parseSftpBinaryFrame(frame []byte) (*Message, error) {
 		Data:      header.Data,
 		Err:       header.Err,
 		ErrorCode: header.ErrorCode,
-		Raw:       raw,
+		Raw:       payload,
 	}, nil
 }

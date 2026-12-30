@@ -28,6 +28,19 @@ func (s *JMService) CreateFileOperationLog(data model.FTPLog) (err error) {
 	return
 }
 
+// CreateFileOperationLogs accepts only the batch endpoint's explicit commit
+// acknowledgement. A proxy login page must not drain the local audit queue.
+func (s *JMService) CreateFileOperationLogs(logs []model.FTPLog) (int, error) {
+	resp, err := s.authClient.Post(FTPLogListURL+"batch/", map[string]any{"logs": logs}, nil)
+	if resp == nil {
+		return 0, err
+	}
+	if err == nil && resp.StatusCode != http.StatusNoContent {
+		err = fmt.Errorf("unexpected FTP batch response: %d", resp.StatusCode)
+	}
+	return resp.StatusCode, err
+}
+
 func (s *JMService) PushSessionCommand(commands []*model.Command) error {
 	var ack string
 	resp, err := s.authClient.Post(SessionCommandURL, commands, &ack)

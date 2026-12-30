@@ -59,6 +59,8 @@ archives:
       - src: pkg/chen/standalone/standalone_backends_example.yaml
         strip_parent: true
       - pkg/chen/third_party/*/LICENSE
+      - src: pkg/handler/third_party/sftp/LICENSE
+        dst: licenses/sftp-LICENSE
       - src: tools/usql/UPSTREAM-LICENSE
         dst: licenses/usql-LICENSE
       - entrypoint.sh
