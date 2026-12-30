@@ -11,6 +11,7 @@ on:
       - 'sdk-go/go.mod'
       - 'sdk-go/go.sum'
       - 'pkg/chen/third_party/*/go.mod'
+      - 'pkg/handler/third_party/sftp/go.mod'
       - 'Dockerfile-base'
   workflow_dispatch:
     inputs:

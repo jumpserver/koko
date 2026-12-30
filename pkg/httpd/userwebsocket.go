@@ -218,7 +218,7 @@ func (userCon *UserWebsocket) writeMessageLoop(ctx context.Context) error {
 			err = userCon.conn.WriteBinary(payload, maxWriteTimeOut)
 		case msg.Type == TerminalBinary:
 			err = userCon.conn.WriteBinary(msg.Raw, maxWriteTimeOut)
-		case msg.Type == SFTPTransferBinary:
+		case msg.Type == SFTPBinary:
 			var payload []byte
 			payload, err = encodeSftpBinaryFrame(msg)
 			if err == nil {

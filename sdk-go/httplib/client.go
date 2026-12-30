@@ -3,6 +3,7 @@ package httplib
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -279,6 +280,30 @@ func (c *Client) UploadFile(reqUrl string, gFile string, res interface{}, params
 }
 
 func (c *Client) PostFileWithFields(reqUrl string, gFile string, fields map[string]string, res interface{}) error {
+	return c.postFile(reqUrl, gFile, fields, res, 0)
+}
+
+// PostAuditFile allows large transfers to exceed the ordinary request timeout,
+// while bounding both a stalled connection and the total time per attempt.
+func (c *Client) PostAuditFile(url, file string, result any) error {
+	return c.postFile(url, file, nil, result, c.Timeout)
+}
+
+type uploadProgress struct {
+	io.Reader
+	timer *time.Timer
+	idle  time.Duration
+}
+
+func (p *uploadProgress) Read(b []byte) (int, error) {
+	n, err := p.Reader.Read(b)
+	if n > 0 {
+		p.timer.Reset(p.idle)
+	}
+	return n, err
+}
+
+func (c *Client) postFile(reqUrl, gFile string, fields map[string]string, res any, idle time.Duration) error {
 	fd, err := os.Open(gFile)
 	if err != nil {
 		return err
@@ -312,11 +337,17 @@ func (c *Client) PostFileWithFields(reqUrl string, gFile string, fields map[stri
 	req.ContentLength = contentLen
 	req.Header.Set("Content-Type", partWriter.FormDataContentType())
 
-	client := http.Client{
-		Jar: c.http.Jar,
-	}
-	if c.cfg.insecure {
-		client.Transport = NewTransport(true)
+	client := *c.http
+	client.Timeout = 0
+	if idle > 0 {
+		// Budget one second per 64 KiB in addition to Core's request timeout.
+		client.Timeout = idle + time.Duration(min(size/(64<<10), 24*60*60))*time.Second
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		timer := time.AfterFunc(idle, cancel)
+		defer timer.Stop()
+		req = req.WithContext(ctx)
+		req.Body = io.NopCloser(&uploadProgress{Reader: bodyReader, timer: timer, idle: idle})
 	}
 	resp, err := client.Do(req)
 	if err != nil {

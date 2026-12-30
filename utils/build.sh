@@ -40,6 +40,7 @@ to_dir="${release_dir}/koko"
 mkdir -p "${to_dir}"
 
 cp -r "${utils_dir}/init-kubectl.sh" "${to_dir}"
+cp pkg/handler/third_party/sftp/LICENSE "${to_dir}/sftp-LICENSE"
 
 for i in koko kubectl helm locale config_example.yml;do
   cp -r $i "${to_dir}"

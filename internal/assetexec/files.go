@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jumpserver/koko/pkg/logger"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -30,10 +29,9 @@ type FileInfo struct {
 }
 
 type FileResult struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	SHA256  string `json:"sha256,omitempty"`
-	fileLog *model.FTPLog
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 func (c *Connection) openSFTP(ctx context.Context, token *model.ConnectToken) error {
@@ -56,30 +54,22 @@ func (c *Connection) openSFTP(ctx context.Context, token *model.ConnectToken) er
 		srvconn.WithLoginFrom(model.LabelField(c.opts.LoginFrom)),
 	)
 	if cfg.MaxStoreFTPFileSize > 0 {
-		c.recorder = proxy.NewFTPFileRecord(c.opts.JMS, proxy.NewFTPFileStorage(c.opts.JMS, &cfg), int64(cfg.MaxStoreFTPFileSize)*1024*1024)
+		c.recorder = proxy.NewFTPFileRecordFromConfig(c.opts.JMS, &cfg)
 	}
 	return c.sftp.ValidateAgentToolConfinement()
 }
 
-// RecordFile archives the validated local snapshot, without reading the asset
-// again. Retention failures do not change the asset operation's result.
-func (c *Connection) RecordFile(result FileResult, source io.ReaderAt) {
-	if c.recorder == nil || result.fileLog == nil || result.Size < 0 || result.Size >= c.recorder.MaxFileSize {
-		return
-	}
-	for offset := int64(0); ; {
-		length := min(int64(64<<10), result.Size-offset)
-		if err := c.recorder.ChunkedRecord(result.fileLog, io.NewSectionReader(source, offset, length), offset, length); err != nil {
-			c.recorder.DiscardFTPFile(result.fileLog.ID)
-			logger.Errorf("Agent FTP file %s retention failed: %v", result.fileLog.ID, err)
-			return
-		}
-		offset += length
-		if offset == result.Size {
-			break
-		}
-	}
-	c.recorder.FinishFTPFile(result.fileLog.ID)
+// The destination and digest writer run first. A retention error must not
+// interrupt a successful download.
+type downloadAudit struct {
+	record *proxy.FTPFileRecording
+	offset int64
+}
+
+func (a *downloadAudit) Write(data []byte) (int, error) {
+	a.record.RecordAt(data, a.offset)
+	a.offset += int64(len(data))
+	return len(data), nil
 }
 
 func (c *Connection) TerminalSessionIDs() []string {
@@ -191,7 +181,7 @@ func (c *Connection) ReadFile(ctx context.Context, name string, dst io.Writer) (
 	}
 	closeFile := sync.OnceValue(file.Close)
 	defer func() { _ = closeFile() }()
-	info, err := file.Stat()
+	info, err := file.OpenInfo()
 	if err != nil {
 		return FileResult{}, err
 	}
@@ -200,17 +190,27 @@ func (c *Connection) ReadFile(ctx context.Context, name string, dst io.Writer) (
 	}
 	stop := context.AfterFunc(ctx, func() { _ = closeFile() })
 	defer stop()
+	return c.copyDownload(ctx, resolved, file, dst, info.Size(), file.FTPLog)
+}
+
+func (c *Connection) copyDownload(ctx context.Context, name string, src io.Reader, dst io.Writer, size int64, log *model.FTPLog) (FileResult, error) {
+	record := c.recorder.Begin(size)
+	defer record.Discard()
 	hash := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(dst, hash), io.LimitReader(file, c.opts.MaxFileBytes+1), make([]byte, 64<<10))
-	result := FileResult{Path: resolved, Size: n, SHA256: hex.EncodeToString(hash.Sum(nil)), fileLog: file.FTPLog}
+	output := io.MultiWriter(dst, hash, &downloadAudit{record: record})
+	n, err := io.CopyBuffer(output, io.LimitReader(src, c.opts.MaxFileBytes+1), make([]byte, 64<<10))
+	result := FileResult{Path: name, Size: n, SHA256: hex.EncodeToString(hash.Sum(nil))}
 	if n > c.opts.MaxFileBytes {
 		return result, errors.New("file grew beyond the transfer limit")
 	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	if err == nil && n != info.Size() {
+	if err == nil && n != size {
 		err = errors.New("file changed during download")
+	}
+	if err == nil {
+		record.Finish(log, n)
 	}
 	return result, err
 }
@@ -251,6 +251,8 @@ func (c *Connection) WriteFile(ctx context.Context, name string, src io.Reader, 
 	defer func() { _ = closeFile(); _ = c.sftp.DiscardUploadTemp(temp) }()
 	stop := context.AfterFunc(ctx, func() { _ = closeFile() })
 	defer stop()
+	record := c.recorder.Begin(size)
+	defer record.Discard()
 	hash := sha256.New()
 	buffer := make([]byte, 64<<10)
 	var copied int64
@@ -262,14 +264,15 @@ func (c *Connection) WriteFile(ctx context.Context, name string, src io.Reader, 
 		n, readErr := io.ReadFull(src, chunk)
 		if n > 0 {
 			written, writeErr := file.WriteAt(chunk[:n], copied)
-			_, _ = hash.Write(chunk[:written])
-			copied += int64(written)
 			if writeErr != nil {
 				return FileResult{}, writeErr
 			}
 			if written != n {
 				return FileResult{}, io.ErrShortWrite
 			}
+			record.RecordAt(chunk[:written], copied)
+			_, _ = hash.Write(chunk[:written])
+			copied += int64(written)
 		}
 		if readErr != nil {
 			return FileResult{}, readErr
@@ -297,7 +300,8 @@ func (c *Connection) WriteFile(ctx context.Context, name string, src io.Reader, 
 	if err != nil {
 		return FileResult{}, err
 	}
-	return FileResult{Path: resolved, Size: copied, SHA256: actual, fileLog: fileLog}, nil
+	record.Finish(fileLog, copied)
+	return FileResult{Path: resolved, Size: copied, SHA256: actual}, nil
 }
 
 func (c *Connection) Mkdir(ctx context.Context, name string) error {

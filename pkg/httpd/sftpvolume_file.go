@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/srvconn"
 )
 
@@ -207,63 +207,80 @@ func (u *sftpVolume) GetFile(path string) (io.ReadCloser, error) {
 		return nil, err
 	}
 
-	fileInfo, err := sf.Stat()
+	if !u.recorder.Enabled() || sf.FTPLog == nil {
+		return sf, nil
+	}
+	fileInfo, err := sf.OpenInfo()
 	if err != nil {
 		_ = sf.Close()
 		return nil, err
 	}
-	size := fileInfo.Size()
-
-	u.recordFileChunk(sf, sf, 0, size)
-	u.finishFileRecord(sf)
-
-	_, _ = sf.Seek(0, io.SeekStart)
-	return sf, nil
+	record := u.recorder.Begin(fileInfo.Size())
+	if record == nil {
+		return sf, nil
+	}
+	return &recordedDownload{file: sf, record: record, size: fileInfo.Size()}, nil
 }
 
-func (u *sftpVolume) UploadFile(path string, reader *bytes.Reader, totalSize int64) error {
-	if totalSize < 0 || int64(reader.Len()) != totalSize {
-		return fmt.Errorf("invalid file size")
+// Wrap Read as well as zip downloads without exposing sftp.File.WriteTo,
+// which would bypass the recording.
+type recordedDownload struct {
+	file         *srvconn.SftpFile
+	record       *proxy.FTPFileRecording
+	offset, size int64
+}
+
+func (d *recordedDownload) Read(p []byte) (int, error) {
+	n, err := d.file.Read(p)
+	if err != nil && err != io.EOF {
+		d.record.Discard()
+	} else {
+		d.record.RecordAt(p[:n], d.offset)
+		d.offset += int64(n)
 	}
-	u.lock.Lock()
-	defer u.lock.Unlock()
-	if u.closed.Load() {
-		return os.ErrClosed
-	}
-	if err := u.conn.CheckUploadSize(path, totalSize); err != nil {
+	return n, err
+}
+
+// Keep SFTP's pipelined reads when io.Copy streams a file into a ZIP.
+func (d *recordedDownload) WriteTo(w io.Writer) (int64, error) {
+	return io.CopyBuffer(w, struct{ io.Reader }{d}, make([]byte, min(max(d.size, 1), transferChunkMaxSize)))
+}
+
+func (d *recordedDownload) Close() error {
+	if err := d.file.Close(); err != nil {
+		d.record.Discard()
 		return err
 	}
-	file, err := u.conn.Create(path)
-	if err != nil {
-		return err
-	}
-	if err := common.ChunkedFileTransfer(file, reader, 0, totalSize); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	u.recordFileChunk(file, reader, 0, totalSize)
-	u.finishFileRecord(file)
+	d.record.Finish(d.file.FTPLog, d.size)
 	return nil
+}
+
+func writeEditorFile(file *srvconn.SftpFile, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	n, err := file.WriteAt(data, 0)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func (u *sftpVolume) SaveFile(
 	ctx context.Context,
 	path string,
-	reader *bytes.Reader,
+	data []byte,
 	totalSize int64,
 	options fileMutationOptions,
 ) (FileInfo, error) {
 	var result FileInfo
-	if totalSize < 0 || int64(reader.Len()) != totalSize {
+	if totalSize < 0 || int64(len(data)) != totalSize {
 		return result, fmt.Errorf("invalid file size")
 	}
 	if totalSize > maxWebEditorFileSize {
 		return result, fmt.Errorf("file exceeds the editor limit")
 	}
-	contentVersion, err := webSftpContentVersion(io.NewSectionReader(reader, 0, totalSize))
+	contentVersion, err := webSftpContentVersion(bytes.NewReader(data))
 	if err != nil {
 		return result, err
 	}
@@ -306,7 +323,7 @@ func (u *sftpVolume) SaveFile(
 	if err != nil {
 		return result, err
 	}
-	if err := common.ChunkedFileTransfer(fd, reader, 0, totalSize); err != nil {
+	if err := writeEditorFile(fd, data); err != nil {
 		_ = fd.Close()
 		return result, err
 	}
@@ -336,8 +353,9 @@ func (u *sftpVolume) SaveFile(
 		return result, err
 	}
 	removeTemp = false
-	u.recordFileChunk(fd, reader, 0, totalSize)
-	u.finishFileRecord(fd)
+	record := u.recorder.Begin(totalSize)
+	record.RecordAt(data, 0)
+	record.Finish(fd.FTPLog, totalSize)
 
 	info, err := u.conn.Stat(path)
 	if err != nil {
@@ -391,70 +409,4 @@ func (u *sftpVolume) verifyExpectedVersion(path, expectedVersion string, verifyC
 		return ErrWebSftpFileConflict
 	}
 	return nil
-}
-
-func (u *sftpVolume) UploadChunk(cid int, path string, offset, dataSize int64, readerAt io.ReaderAt) error {
-	u.lock.Lock()
-	defer u.lock.Unlock()
-	if u.closed.Load() {
-		return os.ErrClosed
-	}
-	if offset < 0 || dataSize < 0 || offset > math.MaxInt64-dataSize {
-		return fmt.Errorf("invalid file range")
-	}
-	if err := u.conn.CheckUploadSize(path, offset+dataSize); err != nil {
-		return err
-	}
-	upload, ok := u.uploads[cid]
-	if ok && upload.path != path {
-		return fmt.Errorf("upload path does not match")
-	}
-	if !ok {
-		file, err := u.conn.Create(path)
-		if err != nil {
-			return err
-		}
-		upload = &sftpUpload{path: path, file: file}
-		u.uploads[cid] = upload
-	}
-	if err := common.ChunkedFileTransfer(upload.file, readerAt, offset, dataSize); err != nil {
-		_ = upload.file.Close()
-		u.discardFileRecord(upload.file)
-		delete(u.uploads, cid)
-		return err
-	}
-	u.recordFileChunk(upload.file, readerAt, offset, dataSize)
-	return nil
-}
-
-func (u *sftpVolume) MergeChunk(cid int, path string) error {
-	u.lock.Lock()
-	defer u.lock.Unlock()
-	if u.closed.Load() {
-		return os.ErrClosed
-	}
-	upload, ok := u.uploads[cid]
-	if !ok {
-		return fmt.Errorf("chunk file not found %d", cid)
-	}
-	if upload.path != path {
-		return fmt.Errorf("upload path does not match")
-	}
-	delete(u.uploads, cid)
-	if err := upload.file.Close(); err != nil {
-		u.discardFileRecord(upload.file)
-		return err
-	}
-	u.finishFileRecord(upload.file)
-	return nil
-}
-
-func (u *sftpVolume) recordFileChunk(file *srvconn.SftpFile, reader io.ReaderAt, offset, size int64) {
-	if u.recorder == nil || file.FTPLog == nil {
-		return
-	}
-	if err := u.recorder.ChunkedRecord(file.FTPLog, reader, offset, size); err != nil {
-		logger.Errorf("Record file err: %s", err)
-		u.discardFileRecord(file)
-	}
 }

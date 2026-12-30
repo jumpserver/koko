@@ -1,7 +1,6 @@
 package httpd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -73,6 +71,15 @@ func (h *webSftp) HandleMessage(msg *Message) {
 			return
 		}
 		msg = parsed
+	} else if msg.Cmd == "upload" || msg.Cmd == "save" {
+		h.ws.SendMessage(&Message{
+			Id: msg.Id, Cmd: msg.Cmd, Type: SFTPData,
+			Err: i18n.NewLang(h.ws.langCode).T("Upgrade your JumpServer client to upload or save files in the IDE."),
+		})
+		return
+	} else if msg.Cmd == "transfer_write" {
+		h.sendError(&Message{Id: msg.Id, Cmd: msg.Cmd, Type: SFTPData}, errors.New("SFTP file data requires a binary frame"))
+		return
 	}
 	if msg.Type == MCPRequest || msg.Type == MCPCancel {
 		h.handleFileToolMessage(msg)
@@ -136,7 +143,7 @@ func (h *webSftp) WebsocketCapabilities() map[string]any {
 	return map[string]any{
 		"web_sftp": webSftpCapabilities{
 			SchemaVersion:  1,
-			TransferBinary: true,
+			TransferBinary: true, // Older Luna clients require this flag to send binary chunks.
 			FileEditor: webSftpFileEditorCapability{
 				Enabled: readAllowed && writeAllowed,
 				Read:    readAllowed,
@@ -167,8 +174,6 @@ func (h *webSftp) getMCP() *sessiontools.MCPDispatcher {
 type webSftpRequest struct {
 	Path            string  `json:"path"`
 	NewName         string  `json:"new_name"`
-	Chunk           bool    `json:"chunk"`
-	Merge           bool    `json:"merge"`
 	OffSet          int64   `json:"offset"`
 	Size            int64   `json:"size"`
 	IsDir           bool    `json:"is_dir"`
@@ -180,7 +185,6 @@ type webSftpRequest struct {
 	ChunkSize       int64   `json:"chunk_size"`
 	ConflictPolicy  string  `json:"conflict_policy"`
 	Discard         bool    `json:"discard"`
-	Binary          bool    `json:"binary"`
 }
 
 type webSftpCapabilities struct {
@@ -237,8 +241,6 @@ func (h *webSftp) prepareDispatch(msg Message) func() {
 			h.handleList(request, &message)
 		case "download":
 			h.handleDownload(request, &message)
-		case "upload":
-			h.handleUpload(request, &msg, &message)
 		case "transfer_read":
 			h.handleTransferRead(request, &message)
 		case "transfer_prepare", "transfer_write", "transfer_status", "transfer_commit", "transfer_cancel":
@@ -266,7 +268,7 @@ func (h *webSftp) checkPermission(command string) error {
 	switch command {
 	case "download", "transfer_read":
 		allowed = token.Actions.EnableDownload()
-	case "upload", "save", "mkdir", "rename", "transfer_prepare", "transfer_write", "transfer_status", "transfer_commit", "transfer_cancel":
+	case "save", "mkdir", "rename", "transfer_prepare", "transfer_write", "transfer_status", "transfer_commit", "transfer_cancel":
 		allowed = token.Actions.EnableUpload()
 	case "rm":
 		allowed = token.Actions.EnableDelete()
@@ -342,37 +344,10 @@ func (h *webSftp) streamFileContent(reader io.Reader, response *Message) error {
 	}
 }
 
-func (h *webSftp) handleUpload(request *webSftpRequest, msg *Message, response *Message) {
-	reader := bytes.NewReader(msg.Raw)
-
-	id, idErr := strconv.Atoi(msg.Id)
-	if idErr != nil {
-		response.Err = idErr.Error()
-		h.ws.SendMessage(response)
-		return
-	}
-	var err error
-	if request.Merge {
-		err = h.volume.MergeChunk(id, request.Path)
-		response.Data = "ok"
-	} else if request.Chunk {
-		err = h.volume.UploadChunk(id, request.Path, request.OffSet, int64(reader.Len()), reader)
-		response.Data = request.Path
-	} else {
-		err = h.volume.UploadFile(request.Path, reader, request.Size)
-		response.Data = "ok"
-	}
-	if err != nil {
-		h.sendError(response, err)
-		return
-	}
-	h.ws.SendMessage(response)
-}
-
 func (h *webSftp) handleSave(request *webSftpRequest, msg *Message, response *Message) {
 	entry, err := h.volume.SaveFile(
 		h.requestContext(), request.Path,
-		bytes.NewReader(msg.Raw),
+		msg.Raw,
 		request.Size,
 		fileMutationOptions{expectedVersion: request.ExpectedVersion, force: request.Force},
 	)

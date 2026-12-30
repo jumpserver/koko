@@ -50,7 +50,9 @@ func TestWebSFTPUploadFallback(t *testing.T) {
 		file.Close()
 	}
 	ad.opts.fromType = model.LoginFromSSH
-	if _, _, err := ad.openUploadFile(conn, "/native", os.O_WRONLY, create); err == nil {
-		t.Fatal("native SFTP requires a readable upload handle")
+	file, writeOnly, err := ad.openUploadFile(conn, "/native", os.O_WRONLY, create)
+	if err != nil || !writeOnly {
+		t.Fatalf("native upload should only require write access: %v", err)
 	}
+	file.Close()
 }

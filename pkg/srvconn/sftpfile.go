@@ -150,6 +150,16 @@ type SftpFile struct {
 
 	cleanupFunc func()
 	uploadLimit int64
+	openInfo    os.FileInfo
+}
+
+// OpenInfo reuses the snapshot taken for download size enforcement.
+// Call Stat to revalidate a file after reading it.
+func (s *SftpFile) OpenInfo() (os.FileInfo, error) {
+	if s.openInfo != nil {
+		return s.openInfo, nil
+	}
+	return s.Stat()
 }
 
 func (s *SftpFile) WriteAt(p []byte, off int64) (int, error) {

@@ -31,10 +31,6 @@ func (s retainedFileStorage) Upload(name, _ string) error {
 	return err
 }
 
-type failedFileSource struct{}
-
-func (failedFileSource) ReadAt([]byte, int64) (int, error) { return 0, io.ErrUnexpectedEOF }
-
 func TestFileRetentionUsesConfiguredStorageAndLimit(t *testing.T) {
 	previous := config.GlobalConfig
 	cfg := config.GetConf()
@@ -48,7 +44,7 @@ func TestFileRetentionUsesConfiguredStorageAndLimit(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, "{}")
+		_, _ = io.WriteString(w, `{"has_file":true}`)
 		finished <- r.URL.Path
 	}))
 	t.Cleanup(core.Close)
@@ -71,16 +67,19 @@ func TestFileRetentionUsesConfiguredStorageAndLimit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := make(chan []byte, 1)
-			conn := &Connection{}
+			conn := &Connection{opts: Options{MaxFileBytes: 1 << 20}}
 			if tc.limit > 0 {
 				conn.recorder = proxy.NewFTPFileRecord(jms, retainedFileStorage{tc.storage, stored}, tc.limit)
 			}
 			log := &model.FTPLog{ID: tc.name, DateStart: common.NewNowUTCTime()}
-			var source io.ReaderAt = bytes.NewReader(payload)
+			source := payload
 			if tc.broken {
-				source = failedFileSource{}
+				source = source[:len(source)-1]
 			}
-			conn.RecordFile(FileResult{Size: int64(len(payload)), fileLog: log}, source)
+			_, err := conn.copyDownload(t.Context(), "/file", bytes.NewReader(source), io.Discard, int64(len(payload)), log)
+			if (err != nil) != tc.broken {
+				t.Fatalf("download error: %v", err)
+			}
 			if tc.kept {
 				select {
 				case path := <-finished:
@@ -97,8 +96,17 @@ func TestFileRetentionUsesConfiguredStorageAndLimit(t *testing.T) {
 				default:
 				}
 			}
-			if _, err := os.Stat(filepath.Join(cfg.FTPFileFolderPath, log.DateStart.UTC().Format("2006-01-02"), log.ID)); !os.IsNotExist(err) {
-				t.Fatal("file retention left a local copy", err)
+			// The uploader removes its local copy after receiving the PATCH response.
+			pattern := filepath.Join(cfg.FTPFileFolderPath, ".pending", log.ID+".*")
+			for deadline := time.Now().Add(time.Second); ; {
+				matches, err := filepath.Glob(pattern)
+				if err == nil && len(matches) == 0 {
+					break
+				}
+				if !tc.kept || time.Now().After(deadline) {
+					t.Fatal("file retention left a local copy", err)
+				}
+				time.Sleep(time.Millisecond)
 			}
 		})
 	}

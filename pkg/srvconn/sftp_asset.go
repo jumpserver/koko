@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,6 +145,20 @@ func (ad *AssetDir) loadAssetDetail() {
 	ad.detailAsset = permAsset
 }
 
+func (con *SftpConn) uploadTarget(realPath string) string {
+	for !con.IsOverwriteFile() {
+		if exitFile := IsExistPath(con.client, realPath); !exitFile {
+			break
+		}
+		oldPath := realPath
+		ext := filepath.Ext(realPath)
+		realPath = fmt.Sprintf("%s_duplicate_%s%s", realPath[:len(realPath)-len(ext)],
+			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
+		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
+	}
+	return realPath
+}
+
 func (ad *AssetDir) Create(path string) (*SftpFile, error) {
 	return ad.create(path, false, path)
 }
@@ -198,15 +213,8 @@ func (ad *AssetDir) create(path string, overwrite bool, auditPath string) (*Sftp
 		}
 		auditFilename = auditRealPath
 	}
-	for !overwrite && !con.IsOverwriteFile() {
-		if exitFile := IsExistPath(con.client, realPath); !exitFile {
-			break
-		}
-		oldPath := realPath
-		ext := filepath.Ext(realPath)
-		realPath = fmt.Sprintf("%s_duplicate_%s%s", realPath[:len(realPath)-len(ext)],
-			strconv.FormatInt(time.Now().Unix(), 10), realPath[len(realPath)-len(ext):])
-		logger.Infof("Change duplicate dir path %s to %s", oldPath, realPath)
+	if !overwrite {
+		realPath = con.uploadTarget(realPath)
 	}
 	sf, writeOnly, err := ad.openUploadFile(con, realPath, os.O_WRONLY, os.O_CREATE|os.O_TRUNC)
 	operate := model.OperateUpload
@@ -311,8 +319,8 @@ func (ad *AssetDir) openFile(path string, audit bool) (*SftpFile, error) {
 	}
 	con.IncreaseRef()
 	sf, err := con.client.Open(realPath)
+	var info os.FileInfo
 	if err == nil && audit && con.fileSizeLimit(false) > 0 {
-		var info os.FileInfo
 		info, err = sf.Stat()
 		if err == nil {
 			err = con.checkFileSize(info.Size(), false)
@@ -332,7 +340,7 @@ func (ad *AssetDir) openFile(path string, audit bool) (*SftpFile, error) {
 	if audit {
 		ftpLog = ad.CreateFTPLog(su, model.OperateDownload, realPath, true)
 	}
-	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef}
+	f := &SftpFile{File: sf, FTPLog: ftpLog, cleanupFunc: con.DecreaseRef, openInfo: info}
 	return f, nil
 }
 
@@ -390,24 +398,33 @@ func (ad *AssetDir) ReadDirWithCurrentPath(path string) (
 	defer con.DecreaseRef()
 	res, err = con.client.ReadDir(realPath)
 	isRootAccount := con.token.Account.Username == "root"
-	fileInfoList := make([]os.FileInfo, 0, len(res))
-	for i := 0; i < len(res); i++ {
-		info := NewSftpFileInfo(res[i], isRootAccount, ad.isFromWebTerminal)
-		if !ad.ShowHidden && strings.HasPrefix(info.Name(), ".") {
+	// Resolve links for clients such as MobaXterm without serializing one
+	// remote round trip per link. Each worker owns one position in the list.
+	var links sync.WaitGroup
+	limit := make(chan struct{}, 4)
+	for i, entry := range res {
+		if !ad.ShowHidden && strings.HasPrefix(entry.Name(), ".") {
+			res[i] = nil
 			continue
 		}
-		//  兼容 MobaXterm, 打开软连接目录
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkPath := filepath.Join(realPath, info.Name())
-			linkInfo, err1 := con.client.Stat(linkPath)
-			if err1 != nil {
-				logger.Errorf("ReadDir get link info err: %s", err1)
-				continue
-			}
-			info = NewSftpFileInfo(linkInfo, isRootAccount, ad.isFromWebTerminal)
+		if entry.Mode()&os.ModeSymlink == 0 {
+			res[i] = NewSftpFileInfo(entry, isRootAccount, ad.isFromWebTerminal)
+			continue
 		}
-		fileInfoList = append(fileInfoList, info)
+		limit <- struct{}{}
+		links.Go(func() {
+			defer func() { <-limit }()
+			info, statErr := con.client.Stat(filepath.Join(realPath, entry.Name()))
+			if statErr != nil {
+				logger.Errorf("ReadDir get link info err: %s", statErr)
+				res[i] = nil
+				return
+			}
+			res[i] = NewSftpFileInfo(info, isRootAccount, ad.isFromWebTerminal)
+		})
 	}
+	links.Wait()
+	fileInfoList := slices.DeleteFunc(res, func(entry os.FileInfo) bool { return entry == nil })
 	return fileInfoList, currentPath, err
 }
 
@@ -1300,7 +1317,7 @@ func (ad *AssetDir) CreateFTPLog(su *model.PermAccount, operate, filename string
 		IsSuccess:  isSuccess,
 		Session:    sessionId,
 	}
-	if err := ad.jmsService.CreateFileOperationLog(data); err != nil {
+	if err := session.ReportFTPLog(ad.jmsService, data); err != nil {
 		logger.Errorf("Create ftp log err: %s", err)
 	}
 	return &data

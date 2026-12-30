@@ -2,6 +2,7 @@ package httpd
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"net"
@@ -180,6 +181,8 @@ func (s *Server) ProcessSftpWebsocket(ctx *gin.Context) {
 		logger.Errorf(WebsocketErrorf, err)
 		return
 	}
+	// Let legacy Base64 saves reach the upgrade notice. Binary payload limits are checked separately.
+	userConn.conn.SetReadLimit(sftpBinaryJSONMax + int64(base64.StdEncoding.EncodedLen(maxWebEditorFileSize)))
 	userConn.handler = newWebSFTP(userConn)
 	userConn.Run()
 }

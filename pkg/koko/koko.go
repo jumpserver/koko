@@ -19,6 +19,7 @@ import (
 	"github.com/jumpserver/koko/pkg/i18n"
 	"github.com/jumpserver/koko/pkg/lion"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/sshd"
@@ -111,7 +112,10 @@ func RunForever(confPath string) {
 		cancel:     cancel,
 	}
 	session.InitCommandReports(config.GetConf().DataFolderPath)
+	stopReports := session.StartFTPReports(appContext, config.GetConf().DataFolderPath, jmsService)
+	defer stopReports()
 	recoveryCutoff := time.Now()
+	go proxy.RecoverFTPFiles(appContext, jmsService, recoveryCutoff)
 	app.Start()
 	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
@@ -166,7 +170,7 @@ func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRunt
 		go uploadRemainReplay(jmsService, recoveryCutoff, 10*time.Minute)
 	}
 	if config.GetConf().UploadFailedFTPFile {
-		go uploadRemainFTPFile(jmsService)
+		go uploadRemainFTPFile(recoveryCutoff)
 	}
 	go keepHeartbeat(jmsService, lionRuntime, chenRuntime.SetControlAvailable)
 

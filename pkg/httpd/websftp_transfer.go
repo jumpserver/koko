@@ -15,11 +15,7 @@ func (h *webSftp) handleTransferRead(request *webSftpRequest, response *Message)
 	}
 	response.Data = string(payload)
 	response.Raw = data
-	if request.Binary {
-		response.Type = SFTPTransferBinary
-	} else {
-		response.Type = SFTPBinary
-	}
+	response.Type = SFTPBinary
 	h.ws.SendMessage(response)
 }
 

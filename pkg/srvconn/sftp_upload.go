@@ -28,14 +28,17 @@ func (u *UserSftpConn) CheckUploadSize(path string, size int64) error {
 	return con.checkFileSize(size, true)
 }
 
-// Some servers reject READ and WRITE in one OPEN. Only Web SFTP can use
-// separate handles, as native SFTP records uploads through the original handle.
+// Native uploads record acknowledged bytes and only need write access.
+// Web transfers may reuse a readable stage to verify duplicate chunks.
 func (ad *AssetDir) openUploadFile(con *SftpConn, path string, access, flags int) (*sftp.File, bool, error) {
-	web := ad.opts.fromType == model.LoginFromWeb
-	if !web || !con.splitUploadAccess.Load() {
+	if ad.opts.fromType != model.LoginFromWeb {
+		file, err := con.client.OpenFile(path, access|flags)
+		return file, access == os.O_WRONLY, err
+	}
+	if !con.splitUploadAccess.Load() {
 		file, err := con.client.OpenFile(path, os.O_RDWR|flags)
 		var status *sftp.StatusError
-		if err == nil || !web || !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+		if err == nil || !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
 			return file, false, err
 		}
 	}
@@ -97,8 +100,16 @@ func (ad *AssetDir) openUpload(path string, create bool, access int) (*SftpFile,
 }
 
 func (u *UserSftpConn) CommitUploadTemp(sourcePath, targetPath string, overwrite bool) (*model.FTPLog, error) {
+	policy := "ask"
+	if overwrite {
+		policy = "overwrite"
+	}
+	return u.CommitUploadWithPolicy(sourcePath, targetPath, policy)
+}
+
+func (u *UserSftpConn) CommitUploadWithPolicy(sourcePath, targetPath, policy string) (*model.FTPLog, error) {
 	if u.assetDir != nil {
-		return u.assetDir.CommitUploadTemp(sourcePath, targetPath, overwrite)
+		return u.assetDir.commitUploadTemp(sourcePath, targetPath, policy)
 	}
 	sourceFi, sourceRestPath := u.ParsePath(sourcePath)
 	targetFi, targetRestPath := u.ParsePath(targetPath)
@@ -109,11 +120,11 @@ func (u *UserSftpConn) CommitUploadTemp(sourcePath, targetPath string, overwrite
 	if targetAssetDir, targetOk := targetFi.(*AssetDir); !targetOk || targetAssetDir != sourceAssetDir {
 		return nil, sftp.ErrSshFxOpUnsupported
 	}
-	return sourceAssetDir.CommitUploadTemp(sourceRestPath, targetRestPath, overwrite)
+	return sourceAssetDir.commitUploadTemp(sourceRestPath, targetRestPath, policy)
 }
 
-// CommitUploadTemp records the logical upload instead of a staging-file rename.
-func (ad *AssetDir) CommitUploadTemp(sourcePath, targetPath string, overwrite bool) (*model.FTPLog, error) {
+// commitUploadTemp records the logical upload instead of a staging-file rename.
+func (ad *AssetDir) commitUploadTemp(sourcePath, targetPath, policy string) (*model.FTPLog, error) {
 	_, sourceConn, sourceRealPath, err := ad.resolveUploadPath(sourcePath)
 	if err != nil {
 		return nil, err
@@ -136,11 +147,24 @@ func (ad *AssetDir) CommitUploadTemp(sourcePath, targetPath string, overwrite bo
 			return ad.CreateFTPLog(su, model.OperateUpload, targetRealPath, false), sizeErr
 		}
 	}
+	overwrite := policy == "overwrite"
+	if policy == "session" {
+		// IDE uploads inherit the same filename policy as the legacy Create path.
+		targetRealPath = targetConn.uploadTarget(targetRealPath)
+		_, posix := targetConn.client.HasExtension("posix-rename@openssh.com")
+		overwrite = targetConn.IsOverwriteFile() && posix
+	}
 	if overwrite {
 		err = sourceConn.client.PosixRename(sourceRealPath, targetRealPath)
 	} else {
-		if _, err = sourceConn.client.Stat(targetRealPath); err == nil {
-			err = fmt.Errorf("file already exists")
+		var info os.FileInfo
+		if info, err = sourceConn.client.Stat(targetRealPath); err == nil {
+			// Servers without posix-rename can use the editor's replace/restore path.
+			if policy == "session" && targetConn.IsOverwriteFile() && info.Mode().IsRegular() {
+				err = ad.AtomicReplace(sourcePath, targetPath)
+			} else {
+				err = fmt.Errorf("file already exists")
+			}
 		} else if os.IsNotExist(err) {
 			err = sourceConn.client.Rename(sourceRealPath, targetRealPath)
 		}

@@ -301,3 +301,72 @@ func TestTerminalCastKeepsOriginalRows(t *testing.T) {
 		t.Fatalf("expected one header and one complete event on the recorder's original clock: %v", err)
 	}
 }
+
+func TestFTPFileRecordingRanges(t *testing.T) {
+	previous := config.GlobalConfig
+	cfg := config.GetConf()
+	cfg.FTPFileFolderPath = t.TempDir()
+	config.GlobalConfig = &cfg
+	t.Cleanup(func() { config.GlobalConfig = previous })
+	r := NewFTPFileRecord(nil, storage.FTPServerStorage{StorageType: "server"}, 9)
+	f := r.Begin(8)
+	defer f.Discard()
+	f.RecordAt([]byte("gh"), 6)
+	f.RecordAt([]byte("cd"), 2)
+	f.RecordAt([]byte("de"), 3)
+	// The source has changed at the offsets already seen. Only fill holes.
+	f.FillGaps(bytes.NewReader([]byte("abXXXfXX")), 8)
+	if got, err := os.ReadFile(f.fd.Name()); err != nil || string(got) != "abcdefgh" {
+		t.Fatalf("download audit = %q, err = %v", got, err)
+	}
+	f.RecordAt([]byte("i"), 8)
+	f.RecordAt([]byte("a"), 0)
+	if f.fd != nil {
+		t.Fatal("recreated an oversized recording")
+	}
+	f = r.Begin(-1)
+	f.RecordAt([]byte("cd"), 2)
+	f.Finish(&model.FTPLog{ID: "partial"}, -1)
+	if entries, err := os.ReadDir(cfg.FTPFileFolderPath); err != nil || len(entries) != 0 {
+		t.Fatalf("partial recording was retained: %v, %v", entries, err)
+	}
+}
+
+func TestFTPQueueRecoversOnlyPendingNotification(t *testing.T) {
+	dir, id := t.TempDir(), common.UUID()
+	file := filepath.Join(dir, id+".2026-01-01.sent")
+	if err := os.WriteFile(file, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPatch:
+			if r.URL.Path != service.FTPLogListURL+id+"/" {
+				t.Error(r.URL.Path)
+			}
+			_, _ = w.Write([]byte(`{"has_file":true}`))
+		default:
+			t.Error("re-uploaded confirmed content")
+		}
+	}))
+	defer core.Close()
+	api, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := ftpUploadQueue{jobs: make(chan func(), 1), rescan: make(chan struct{}, 1)}
+	q.jobs <- func() {}
+	q.enqueue(nil, nil, id, file, "")
+	if len(q.rescan) != 1 {
+		t.Fatal("queue overflow did not request recovery")
+	}
+	<-q.jobs
+	if err := q.recover(t.Context(), api, dir, time.Now(), true); err != nil || len(q.jobs) != 1 {
+		t.Fatalf("missing retry: %v", err)
+	}
+	(<-q.jobs)()
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("acknowledged file still on disk: %v", err)
+	}
+}
