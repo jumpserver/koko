@@ -15,6 +15,8 @@ import (
 
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
+	"github.com/jumpserver/koko/pkg/session"
+	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
 
@@ -106,7 +108,7 @@ func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 		}
 		return nil
 	})
-	recordings := collectRemainingRecordings(client, filepath.Dir(filepath.Dir(dir)), time.Now().Add(time.Second))
+	recordings := collectRemainingRecordings(client, filepath.Dir(filepath.Dir(dir)), time.Now().Add(time.Second), "")
 	if len(recordings) != 1 {
 		t.Fatal(recordings)
 	}
@@ -183,5 +185,62 @@ func TestRemainingReplayFormats(t *testing.T) {
 	want := []string{"2/" + id + ".replay.gz", "3/" + id + ".cast.gz", "3/" + legacy + ".cast.gz", "4/" + id + ".replay.mp4", "5/" + id + ".0.part.cast.gz", "5/" + id + ".replay.json"}
 	if !slices.Equal(uploads, want) {
 		t.Fatalf("uploads %v, want %v", uploads, want)
+	}
+}
+
+func TestReplayRecoverySkipsOtherTerminalAndLocalActive(t *testing.T) {
+	root := replayTestRoot(t)
+	cfg := config.GetConf()
+	cfg.Name = "[KoKo]-random-restart-name"
+	config.GlobalConfig = &cfg
+
+	const otherID = "11111111-1111-4111-8111-111111111111"
+	const mineID = "22222222-2222-4222-8222-222222222222"
+	const localID = "33333333-3333-4333-8333-333333333333"
+	for _, id := range []string{otherID, mineID, localID} {
+		file := filepath.Join(root, "replays", "1970-01-01", id+".cast")
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("{\"version\":2,\"timestamp\":1}\n[1,\"o\",\"x\"]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	active := session.NewSession(&model.Session{ID: localID}, nil)
+	session.AddSession(active)
+	t.Cleanup(func() { session.RemoveSession(active) })
+
+	var patched []string
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == service.UserProfileURL {
+			fmt.Fprint(w, `{"name":"[KoKo]-pod-1"}`)
+			return
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, otherID) {
+			fmt.Fprintf(w, `{"id":"%s","is_finished":false,"terminal":{"id":"t0","name":"[KoKo]-pod-0"}}`, otherID)
+			return
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, mineID) {
+			fmt.Fprintf(w, `{"id":"%s","is_finished":false,"terminal":{"id":"t1","name":"[KoKo]-pod-1"}}`, mineID)
+			return
+		}
+		if r.Method == http.MethodPatch {
+			patched = append(patched, r.URL.Path)
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer core.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(core.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownName := resolveOwnTerminalName(client)
+	if ownName != "[KoKo]-pod-1" {
+		t.Fatalf("resolveOwnTerminalName() = %q, want [KoKo]-pod-1", ownName)
+	}
+	files := collectLegacyReplayFiles(client, filepath.Join(root, "replays"), filepath.Join(root, "session_recordings"), time.Now().Add(time.Second), ownName)
+	if len(files) != 1 || len(patched) != 1 || !strings.Contains(patched[0], mineID) {
+		t.Fatalf("files=%v patched=%v; expected only %s recovered", files, patched, mineID)
 	}
 }

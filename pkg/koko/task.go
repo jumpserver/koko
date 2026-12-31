@@ -37,8 +37,9 @@ func uploadRemainReplay(jmsService *service.JMService, cutoff time.Time, delay t
 	}
 	replayStorage := proxy.NewReplayStorage(jmsService, &conf)
 	recordingsDir := filepath.Join(cfg.DataFolderPath, replay.SessionRecordingsDir)
-	files := collectLegacyReplayFiles(jmsService, replayDir, recordingsDir, cutoff)
-	recordings := collectRemainingRecordings(jmsService, recordingsDir, cutoff)
+	ownTerminalName := resolveOwnTerminalName(jmsService)
+	files := collectLegacyReplayFiles(jmsService, replayDir, recordingsDir, cutoff, ownTerminalName)
+	recordings := collectRemainingRecordings(jmsService, recordingsDir, cutoff, ownTerminalName)
 	count := len(files) + len(recordings)
 	if count == 0 {
 		logger.Info("No remain replay file to upload")
@@ -60,7 +61,7 @@ func recordReplayLifecycle(client *service.JMService, id string, event model.Lif
 	}
 }
 
-func collectLegacyReplayFiles(client *service.JMService, legacyDir, recordingsDir string, cutoff time.Time) map[string]RemainReplay {
+func collectLegacyReplayFiles(client *service.JMService, legacyDir, recordingsDir string, cutoff time.Time, ownTerminalName string) map[string]RemainReplay {
 	files := make(map[string]RemainReplay)
 	legacyDir = filepath.Clean(legacyDir)
 	_ = filepath.Walk(legacyDir, func(path string, info os.FileInfo, err error) error {
@@ -82,6 +83,9 @@ func collectLegacyReplayFiles(client *service.JMService, legacyDir, recordingsDi
 			return nil
 		}
 		if item, ok := parseReplayFilename(info.Name()); ok && info.ModTime().Before(cutoff) {
+			if !canRecoverSession(client, item.Id, ownTerminalName) {
+				return nil
+			}
 			if err := finishRecoveredSession(client, item.Id, info.ModTime()); err != nil {
 				logger.Errorf("Close recovered session %s: %v", item.Id, err)
 				return nil
@@ -155,7 +159,7 @@ type remainingRecording struct {
 	retryClose   bool
 }
 
-func collectRemainingRecordings(client *service.JMService, recordingsDir string, cutoff time.Time) []remainingRecording {
+func collectRemainingRecordings(client *service.JMService, recordingsDir string, cutoff time.Time, ownTerminalName string) []remainingRecording {
 	var recordings []remainingRecording
 	_ = filepath.Walk(recordingsDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || path == recordingsDir || !info.IsDir() {
@@ -166,6 +170,9 @@ func collectRemainingRecordings(client *service.JMService, recordingsDir string,
 				return nil
 			}
 		} else if common.IsUUID(info.Name()) && info.ModTime().Before(cutoff) {
+			if !canRecoverSession(client, info.Name(), ownTerminalName) {
+				return filepath.SkipDir
+			}
 			lastActivity := replay.LastActivity(path, info.ModTime())
 			closeErr := finishRecoveredSession(client, info.Name(), lastActivity)
 			if closeErr != nil {
@@ -199,6 +206,72 @@ func uploadRemainingRecording(client *service.JMService, storage proxy.ReplaySto
 	if err := os.RemoveAll(recording.dir); err != nil {
 		logger.Errorf("Remove recovered replay %s: %v", recording.dir, err)
 	}
+}
+
+type recoveryTerminalRef struct {
+	id   string
+	name string
+}
+
+func (r *recoveryTerminalRef) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err == nil {
+		r.id = id
+		return nil
+	}
+	var obj struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	r.id = obj.ID
+	r.name = obj.Name
+	return nil
+}
+
+func resolveOwnTerminalName(client *service.JMService) string {
+	var profile struct {
+		Name string `json:"name"`
+	}
+	resp, err := client.Call("GET", service.UserProfileURL, nil, &profile, nil)
+	if err == nil && resp != nil && resp.StatusCode == 200 {
+		if name := strings.TrimSpace(profile.Name); name != "" {
+			return name
+		}
+	}
+	return strings.TrimSpace(config.GetConf().Name)
+}
+
+func canRecoverSession(client *service.JMService, sid, ownTerminalName string) bool {
+	if _, active := session.GetSessionById(sid); active {
+		logger.Infof("Skip recovering active local session %s", sid)
+		return false
+	}
+	var info struct {
+		ID              string              `json:"id"`
+		IsFinished      *bool               `json:"is_finished"`
+		Terminal        recoveryTerminalRef `json:"terminal"`
+		TerminalDisplay string              `json:"terminal_display"`
+	}
+	resp, err := client.Call("GET", fmt.Sprintf(service.SessionDetailURL, sid), nil, &info, nil)
+	if err != nil || resp == nil || resp.StatusCode != 200 || info.ID != sid {
+		return true
+	}
+	if info.IsFinished == nil || *info.IsFinished {
+		return true
+	}
+	ownName := strings.TrimSpace(ownTerminalName)
+	ownerName := strings.TrimSpace(info.Terminal.name)
+	if ownerName == "" {
+		ownerName = strings.TrimSpace(info.TerminalDisplay)
+	}
+	if ownName != "" && ownerName != "" && ownerName != ownName {
+		logger.Warnf("Skip recovering open session %s owned by terminal %q (this instance: %q)", sid, ownerName, ownName)
+		return false
+	}
+	return true
 }
 
 func finishRecoveredSession(client *service.JMService, id string, lastActivity time.Time) error {
