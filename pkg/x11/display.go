@@ -23,7 +23,9 @@ import (
 	"github.com/jumpserver/koko/pkg/replay"
 )
 
-const screenSize = "1280x720"
+const screenWidth, screenHeight = 1280, 720
+
+var screenSize = fmt.Sprintf("%dx%d", screenWidth, screenHeight)
 
 // Each graphical session has a private X server. Only its framebuffer is captured.
 // Neither the asset nor FFmpeg gets a connection to the user's desktop.
@@ -75,6 +77,7 @@ func (f *forwarder) getDisplay(origin []byte) (*display, error) {
 			d.close()
 			return nil, err
 		}
+		close(f.web.ready)
 		go f.web.serve(d, conn, f.OnInput)
 	}
 	return d, nil
@@ -211,6 +214,9 @@ func (d *display) startServer(f *forwarder, origin []byte) error {
 		return err
 	}
 	d.watch(wm)
+	if f.web != nil {
+		f.web.source = watchSource{ctx: d.ctx, ffmpeg: f.FFmpegPath, screen: screen, env: d.env(screen, auth)}
+	}
 	if f.VideoPath != "" {
 		return d.capture(f, screen, auth)
 	}

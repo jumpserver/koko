@@ -352,10 +352,10 @@ func (r *ReplyRecorder) ForwardX11(ctx context.Context, client *gossh.Client, se
 	if r.err != nil {
 		return r.err
 	}
-	opts := x11.Options{OnInput: input}
+	// Web observers use the display even when recordings are disabled.
+	opts := x11.Options{OnInput: input, FFmpegPath: config.GetConf().X11FFmpegPath}
 	if !r.isNullStorage() {
 		opts.VideoPath = filepath.Join(r.dir, r.SessionID+".1.part.mp4")
-		opts.FFmpegPath = config.GetConf().X11FFmpegPath
 	}
 	stop, err := x11.Forward(ctx, client, session, opts)
 	r.stopX11 = stop

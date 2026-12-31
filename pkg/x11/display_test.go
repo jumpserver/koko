@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -67,6 +69,23 @@ func TestRecording(t *testing.T) {
 	checkRecording(t, stop, video)
 }
 
+func TestWebWatchRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A missing FFmpeg fails immediately without starting a process.
+		web := Web{ready: make(chan struct{}), source: watchSource{ctx: t.Context()}}
+		close(web.ready)
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 92*time.Second)
+		defer cancel()
+		var attempts int
+		web.Watch(ctx, func([]byte) { attempts++ })
+		// Attempts at 0, 1, 3, 7, 15, 31, 61 and 91 seconds.
+		if elapsed := time.Since(start); attempts != 8 || elapsed != 92*time.Second {
+			t.Fatalf("unexpected capture retries: attempts=%d elapsed=%v", attempts, elapsed)
+		}
+	})
+}
+
 func TestWebDisplay(t *testing.T) {
 	if os.Getenv("KOKO_TEST_X11_WEB") == "" {
 		t.Skip("requires Xvnc, twm, xsetroot and ffmpeg with x11grab")
@@ -76,9 +95,9 @@ func TestWebDisplay(t *testing.T) {
 			video := filepath.Join(t.TempDir(), "session.1.part.mp4")
 			ctx, lock := context.WithCancel(t.Context())
 			defer lock()
-			opts := Options{OnInput: func(bool) error { return ctx.Err() }}
+			opts := Options{FFmpegPath: "ffmpeg", OnInput: func(bool) error { return ctx.Err() }}
 			if mode == "recording" {
-				opts.VideoPath, opts.FFmpegPath = video, "ffmpeg"
+				opts.VideoPath = video
 			}
 			reader, writer := net.Pipe()
 			defer reader.Close()
@@ -91,7 +110,34 @@ func TestWebDisplay(t *testing.T) {
 				_, _ = writer.Write(data)
 			}}
 			asset, forwarded, _, stop := x11Pair(t, Request{}, web, opts)
+			watch, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			frames := make(chan []byte, 1)
+			observe := func() {
+				web.Watch(watch, func(frame []byte) {
+					select {
+					case frames <- frame:
+					case <-watch.Done():
+					}
+				})
+				close(frames)
+			}
+			if mode == "null" {
+				go observe() // Subscribe before the first graphical application.
+			}
 			drawRed(t, asset, forwarded)
+			if mode == "recording" {
+				go observe() // Join an already active display.
+			}
+			for frame := range frames {
+				img, err := jpeg.Decode(bytes.NewReader(frame))
+				check(t, err)
+				r, g, _, _ := img.At(20, 20).RGBA()
+				if r > 200<<8 && g < 30<<8 {
+					break
+				}
+			}
+			check(t, watch.Err())
 			_ = reader.SetReadDeadline(time.Now().Add(3 * time.Second))
 			read := func(n int) []byte {
 				t.Helper()
@@ -122,6 +168,9 @@ func TestWebDisplay(t *testing.T) {
 				if _, err := os.Stat(video); !os.IsNotExist(err) {
 					t.Fatal("unexpected recording with null storage")
 				}
+			}
+			if frame, ok := <-frames; !ok || frame != nil {
+				t.Fatal("observer did not clear the closed display")
 			}
 		})
 	}

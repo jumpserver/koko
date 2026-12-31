@@ -268,6 +268,7 @@ type redisUserConState struct {
 	channel     *redisChannel
 	subscribers map[string]struct{}
 	legacyCount int
+	x11         *redisX11
 }
 
 func (s *redisUserConState) add(req *subscribeRequest) bool {
@@ -294,6 +295,7 @@ func (s *redisUserConState) remove(req *subscribeRequest) bool {
 		return false
 	}
 	delete(s.subscribers, req.ManagerId)
+	s.stopX11(req.ManagerId)
 	return true
 }
 
@@ -336,6 +338,9 @@ func (m *redisRoomManager) removeExpiredSubscribers(
 		for managerId := range state.subscribers {
 			if managers[managerId].Val() == 0 {
 				delete(state.subscribers, managerId)
+				state.stopX11(managerId)
+			} else if state.x11 != nil && time.Since(state.x11.watchers[managerId].last) > managerLeaseTTL {
+				state.stopX11(managerId)
 			}
 		}
 		if state.count() == 0 {
@@ -790,6 +795,10 @@ func (m *redisRoomManager) run() {
 
 			case eventsChannel:
 				switch req.Event {
+				case x11Watch, x11Unwatch:
+					if state := redisUserCons[req.RoomId]; state != nil {
+						state.handleX11(m.localRoomCache.Get(req.RoomId), req)
+					}
 				case JoinEvent:
 					/*
 						1. 检查是否是自己创建的req: 是则忽略
@@ -808,6 +817,9 @@ func (m *redisRoomManager) run() {
 					// 创建result channel的req
 					successReq := m.createRoomResultRequest(req.ReqId,
 						req.RoomId, JoinSuccessEvent)
+					if room := m.localRoomCache.Get(req.RoomId); room != nil {
+						successReq.X11 = room.x11 != nil
+					}
 
 					// 本地是否已经创建过 redisUserCons
 					if state, ok := redisUserCons[req.RoomId]; ok {
@@ -956,6 +968,11 @@ func (m *redisRoomManager) joinRemoteSessionRoom(roomId string) (*Room, error) {
 	userInputChan := make(chan *RoomMessage)
 	room := CreateRoom(roomId, userInputChan)
 	room.forwardEvents = userInputChan
+	if res.Req.X11 {
+		room.SetX11Source(func(ctx context.Context, send func([]byte)) {
+			m.watchX11(ctx, roomId, send)
+		})
+	}
 	cacheRoom, added := m.remoteRoomCache.AddIfAbsent(room)
 	if !added {
 		return cacheRoom, nil
@@ -1049,6 +1066,7 @@ type subscribeRequest struct {
 	RoomId    string `json:"room_id"`
 	Event     string `json:"event"`
 	ManagerId string `json:"manager_id,omitempty"`
+	X11       bool   `json:"x11,omitempty"`
 	Channel   string `json:"-"`
 }
 

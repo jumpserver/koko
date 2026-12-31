@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jumpserver/koko/internal/sessiontools"
+	"github.com/jumpserver/koko/pkg/exchange"
 	"github.com/jumpserver/koko/pkg/httpd/ws"
 	"github.com/jumpserver/koko/pkg/proxy"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -293,13 +294,13 @@ func TestTerminalX11Clipboard(t *testing.T) {
 func TestTerminalX11Envelope(t *testing.T) {
 	ws := &UserWebsocket{envelopeProtocol: true, wsParams: &WsRequestParams{}, ConnectToken: &model.ConnectToken{Protocol: model.ProtocolSSH}}
 	handler := &tty{ws: ws}
-	if !handler.supportsX11() {
+	if !handler.supportsX11() || handler.supportsX11Watch() {
 		t.Fatal("missing X11 capability on SSH terminal")
 	}
 	for _, target := range []string{TargetTypeMonitor, TargetTypeShare} {
 		ws.wsParams.TargetType = target
-		if handler.supportsX11() {
-			t.Fatal("X11 available to non-owner")
+		if handler.supportsX11() || !handler.supportsX11Watch() {
+			t.Fatalf("%s must only support read-only X11", target)
 		}
 	}
 	raw, err := encodeMessageEnvelope(&Message{Type: TerminalX11, TerminalId: 7, Raw: []byte("rfb")})
@@ -313,5 +314,36 @@ func TestTerminalX11Envelope(t *testing.T) {
 	msg, err := decodeEnvelopeMessage(frame)
 	if err != nil || msg.Type != TerminalX11 || msg.TerminalId != 7 || string(msg.Raw) != "rfb" {
 		t.Fatalf("unexpected X11 frame: %v %v", msg, err)
+	}
+}
+
+func TestTerminalX11Watch(t *testing.T) {
+	socket := &UserWebsocket{
+		Uuid: "viewer", conn: ws.NewSocket(nil, httptest.NewRequest("GET", "/", nil)),
+		messageChannel: make(chan *Message, 1), x11Frames: make(chan *Message, 1),
+	}
+	client := &Client{Conn: socket, TerminalId: 7}
+	client.queueX11Frame([]byte("old"))
+	client.queueX11Frame([]byte("latest"))
+	raw, err := encodeMessageEnvelope(<-socket.x11Frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := parseEnvelope(raw)
+	if err != nil || frame.Type != envelopeTerminalX11Frame {
+		t.Fatalf("watch frame: %v, %v", frame, err)
+	}
+	id, data, err := parseTerminalEnvelopePayload(frame.Payload)
+	if err != nil || id != 7 || string(data) != "latest" {
+		t.Fatalf("unexpected snapshot for %d: %q, %v", id, data, err)
+	}
+	if _, err := decodeEnvelopeMessage(frame); err == nil {
+		t.Fatal("accepted a snapshot as terminal input")
+	}
+	client.stopX11Watch = func() { client.queueX11Frame(nil) }
+	client.queueX11Frame(data)
+	client.HandleRoomEvent(exchange.ShareRemoveUser, &exchange.RoomMessage{Meta: exchange.MetaMessage{TerminalId: socket.Uuid}})
+	if len((<-socket.x11Frames).Raw) != 0 {
+		t.Fatal("removed viewer retained a pending frame")
 	}
 }

@@ -31,8 +31,6 @@ type tty struct {
 	initialed bool
 	wg        sync.WaitGroup
 
-	backendClient *Client
-
 	shareInfo *ShareInfo
 
 	K8sClients map[string]*Client
@@ -53,7 +51,6 @@ func (h *tty) CleanUp() {
 	}
 	h.clients = nil
 	h.K8sClients = nil
-	h.backendClient = nil
 	h.clientsMu.Unlock()
 	for _, client := range clients {
 		_ = client.Close()
@@ -192,9 +189,6 @@ func (h *tty) removeClient(terminalID uint32) *Client {
 	if client.KubernetesId != "" && h.K8sClients[client.KubernetesId] == client {
 		delete(h.K8sClients, client.KubernetesId)
 	}
-	if h.backendClient == client {
-		h.backendClient = nil
-	}
 	return client
 }
 
@@ -253,6 +247,7 @@ func (h *tty) handleTerminalCreate(msg *Message) {
 	}
 	connectInfo := TerminalConnectData{
 		Rows: request.Params.Rows, Cols: request.Params.Cols, X11: request.Params.X11,
+		X11Watch: request.Params.X11Watch,
 	}
 	if h.ws.wsParams.TargetType == TargetTypeShare {
 		data, _ := json.Marshal(connectInfo)
@@ -367,6 +362,10 @@ func (h *tty) handleTerminalInit(
 			h.ws.SendMessage(&Message{Type: TerminalX11, TerminalId: terminalID, Raw: data})
 		}}
 		client.ctx = x11.WithWeb(ctx, client.display)
+	} else if requestID != "" && connectInfo.X11Watch && h.supportsX11Watch() {
+		// Shares and monitors each have a single terminal. Its writer starts
+		// draining frames only after sending the created acknowledgement.
+		h.ws.x11Frames = make(chan *Message, 1)
 	}
 	h.clientsMu.Lock()
 	if h.clients == nil {
@@ -378,8 +377,6 @@ func (h *tty) handleTerminalInit(
 			h.K8sClients = make(map[string]*Client)
 		}
 		h.K8sClients[KubernetesId] = client
-	} else {
-		h.backendClient = client
 	}
 	h.clientsMu.Unlock()
 	if requestID != "" {
@@ -424,8 +421,14 @@ func (h *tty) supportsX11() bool {
 		config.GetConf().EnableX11Forward
 }
 
+func (h *tty) supportsX11Watch() bool {
+	target := h.ws.wsParams.TargetType
+	return h.ws.envelopeProtocol && (target == TargetTypeShare || target == TargetTypeMonitor) &&
+		config.GetConf().EnableX11Forward
+}
+
 func (h *tty) WebsocketCapabilities() map[string]any {
-	return map[string]any{"x11": h.supportsX11()}
+	return map[string]any{"x11": h.supportsX11(), "x11Watch": h.supportsX11Watch()}
 }
 
 func (h *tty) handleTerminalMessage(msg *Message) {
@@ -691,10 +694,10 @@ func (h *tty) proxy(wg *sync.WaitGroup, client *Client) {
 	closeReason := "session_closed"
 	switch params.TargetType {
 	case TargetTypeMonitor:
-		h.Monitor(h.backendClient, params.TargetId)
+		h.Monitor(client, params.TargetId)
 	case TargetTypeShare:
 		roomID := h.shareInfo.Record.Session.ID
-		h.JoinRoom(h.backendClient, roomID)
+		h.JoinRoom(client, roomID)
 	default:
 		connectToken := h.ws.ConnectToken
 		proxyOpts := make([]proxy.ConnectionOption, 0, 10)
@@ -791,9 +794,8 @@ func (h *tty) JoinRoom(c *Client, roomID string) {
 		Source:     model.CommandSourceManual,
 	}
 	if room := exchange.GetRoom(roomID); room != nil {
-		conn := exchange.WrapperUserCon(c)
-		room.Subscribe(conn)
-		defer room.UnSubscribe(conn)
+		unsubscribe := c.subscribeRoom(room)
+		defer unsubscribe()
 		room.Broadcast(&exchange.RoomMessage{
 			Event: exchange.ShareJoin,
 			Body:  nil,
@@ -831,9 +833,8 @@ func (h *tty) JoinRoom(c *Client, roomID string) {
 
 func (h *tty) Monitor(c *Client, roomID string) {
 	if room := exchange.GetRoom(roomID); room != nil {
-		conn := exchange.WrapperUserCon(c)
-		room.Subscribe(conn)
-		defer room.UnSubscribe(conn)
+		unsubscribe := c.subscribeRoom(room)
+		defer unsubscribe()
 		logObj := model.SessionLifecycleLog{User: h.ws.user.String()}
 		h.ws.RecordLifecycleLog(roomID, model.AdminJoinMonitor, logObj)
 		for {

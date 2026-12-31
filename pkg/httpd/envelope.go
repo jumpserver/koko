@@ -11,13 +11,14 @@ import (
 const (
 	envelopeVersion byte = 0x01
 
-	envelopeTerminalInput   byte = 0x01
-	envelopeTerminalOutput  byte = 0x02
-	envelopeTerminalCommand byte = 0x03
-	envelopeError           byte = 0x04
-	envelopeTerminalCreate  byte = 0x06
-	envelopeTerminalClose   byte = 0x07
-	envelopeTerminalX11     byte = 0x08
+	envelopeTerminalInput    byte = 0x01
+	envelopeTerminalOutput   byte = 0x02
+	envelopeTerminalCommand  byte = 0x03
+	envelopeError            byte = 0x04
+	envelopeTerminalCreate   byte = 0x06
+	envelopeTerminalClose    byte = 0x07
+	envelopeTerminalX11      byte = 0x08
+	envelopeTerminalX11Frame byte = 0x09 // Server-only JPEG. An empty frame clears the viewer.
 
 	envelopeHeaderSize     = 6
 	envelopeTerminalIDSize = 4
@@ -51,6 +52,7 @@ type terminalCreateEnvelope struct {
 		Cols       int    `json:"cols"`
 		Type       string `json:"type,omitempty"`
 		X11        bool   `json:"x11,omitempty"`
+		X11Watch   bool   `json:"x11Watch,omitempty"`
 		Kubernetes struct {
 			ID        string `json:"id,omitempty"`
 			Namespace string `json:"namespace,omitempty"`
@@ -145,6 +147,8 @@ func encodeMessageEnvelope(msg *Message) ([]byte, error) {
 		return buildTerminalBinaryEnvelope(envelopeTerminalOutput, msg.TerminalId, msg.Raw)
 	case TerminalX11:
 		return buildTerminalBinaryEnvelope(envelopeTerminalX11, msg.TerminalId, msg.Raw)
+	case TerminalX11Frame:
+		return buildTerminalBinaryEnvelope(envelopeTerminalX11Frame, msg.TerminalId, msg.Raw)
 	case ERROR, TerminalError:
 		payload, err := marshalEnvelopeJSON(errorEnvelope{
 			Code: 500, Message: firstNonEmpty(msg.Err, msg.Data),

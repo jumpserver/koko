@@ -56,6 +56,7 @@ type Room struct {
 	once sync.Once
 
 	recentMessages *ring.Ring
+	x11            *x11Stream
 }
 
 func (r *Room) run() {
@@ -130,6 +131,8 @@ func (r *Room) run() {
 			logger.Debugf("Room %s current connections count: %d", r.Id, len(connMaps))
 		case msg := <-broadcast:
 			switch msg.Event {
+			case PermExpiredEvent, PermValidEvent:
+				r.pauseX11(msg.Event == PermExpiredEvent)
 			case WindowsEvent:
 				latestWindow = msg
 			case DataEvent:
@@ -253,6 +256,7 @@ func (r *Room) stop() {
 func (r *Room) closeOnce() {
 	r.once.Do(func() {
 		close(r.done)
+		r.pauseX11(true)
 	})
 }
 
