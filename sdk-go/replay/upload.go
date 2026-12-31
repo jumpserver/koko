@@ -101,12 +101,28 @@ func checkPart(dir, name string, size int64, digest *string, version int) error 
 	return checkPartDigest(dir, name, digest, version, 0)
 }
 
+func (p Part) validateVideo(dir string) error {
+	current, _, err := videoPart(dir, p.Name)
+	if err != nil {
+		return err
+	}
+	if current.Size != p.Size || current.Duration != p.Duration {
+		return fmt.Errorf("MP4 size or duration changed: %s", p.Name)
+	}
+	return nil
+}
+
 func (m *Manifest) checkParts(dir string) error {
+	// A newly computed digest alone cannot tell if a legacy standalone movie is intact.
+	legacyVideo := m.Type == "mp4" && m.SignatureVersion == 0 && m.Files[0].SHA256 == ""
 	for i := range m.Files {
 		part := &m.Files[i]
 		if err := checkPart(dir, part.Name, part.Size, &part.SHA256, m.SignatureVersion); err != nil {
 			return err
 		}
+	}
+	if legacyVideo {
+		return m.Files[0].validateVideo(dir)
 	}
 	return nil
 }
@@ -138,12 +154,11 @@ func (u Uploader) Upload(dir string) (int64, error) {
 	// Validate the optional video before uploading either part. If only the
 	// video is missing or damaged, preserve the terminal audit trail.
 	if len(m.Files) == 2 && m.SignatureVersion == 0 {
-		video := m.Files[1]
-		current, _, err := videoPart(dir, video.Name)
+		err := m.Files[1].validateVideo(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) && videoIOError(err) {
 			return 0, err
 		}
-		if err != nil || current.Size != video.Size || current.Duration != video.Duration {
+		if err != nil {
 			logger.Warnf("Session %s: X11 replay missing or damaged, uploading terminal only", id)
 			m.Type, m.Files = "asciicast", m.Files[:1]
 			republish = true

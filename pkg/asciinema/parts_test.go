@@ -123,7 +123,18 @@ func TestRetryUnsignedCast(t *testing.T) {
 	}
 	u.Sign = func(string, []byte, []byte) ([]byte, error) { return []byte("signature"), nil }
 	checkChangedPart(t, root, "sid.0.part.cast.gz", u)
-	m, err := replay.Load(dir)
+	original := removeReplayDigest(t, root)
+	if _, err := u.Upload(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := replay.Load(dir); err != nil || m.Files[0].SHA256 != original || m.SignatureVersion != 1 {
+		t.Fatal("did not backfill the recording digest", err)
+	}
+}
+
+func removeReplayDigest(t *testing.T, root *os.Root) string {
+	t.Helper()
+	m, err := replay.Load(root.Name())
 	if err != nil || m.SignatureVersion != 0 {
 		t.Fatal("lost unsigned recording", err)
 	}
@@ -136,11 +147,43 @@ func TestRetryUnsignedCast(t *testing.T) {
 	if err := root.WriteFile(m.Filename(), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
+	return original
+}
+
+func TestRetryLegacyVideoReplay(t *testing.T) {
+	root := newReplayDir(t, "1970-01-01")
+	dir := root.Name()
+	const name = "sid.0.part.mp4"
+	movie := writeX11Movie(t, filepath.Join(dir, name), 103)
+	if err := replay.PrepareVideoReplay(dir); err != nil {
+		t.Fatal(err)
+	}
+	digest := removeReplayDigest(t, root)
+	var sent uploadedNames
+	u := replay.Uploader{Storage: &sent, Sign: func(string, []byte, []byte) ([]byte, error) {
+		return []byte("signature"), nil
+	}}
+	for _, offset := range []int{39, 4, 35} { // mdat overrun, missing moov, wrong duration
+		damaged := slices.Clone(movie)
+		damaged[offset]++
+		if err := root.WriteFile(name, damaged, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := u.Upload(dir); err == nil || len(sent) != 0 {
+			t.Fatal("published damaged legacy MP4", offset)
+		}
+		if _, err := root.Stat("sid.replay.sig"); !os.IsNotExist(err) {
+			t.Fatal("signed damaged legacy MP4", offset)
+		}
+	}
+	if err := root.WriteFile(name, movie, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := u.Upload(dir); err != nil {
 		t.Fatal(err)
 	}
-	if m, err = replay.Load(dir); err != nil || m.Files[0].SHA256 != original || m.SignatureVersion != 1 {
-		t.Fatal("did not backfill the recording digest", err)
+	if m, err := replay.Load(dir); err != nil || m.Files[0].SHA256 != digest || m.SignatureVersion != 1 {
+		t.Fatal("did not recover legacy MP4", err)
 	}
 }
 
