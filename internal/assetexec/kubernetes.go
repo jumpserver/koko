@@ -55,7 +55,10 @@ func (c *Connection) openKubernetes(ctx context.Context, token *model.ConnectTok
 	if err != nil {
 		return fmt.Errorf("%w: kubectl is unavailable", ErrUnsupported)
 	}
-	serverName := address.Hostname()
+	tlsConfig, err := srvconn.K8sTLSConfig(token.Platform, address)
+	if err != nil {
+		return err
+	}
 	if token.Gateway != nil {
 		port := address.Port()
 		if port == "" {
@@ -64,7 +67,7 @@ func (c *Connection) openKubernetes(ctx context.Context, token *model.ConnectTok
 				port = "80"
 			}
 		}
-		tunnel, err := openGatewayTunnel(ctx, token.Gateway, net.JoinHostPort(serverName, port), c.opts.ConnectTimeout)
+		tunnel, err := openGatewayTunnel(ctx, token.Gateway, net.JoinHostPort(address.Hostname(), port), c.opts.ConnectTimeout)
 		if err != nil {
 			return err
 		}
@@ -78,12 +81,13 @@ func (c *Connection) openKubernetes(ctx context.Context, token *model.ConnectTok
 	lifetime, closeConnection := context.WithCancel(context.Background())
 	kube := &kubernetesConnection{binary: binary, directory: directory, namespace: namespace, ctx: lifetime, cancel: closeConnection}
 	c.kubernetes = kube
-	// Keep the existing K8s self-signed certificate behavior when no CA is
-	// supplied. A supplied CA enables verification with the original TLS name,
-	// including when the network connection traverses a gateway.
+	// Preserve verification when execution credentials already include a CA.
 	ca := []byte(token.Asset.SecretInfo.CaCert)
 	config := clientcmdapi.Config{
-		Clusters:       map[string]*clientcmdapi.Cluster{"asset": {Server: address.String(), TLSServerName: serverName, CertificateAuthorityData: ca, InsecureSkipTLSVerify: len(ca) == 0}},
+		Clusters: map[string]*clientcmdapi.Cluster{"asset": {
+			Server: address.String(), TLSServerName: tlsConfig.ServerName,
+			CertificateAuthorityData: ca, InsecureSkipTLSVerify: len(ca) == 0 && tlsConfig.Insecure,
+		}},
 		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"account": {Token: token.Account.Secret}},
 		Contexts:       map[string]*clientcmdapi.Context{"session": {Cluster: "asset", AuthInfo: "account", Namespace: namespace}},
 		CurrentContext: "session",
@@ -100,7 +104,7 @@ func (c *Connection) openKubernetes(ctx context.Context, token *model.ConnectTok
 	probe := &outputSink{remaining: 64 << 10, emit: func(string, []byte) error { return nil }, cancel: stopProbe}
 	_, err = kube.run(probeCtx, []string{"version", "--output=json"}, outputWriter{probe, "stdout"}, outputWriter{probe, "stderr"})
 	if err != nil {
-		return errors.New("Kubernetes connection check failed; verify the API address, account token and connectivity")
+		return errors.New("Kubernetes connection check failed; verify the API address, server certificate, account token and connectivity")
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -57,7 +58,7 @@ func (k *KubectlProxyConn) Close() error {
 
 func (k *KubectlProxyConn) Start() error {
 	var err error
-	k.configPath, err = k.CreateKubeConfig(k.opts.ClusterServer, k.opts.ExtraEnv["Namespace"], k.opts.Token)
+	k.configPath, err = k.CreateKubeConfig()
 	if err != nil {
 		return err
 	}
@@ -76,7 +77,7 @@ func (k *KubectlProxyConn) Start() error {
 	err = k.proxyCmd.Start()
 	go func() {
 		_ = k.proxyCmd.Wait()
-		logger.Infof("kubectl proxy id %s %s exit", k.Id, k.opts.ClusterServer)
+		logger.Infof("kubectl proxy id %s %s exit", k.Id, k.opts.config.Host)
 	}()
 	return err
 }
@@ -86,23 +87,29 @@ func (k *KubectlProxyConn) UnixPath() string {
 	return filepath.Join(k8sDir, fmt.Sprintf("proxy-%s.sock", k.Id))
 }
 
-func (k *KubectlProxyConn) CreateKubeConfig(server, namespace, token string) (string, error) {
+// KubeConfigBytes gives kubectl the same TLS settings as client-go.
+func KubeConfigBytes(cfg *rest.Config, namespace string) ([]byte, error) {
 	kubeConfig := clientcmdapi.Config{
 		Clusters: map[string]*clientcmdapi.Cluster{
-			"kubernetes": {Server: server, InsecureSkipTLSVerify: true},
+			"kubernetes": {Server: cfg.Host, TLSServerName: cfg.ServerName, InsecureSkipTLSVerify: cfg.Insecure},
 		},
 		Contexts: map[string]*clientcmdapi.Context{
 			"kubernetes": {Cluster: "kubernetes", AuthInfo: "JumpServer-user", Namespace: namespace},
 		},
 		CurrentContext: "kubernetes",
 		AuthInfos: map[string]*clientcmdapi.AuthInfo{
-			"JumpServer-user": {Token: token},
+			"JumpServer-user": {Token: cfg.BearerToken},
 		},
 	}
 	if err := clientcmd.Validate(kubeConfig); err != nil {
-		return "", err
+		return nil, err
 	}
-	configContent, err := clientcmd.Write(kubeConfig)
+	return clientcmd.Write(kubeConfig)
+}
+
+// CreateKubeConfig writes the upstream API configuration used by kubectl proxy.
+func (k *KubectlProxyConn) CreateKubeConfig() (string, error) {
+	configContent, err := KubeConfigBytes(k.opts.config, k.opts.ExtraEnv["Namespace"])
 	if err != nil {
 		return "", err
 	}
@@ -115,10 +122,6 @@ func (k *KubectlProxyConn) CreateKubeConfig(server, namespace, token string) (st
 
 func (k *KubectlProxyConn) Env() []string {
 	o := k.opts
-	skipTls := "true"
-	if !o.IsSkipTls {
-		skipTls = "false"
-	}
 	clusterServer := k.UnixPath()
 	gloablTokenMaps.Store(k.Id, clusterServer)
 	k8sName := strings.Trim(strconv.Quote(o.ExtraEnv["K8sName"]), "\"")
@@ -127,7 +130,8 @@ func (k *KubectlProxyConn) Env() []string {
 		fmt.Sprintf("KUBECTL_USER=%s", o.Username),
 		fmt.Sprintf("KUBECTL_CLUSTER=%s", k8sReverseProxyURL),
 		fmt.Sprintf("KUBECTL_NAMESPACE=%s", o.ExtraEnv["Namespace"]),
-		fmt.Sprintf("KUBECTL_INSECURE_SKIP_TLS_VERIFY=%s", skipTls),
+		// The interactive shell connects only to KoKo's self-signed loopback proxy.
+		"KUBECTL_INSECURE_SKIP_TLS_VERIFY=true",
 		fmt.Sprintf("KUBECTL_TOKEN=%s", k.Id),
 		fmt.Sprintf("WELCOME_BANNER=%s", config.KubectlBanner),
 		fmt.Sprintf("K8S_NAME=%s", k8sName),

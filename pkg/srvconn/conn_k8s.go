@@ -2,8 +2,10 @@ package srvconn
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,7 +19,7 @@ import (
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/localcommand"
 	"github.com/jumpserver/koko/pkg/logger"
-	"github.com/jumpserver/koko/pkg/utils"
+	"github.com/jumpserver/koko/sdk-go/model"
 )
 
 var (
@@ -30,13 +32,60 @@ const (
 	k8sInitFilename = "init-kubectl.sh"
 )
 
-// 类似于 `kubectl --insecure-skip-tls-verify=%s --token=%s --server=%s auth can-i get pods`
+func k8sServerProtocols(platform model.Platform, server *url.URL) model.PlatformProtocols {
+	port, _ := strconv.Atoi(server.Port())
+	if server.Port() == "" {
+		switch server.Scheme {
+		case "https":
+			port = 443
+		case "http":
+			port = 80
+		}
+	}
+	var all, matched model.PlatformProtocols
+	for _, protocol := range platform.Protocols {
+		if !strings.EqualFold(protocol.Name, ProtocolK8s) {
+			continue
+		}
+		all = append(all, protocol)
+		if port > 0 && protocol.Port == port {
+			matched = append(matched, protocol)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	// Assets can override the platform port. A single policy still applies.
+	return all
+}
 
-func IsValidK8sUserToken(k8sCfg *rest.Config) bool {
+// K8sTLSConfig keeps the original server identity when dialing through a gateway.
+func K8sTLSConfig(platform model.Platform, server *url.URL) (rest.TLSClientConfig, error) {
+	cfg := rest.TLSClientConfig{Insecure: true, ServerName: server.Hostname()}
+	for i, protocol := range k8sServerProtocols(platform, server) {
+		value, configured := protocol.Setting["allow_invalid_cert"]
+		skip, valid := value.(bool)
+		if configured && !valid {
+			return rest.TLSClientConfig{}, errors.New("Kubernetes allow_invalid_cert must be a boolean")
+		}
+		skip = !configured || skip
+		if i > 0 && cfg.Insecure != skip {
+			return rest.TLSClientConfig{}, errors.New("conflicting Kubernetes certificate verification settings")
+		}
+		cfg.Insecure = skip
+	}
+	if !cfg.Insecure && (server.Scheme != "https" || cfg.ServerName == "") {
+		return rest.TLSClientConfig{}, errors.New("Kubernetes certificate verification requires an HTTPS server URL")
+	}
+	return cfg, nil
+}
+
+// ValidateK8sUserToken checks API authentication and preserves certificate verification errors.
+func ValidateK8sUserToken(k8sCfg *rest.Config) error {
 	client, err := kubernetes.NewForConfig(k8sCfg)
 	if err != nil {
 		logger.Errorf("K8sCon new config err: %s", err)
-		return false
+		return ErrValidToken
 	}
 	sar := &authorizationv1.SelfSubjectAccessReview{
 		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
@@ -47,34 +96,36 @@ func IsValidK8sUserToken(k8sCfg *rest.Config) bool {
 		},
 	}
 	authClient := client.AuthorizationV1()
-	resp, err2 := authClient.SelfSubjectAccessReviews().Create(context.TODO(), sar, metav1.CreateOptions{})
-	if err2 != nil {
-		logger.Errorf("K8sCon check token pods auth err: %s", err2)
-		return false
+	resp, err := authClient.SelfSubjectAccessReviews().Create(context.TODO(), sar, metav1.CreateOptions{})
+	if err != nil {
+		logger.Errorf("K8sCon check token pods auth err: %s", err)
+		var certErr *tls.CertificateVerificationError
+		if errors.As(err, &certErr) {
+			return certErr
+		}
+		return ErrValidToken
 	}
 	logger.Debugf("K8sCon check token pods auth resp: %+v", resp)
-	return true
+	return nil
 }
 
-func NewK8sConnection(ops ...K8sOption) (*K8sCon, error) {
+// NewK8sConnection starts an interactive kubectl session through KoKo's local proxy.
+func NewK8sConnection(cfg *rest.Config, ops ...K8sOption) (*K8sCon, error) {
 	if !config.GetConf().KokoPrivileged {
 		return nil, ErrK8sNoPrivileged
 	}
 
 	args := &k8sOptions{
-		Username:      os.Getenv("USER"),
-		ClusterServer: "https://127.0.0.1:8443",
-		Token:         "",
-		IsSkipTls:     true,
-		ExtraEnv:      map[string]string{},
+		config:   cfg,
+		Username: os.Getenv("USER"),
+		ExtraEnv: map[string]string{},
 	}
 	for _, setter := range ops {
 		setter(args)
 	}
 
-	k8sCfg := args.K8sCfg()
-	if !IsValidK8sUserToken(k8sCfg) {
-		return nil, ErrValidToken
+	if err := ValidateK8sUserToken(cfg); err != nil {
+		return nil, err
 	}
 	kubeProxy := NewKubectlProxyConn(args)
 	err := kubeProxy.Start()
@@ -113,47 +164,12 @@ func (k *K8sCon) Close() error {
 }
 
 type k8sOptions struct {
-	ClusterServer string // https://172.16.10.51:8443
-	Username      string // user 系统用户名
-	Token         string // 授权token
-	IsSkipTls     bool
-	ExtraEnv      map[string]string
-	DEBUG         bool
+	config   *rest.Config
+	Username string // user 系统用户名
+	ExtraEnv map[string]string
+	DEBUG    bool
 
 	win Windows
-}
-
-func (o *k8sOptions) K8sCfg() *rest.Config {
-	kubeConf := &rest.Config{
-		Host:        o.ClusterServer,
-		BearerToken: o.Token,
-	}
-	if o.IsSkipTls {
-		kubeConf.Insecure = true
-	}
-	return kubeConf
-}
-
-func (o *k8sOptions) Env() []string {
-	token, err := utils.Encrypt(o.Token, config.CipherKey)
-	if err != nil {
-		logger.Errorf("Encrypt k8s token err: %s", err)
-		token = o.Token
-	}
-	skipTls := "true"
-	if !o.IsSkipTls {
-		skipTls = "false"
-	}
-	k8sName := strings.Trim(strconv.Quote(o.ExtraEnv["K8sName"]), "\"")
-	k8sName = strings.ReplaceAll(k8sName, "`", "\\`")
-	return []string{
-		fmt.Sprintf("KUBECTL_USER=%s", o.Username),
-		fmt.Sprintf("KUBECTL_CLUSTER=%s", o.ClusterServer),
-		fmt.Sprintf("KUBECTL_INSECURE_SKIP_TLS_VERIFY=%s", skipTls),
-		fmt.Sprintf("K8S_ENCRYPTED_TOKEN=%s", token),
-		fmt.Sprintf("WELCOME_BANNER=%s", config.KubectlBanner),
-		fmt.Sprintf("K8S_NAME=%s", k8sName),
-	}
 }
 
 func startK8SLocalCommand(env []string) (*localcommand.LocalCommand, error) {
@@ -176,27 +192,9 @@ func K8sUsername(username string) K8sOption {
 	}
 }
 
-func K8sToken(token string) K8sOption {
-	return func(args *k8sOptions) {
-		args.Token = token
-	}
-}
-
-func K8sClusterServer(clusterServer string) K8sOption {
-	return func(args *k8sOptions) {
-		args.ClusterServer = clusterServer
-	}
-}
-
 func K8sExtraEnvs(envs map[string]string) K8sOption {
 	return func(args *k8sOptions) {
 		args.ExtraEnv = envs
-	}
-}
-
-func K8sSkipTls(isSkipTls bool) K8sOption {
-	return func(args *k8sOptions) {
-		args.IsSkipTls = isSkipTls
 	}
 }
 
