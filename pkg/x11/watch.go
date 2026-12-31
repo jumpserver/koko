@@ -31,8 +31,14 @@ func (w *Web) Watch(ctx context.Context, send func([]byte)) {
 	defer cancel()
 	stop := context.AfterFunc(w.source.ctx, cancel)
 	defer stop()
-	for attempt := 0; ; attempt++ {
-		err := w.source.capture(run, send)
+	// A Redis publisher can stay subscribed across an outage. Keep retrying
+	// while it has viewers, and reset the backoff on the first good frame.
+	delay := time.Second
+	for run.Err() == nil {
+		err := w.source.capture(run, func(frame []byte) {
+			delay = time.Second
+			send(frame)
+		})
 		if ctx.Err() != nil {
 			return
 		}
@@ -40,14 +46,12 @@ func (w *Web) Watch(ctx context.Context, send func([]byte)) {
 		if w.source.ctx.Err() != nil {
 			return
 		}
-		logger.Warnf("X11 observer capture stopped: %v", err)
-		if attempt >= 2 {
-			return
-		}
+		logger.Warnf("X11 observer capture stopped: %v, retrying in %s", err, delay)
 		select {
 		case <-run.Done():
 			return
-		case <-time.After(time.Second << attempt):
+		case <-time.After(delay):
+			delay = min(2*delay, 30*time.Second)
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -66,6 +67,23 @@ func TestRecording(t *testing.T) {
 	}()
 	drawRed(t, asset, forwarded)
 	checkRecording(t, stop, video)
+}
+
+func TestWebWatchRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A missing FFmpeg fails immediately without starting a process.
+		web := Web{ready: make(chan struct{}), source: watchSource{ctx: t.Context()}}
+		close(web.ready)
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 92*time.Second)
+		defer cancel()
+		var attempts int
+		web.Watch(ctx, func([]byte) { attempts++ })
+		// Attempts at 0, 1, 3, 7, 15, 31, 61 and 91 seconds.
+		if elapsed := time.Since(start); attempts != 8 || elapsed != 92*time.Second {
+			t.Fatalf("unexpected capture retries: attempts=%d elapsed=%v", attempts, elapsed)
+		}
+	})
 }
 
 func TestWebDisplay(t *testing.T) {
