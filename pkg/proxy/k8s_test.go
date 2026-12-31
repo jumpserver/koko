@@ -94,6 +94,47 @@ func TestK8sRejectsInvalidCertificateSetting(t *testing.T) {
 	}
 }
 
+func TestK8sTLSSelectsOriginalServerPort(t *testing.T) {
+	permissive := model.PlatformProtocol{
+		Protocol: model.Protocol{Name: "k8s", Port: 443}, Setting: map[string]any{"allow_invalid_cert": true},
+	}
+	strict := model.PlatformProtocol{
+		Protocol: model.Protocol{Name: "k8s", Port: 6443}, Setting: map[string]any{"allow_invalid_cert": false},
+	}
+	auth := &model.ConnectToken{}
+	for _, protocols := range []model.PlatformProtocols{{permissive, strict}, {strict, permissive}} {
+		auth.Platform.Protocols = protocols
+		for _, tc := range []struct {
+			address string
+			skip    bool
+		}{{"https://cluster.invalid:6443", false}, {"https://cluster.invalid", true}} {
+			auth.Asset.Address = tc.address
+			cfg, err := k8sConfig(auth, &net.TCPAddr{Port: 443})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Insecure != tc.skip {
+				t.Fatalf("%s: expected insecure=%t", tc.address, tc.skip)
+			}
+		}
+		auth.Asset.Address = "https://cluster.invalid:8443"
+		if _, err := k8sConfig(auth, nil); err == nil {
+			t.Fatal("accepted conflicting policies without a matching port")
+		}
+	}
+	auth.Asset.Address = "https://cluster.invalid:8443"
+	auth.Platform.Protocols = model.PlatformProtocols{strict}
+	if cfg, err := k8sConfig(auth, nil); err != nil || cfg.Insecure {
+		t.Fatalf("asset port override lost its only verification policy: %v", err)
+	}
+	permissive.Port = strict.Port
+	auth.Platform.Protocols = model.PlatformProtocols{permissive, strict}
+	auth.Asset.Address = "https://cluster.invalid:6443"
+	if _, err := k8sConfig(auth, nil); err == nil {
+		t.Fatal("accepted conflicting policies on the same port")
+	}
+}
+
 func TestK8sVerificationRequiresHTTPS(t *testing.T) {
 	auth := &model.ConnectToken{Asset: model.Asset{Address: "http://example.com"}}
 	auth.Platform.Protocols = model.PlatformProtocols{{

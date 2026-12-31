@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,15 +32,48 @@ const (
 	k8sInitFilename = "init-kubectl.sh"
 )
 
+func k8sServerProtocols(platform model.Platform, server *url.URL) model.PlatformProtocols {
+	port, _ := strconv.Atoi(server.Port())
+	if server.Port() == "" {
+		switch server.Scheme {
+		case "https":
+			port = 443
+		case "http":
+			port = 80
+		}
+	}
+	var all, matched model.PlatformProtocols
+	for _, protocol := range platform.Protocols {
+		if !strings.EqualFold(protocol.Name, ProtocolK8s) {
+			continue
+		}
+		all = append(all, protocol)
+		if port > 0 && protocol.Port == port {
+			matched = append(matched, protocol)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	// Assets can override the platform port. A single policy still applies.
+	return all
+}
+
 // K8sTLSConfig keeps the original server identity when dialing through a gateway.
 func K8sTLSConfig(platform model.Platform, server *url.URL) (rest.TLSClientConfig, error) {
-	// Existing platforms without this setting skip certificate verification by default.
-	value, configured := platform.GetProtocol(ProtocolK8s).Setting["allow_invalid_cert"]
-	skip, valid := value.(bool)
-	if configured && !valid {
-		return rest.TLSClientConfig{}, errors.New("Kubernetes allow_invalid_cert must be a boolean")
+	cfg := rest.TLSClientConfig{Insecure: true, ServerName: server.Hostname()}
+	for i, protocol := range k8sServerProtocols(platform, server) {
+		value, configured := protocol.Setting["allow_invalid_cert"]
+		skip, valid := value.(bool)
+		if configured && !valid {
+			return rest.TLSClientConfig{}, errors.New("Kubernetes allow_invalid_cert must be a boolean")
+		}
+		skip = !configured || skip
+		if i > 0 && cfg.Insecure != skip {
+			return rest.TLSClientConfig{}, errors.New("conflicting Kubernetes certificate verification settings")
+		}
+		cfg.Insecure = skip
 	}
-	cfg := rest.TLSClientConfig{Insecure: !configured || skip, ServerName: server.Hostname()}
 	if !cfg.Insecure && (server.Scheme != "https" || cfg.ServerName == "") {
 		return rest.TLSClientConfig{}, errors.New("Kubernetes certificate verification requires an HTTPS server URL")
 	}
