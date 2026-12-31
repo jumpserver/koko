@@ -26,6 +26,7 @@ var (
 	ErrNotFoundShell = errors.New("not found any shell")
 )
 
+// NewContainerConnection uses the same cluster configuration for shell discovery and exec.
 func NewContainerConnection(cfg *rest.Config, opts ...ContainerOption) (*ContainerConnection, error) {
 	opt := ContainerOptions{config: cfg}
 	for _, setter := range opts {

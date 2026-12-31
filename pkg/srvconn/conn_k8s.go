@@ -33,7 +33,11 @@ const (
 // K8sTLSConfig keeps the original server identity when dialing through a gateway.
 func K8sTLSConfig(platform model.Platform, server *url.URL) (rest.TLSClientConfig, error) {
 	// Existing platforms without this setting skip certificate verification by default.
-	skip, configured := platform.GetProtocol(ProtocolK8s).Setting["allow_invalid_cert"].(bool)
+	value, configured := platform.GetProtocol(ProtocolK8s).Setting["allow_invalid_cert"]
+	skip, valid := value.(bool)
+	if configured && !valid {
+		return rest.TLSClientConfig{}, errors.New("Kubernetes allow_invalid_cert must be a boolean")
+	}
 	cfg := rest.TLSClientConfig{Insecure: !configured || skip, ServerName: server.Hostname()}
 	if !cfg.Insecure && (server.Scheme != "https" || cfg.ServerName == "") {
 		return rest.TLSClientConfig{}, errors.New("Kubernetes certificate verification requires an HTTPS server URL")
@@ -41,6 +45,7 @@ func K8sTLSConfig(platform model.Platform, server *url.URL) (rest.TLSClientConfi
 	return cfg, nil
 }
 
+// ValidateK8sUserToken checks API authentication and preserves certificate verification errors.
 func ValidateK8sUserToken(k8sCfg *rest.Config) error {
 	client, err := kubernetes.NewForConfig(k8sCfg)
 	if err != nil {
@@ -69,6 +74,7 @@ func ValidateK8sUserToken(k8sCfg *rest.Config) error {
 	return nil
 }
 
+// NewK8sConnection starts an interactive kubectl session through KoKo's local proxy.
 func NewK8sConnection(cfg *rest.Config, ops ...K8sOption) (*K8sCon, error) {
 	if !config.GetConf().KokoPrivileged {
 		return nil, ErrK8sNoPrivileged

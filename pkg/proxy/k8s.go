@@ -47,6 +47,7 @@ type KubernetesClient struct {
 	gateway    *domainGateway
 }
 
+// NewKubernetesClient prepares a resource tree client for the authorized cluster.
 func NewKubernetesClient(auth *model.ConnectToken) (*KubernetesClient, error) {
 	kc := &KubernetesClient{}
 	if err := kc.InitClient(auth); err != nil {
@@ -72,6 +73,7 @@ func k8sConfig(auth *model.ConnectToken, tunnel *net.TCPAddr) (*rest.Config, err
 	return cfg, nil
 }
 
+// InitClient opens the optional gateway and writes the session's temporary kubeconfig.
 func (kc *KubernetesClient) InitClient(auth *model.ConnectToken) error {
 	var proxyAddr *net.TCPAddr
 	if auth.Gateway != nil {

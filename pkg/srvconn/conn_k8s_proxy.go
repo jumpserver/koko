@@ -107,6 +107,7 @@ func KubeConfigBytes(cfg *rest.Config, namespace string) ([]byte, error) {
 	return clientcmd.Write(kubeConfig)
 }
 
+// CreateKubeConfig writes the upstream API configuration used by kubectl proxy.
 func (k *KubectlProxyConn) CreateKubeConfig() (string, error) {
 	configContent, err := KubeConfigBytes(k.opts.config, k.opts.ExtraEnv["Namespace"])
 	if err != nil {
