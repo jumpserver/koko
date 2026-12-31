@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -12,12 +11,10 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/jumpserver/koko/pkg/srvconn"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/srvconn"
 	"github.com/jumpserver/koko/sdk-go/model"
 )
 
@@ -50,23 +47,35 @@ type KubernetesClient struct {
 	gateway    *domainGateway
 }
 
-func NewKubernetesClient(address, namespace, token string, gateway *model.Gateway) (*KubernetesClient, error) {
+func NewKubernetesClient(auth *model.ConnectToken) (*KubernetesClient, error) {
 	kc := &KubernetesClient{}
-	if err := kc.InitClient(address, namespace, token, gateway); err != nil {
+	if err := kc.InitClient(auth); err != nil {
+		kc.Close()
 		return nil, err
 	}
 	return kc, nil
 }
 
-func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway *model.Gateway) error {
-	kubeConfigYAML, err := kc.GetKubeConfig(address, namespace, token)
+func k8sConfig(auth *model.ConnectToken, tunnel *net.TCPAddr) (*rest.Config, error) {
+	server, err := url.Parse(auth.Asset.Address)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	tlsConfig, err := srvconn.K8sTLSConfig(auth.Platform, server)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &rest.Config{Host: auth.Asset.Address, BearerToken: auth.Account.Secret, TLSClientConfig: tlsConfig}
+	if tunnel != nil {
+		cfg.Host = ReplaceURLHostAndPort(server, localIP, tunnel.Port)
+	}
+	return cfg, nil
+}
 
+func (kc *KubernetesClient) InitClient(auth *model.ConnectToken) error {
 	var proxyAddr *net.TCPAddr
-	if gateway != nil {
-		dGateway, err := newK8sGateWayServer(address, gateway)
+	if auth.Gateway != nil {
+		dGateway, err := newK8sGateWayServer(auth.Asset.Address, auth.Gateway)
 		if err != nil {
 			return fmt.Errorf("start domain gateway failed: %v", err)
 		}
@@ -77,26 +86,17 @@ func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway
 		proxyAddr = dGateway.GetListenAddr()
 	}
 
-	if proxyAddr != nil {
-		originUrl, err := url.Parse(address)
-		if err != nil {
-			return err
-		}
-		address = ReplaceURLHostAndPort(originUrl, "127.0.0.1", proxyAddr.Port)
-		kubeConfigYAML, err = kc.GetKubeConfig(address, namespace, token)
-		if err != nil {
-			return err
-		}
+	cfg, err := k8sConfig(auth, proxyAddr)
+	if err != nil {
+		return err
 	}
-
-	kubeConf := &rest.Config{
-		Host:        address,
-		BearerToken: token,
+	if err := srvconn.ValidateK8sUserToken(cfg); err != nil {
+		return err
 	}
-	kubeConf.Insecure = true
-
-	if !srvconn.IsValidK8sUserToken(kubeConf) {
-		return srvconn.ErrValidToken
+	namespace, _ := auth.Platform.GetProtocol(srvconn.ProtocolK8s).Setting["namespace"].(string)
+	kubeConfigYAML, err := srvconn.KubeConfigBytes(cfg, namespace)
+	if err != nil {
+		return err
 	}
 
 	tmpFile, err := os.CreateTemp("", "kubeconfig-*.yaml")
@@ -105,11 +105,11 @@ func (kc *KubernetesClient) InitClient(address, namespace, token string, gateway
 	}
 	defer tmpFile.Close()
 
-	if _, err := tmpFile.Write([]byte(kubeConfigYAML)); err != nil {
+	kc.configName = tmpFile.Name()
+	if _, err := tmpFile.Write(kubeConfigYAML); err != nil {
 		return fmt.Errorf("error writing to temp file: %w", err)
 	}
-	kc.configName = tmpFile.Name()
-	kc.token = token
+	kc.token = cfg.BearerToken
 	return nil
 }
 
@@ -124,26 +124,6 @@ func newK8sGateWayServer(address string, gateway *model.Gateway) (*domainGateway
 		selectedGateway: gateway,
 	}
 	return dGateway, nil
-}
-
-func (kc *KubernetesClient) GetKubeConfig(address, namespace, token string) (string, error) {
-	kubeConfig := clientcmdapi.Config{
-		Clusters: map[string]*clientcmdapi.Cluster{
-			"remote-cluster": {Server: address, InsecureSkipTLSVerify: true},
-		},
-		Contexts: map[string]*clientcmdapi.Context{
-			"remote-context": {Cluster: "remote-cluster", AuthInfo: "remote-user", Namespace: namespace},
-		},
-		CurrentContext: "remote-context",
-		AuthInfos: map[string]*clientcmdapi.AuthInfo{
-			"remote-user": {Token: token},
-		},
-	}
-	if err := clientcmd.Validate(kubeConfig); err != nil {
-		return "", err
-	}
-	data, err := clientcmd.Write(kubeConfig)
-	return string(data), err
 }
 
 var (
@@ -203,15 +183,13 @@ func (kc *KubernetesClient) GetTreeData() (string, error) {
 }
 
 func (kc *KubernetesClient) Close() {
-	var err error
-	if removeErr := os.Remove(kc.configName); removeErr != nil {
-		err = errors.Join(err, fmt.Errorf("failed to remove kubeconfig file: %w", removeErr))
+	if kc.configName != "" {
+		if err := os.Remove(kc.configName); err != nil {
+			logger.Errorf("failed to remove kubeconfig file: %v", err)
+		}
 	}
 	if kc.gateway != nil {
 		kc.gateway.Stop()
-	}
-	if err != nil {
-		logger.Error(err)
 	}
 }
 

@@ -26,8 +26,8 @@ var (
 	ErrNotFoundShell = errors.New("not found any shell")
 )
 
-func NewContainerConnection(opts ...ContainerOption) (*ContainerConnection, error) {
-	var opt ContainerOptions
+func NewContainerConnection(cfg *rest.Config, opts ...ContainerOption) (*ContainerConnection, error) {
+	opt := ContainerOptions{config: cfg}
 	for _, setter := range opts {
 		setter(&opt)
 	}
@@ -37,8 +37,7 @@ func NewContainerConnection(opts ...ContainerOption) (*ContainerConnection, erro
 			Height: 40,
 		}
 	}
-	k8sCfg := opt.K8sCfg()
-	client, err := kubernetes.NewForConfig(k8sCfg)
+	client, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +66,7 @@ func NewContainerConnection(opts ...ContainerOption) (*ContainerConnection, erro
 	}
 	con.winSizeChan <- opt.win
 	go func() {
-		if err2 := execContainerShell(client, k8sCfg, &con); err2 != nil {
+		if err2 := execContainerShell(client, cfg, &con); err2 != nil {
 			logger.Error(err2)
 		}
 		_ = con.Close()
@@ -130,40 +129,16 @@ func (c *ContainerConnection) SetWinSize(w, h int) error {
 type ContainerOption func(*ContainerOptions)
 
 type ContainerOptions struct {
-	Host          string
-	Token         string
+	config        *rest.Config
 	PodName       string
 	Namespace     string
 	ContainerName string
-	IsSkipTls     bool
 	win           *remotecommand.TerminalSize
-}
-
-func (o ContainerOptions) K8sCfg() *rest.Config {
-	kubeConf := &rest.Config{
-		Host:        o.Host,
-		BearerToken: o.Token,
-	}
-	if o.IsSkipTls {
-		kubeConf.Insecure = true
-	}
-	return kubeConf
 }
 
 func (o ContainerOptions) String() string {
 	return fmt.Sprintf("(%s)-(%s)-(%s)", o.Namespace,
 		o.PodName, o.ContainerName)
-}
-
-func ContainerHost(host string) ContainerOption {
-	return func(opt *ContainerOptions) {
-		opt.Host = host
-	}
-}
-func ContainerToken(token string) ContainerOption {
-	return func(opt *ContainerOptions) {
-		opt.Token = token
-	}
 }
 
 func ContainerPodName(name string) ContainerOption {
@@ -184,12 +159,6 @@ func ContainerName(container string) ContainerOption {
 	}
 }
 
-func ContainerSkipTls(isSkipTls bool) ContainerOption {
-	return func(args *ContainerOptions) {
-		args.IsSkipTls = isSkipTls
-	}
-}
-
 func ContainerPtyWin(win Windows) ContainerOption {
 	return func(args *ContainerOptions) {
 		args.win = &remotecommand.TerminalSize{
@@ -204,9 +173,12 @@ func FindAvailableShell(opt *ContainerOptions) (shell string, err error) {
 	for i := range shells {
 		if err = HasShellInContainer(opt, shells[i]); err == nil {
 			return shells[i], nil
-		} else {
-			logger.Debug(err)
 		}
+		// client-go's SPDY negotiation flattens errors. Keep the TLS cause without the exec URL.
+		if i := strings.Index(err.Error(), "tls: failed to verify certificate:"); i >= 0 {
+			return "", errors.New(err.Error()[i:])
+		}
+		logger.Debug(err)
 	}
 	return "", ErrNotFoundShell
 }
@@ -215,7 +187,7 @@ func HasShellInContainer(opt *ContainerOptions, shell string) error {
 	container := opt.ContainerName
 	podName := opt.PodName
 	namespace := opt.Namespace
-	kubeConf := opt.K8sCfg()
+	kubeConf := opt.config
 	client, err := kubernetes.NewForConfig(kubeConf)
 	if err != nil {
 		return err

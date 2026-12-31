@@ -803,64 +803,31 @@ func (s *Server) createAvailableHTTPGateWay() *domainHTTP {
 	}
 }
 
-// getSSHConn 获取ssh连接
-func (s *Server) getK8sConConn(localTunnelAddr *net.TCPAddr) (srvConn srvconn.ServerConnection, err error) {
-	namespaceValue := ""
-	if k8sSettings, ok := s.connOpts.authInfo.Platform.GetProtocolSetting(srvconn.ProtocolK8s); ok {
-		if v, ok := k8sSettings.Setting["namespace"]; ok {
-			if s, ok := v.(string); ok {
-				namespaceValue = s
-			}
-		}
+func (s *Server) getK8sConConn(localTunnelAddr *net.TCPAddr) (srvconn.ServerConnection, error) {
+	auth := s.connOpts.authInfo
+	cfg, err := k8sConfig(auth, localTunnelAddr)
+	if err != nil {
+		return nil, err
 	}
-	asset := s.connOpts.authInfo.Asset
-	clusterServer := asset.Address
-	if localTunnelAddr != nil {
-		originUrl, err1 := url.Parse(clusterServer)
-		if err1 != nil {
-			return nil, err1
-		}
-		clusterServer = ReplaceURLHostAndPort(originUrl, localIP, localTunnelAddr.Port)
+	pty := s.UserConn.Pty()
+	win := srvconn.Windows{Width: pty.Window.Width, Height: pty.Window.Height}
+	if info := s.connOpts.k8sContainer; info != nil {
+		return srvconn.NewContainerConnection(cfg,
+			srvconn.ContainerName(info.Container),
+			srvconn.ContainerPodName(info.PodName),
+			srvconn.ContainerNamespace(info.Namespace),
+			srvconn.ContainerPtyWin(win),
+		)
 	}
-	if s.connOpts.k8sContainer != nil {
-		return s.getContainerConn(clusterServer)
-	}
-	srvConn, err = srvconn.NewK8sConnection(
-		srvconn.K8sToken(s.account.Secret),
-		srvconn.K8sClusterServer(clusterServer),
+	namespace, _ := auth.Platform.GetProtocol(srvconn.ProtocolK8s).Setting["namespace"].(string)
+	return srvconn.NewK8sConnection(cfg,
 		srvconn.K8sUsername(s.account.Username),
-		srvconn.K8sSkipTls(true),
-		srvconn.K8sPtyWin(srvconn.Windows{
-			Width:  s.UserConn.Pty().Window.Width,
-			Height: s.UserConn.Pty().Window.Height,
-		}),
+		srvconn.K8sPtyWin(win),
 		srvconn.K8sExtraEnvs(map[string]string{
-			"K8sName":   asset.Name,
-			"Namespace": namespaceValue,
+			"K8sName":   auth.Asset.Name,
+			"Namespace": namespace,
 		}),
 	)
-	return
-}
-
-func (s *Server) getContainerConn(clusterServer string) (
-	srvConn *srvconn.ContainerConnection, err error) {
-	info := s.connOpts.k8sContainer
-	token := s.account.Secret
-	pty := s.UserConn.Pty()
-	win := srvconn.Windows{
-		Width:  pty.Window.Width,
-		Height: pty.Window.Height,
-	}
-	opts := make([]srvconn.ContainerOption, 0, 5)
-	opts = append(opts, srvconn.ContainerHost(clusterServer))
-	opts = append(opts, srvconn.ContainerToken(token))
-	opts = append(opts, srvconn.ContainerName(info.Container))
-	opts = append(opts, srvconn.ContainerPodName(info.PodName))
-	opts = append(opts, srvconn.ContainerNamespace(info.Namespace))
-	opts = append(opts, srvconn.ContainerSkipTls(true))
-	opts = append(opts, srvconn.ContainerPtyWin(win))
-	srvConn, err = srvconn.NewContainerConnection(opts...)
-	return
 }
 
 func (s *Server) getRedisConn(localTunnelAddr *net.TCPAddr) (srvConn *srvconn.RedisConn, err error) {
