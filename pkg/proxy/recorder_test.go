@@ -383,7 +383,7 @@ func TestFTPQueueRecoversOnlyPendingNotification(t *testing.T) {
 	}
 	q := ftpUploadQueue{jobs: make(chan func(), 1), rescan: make(chan struct{}, 1)}
 	q.jobs <- func() {}
-	q.enqueue(nil, nil, id, file, "")
+	q.tryEnqueue(nil, id, file, "")
 	if len(q.rescan) != 1 {
 		t.Fatal("queue overflow did not request recovery")
 	}
