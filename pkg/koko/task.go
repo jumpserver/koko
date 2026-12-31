@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,15 +272,47 @@ func keepHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, onC
 			}
 		}
 	}
+	batches := make(chan []model.TerminalTask)
+	go func() {
+		// One owner across WebSocket reconnects. A slow acknowledgement must not block heartbeats.
+		handler := newTerminalTaskHandler(jmsService.FinishTask, lionRuntime)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case tasks := <-batches:
+				handler.handle(tasks)
+			case now := <-ticker.C:
+				handler.retry(now)
+			}
+		}
+	}()
 	for {
-		runHeartbeat(jmsService, lionRuntime, setAvailable)
+		runHeartbeat(jmsService, lionRuntime, setAvailable, batches)
 		setAvailable(false)
 		time.Sleep(10 * time.Second)
 	}
 }
 
-func handleTerminalTask(jmsService *service.JMService, lionRuntime *lion.Runtime, tasks []model.TerminalTask) {
+type terminalTaskHandler struct {
+	finish      func(string) error
+	lionRuntime *lion.Runtime
+	applied     map[string]time.Time
+	pending     map[string][]string
+}
+
+func newTerminalTaskHandler(finish func(string) error, runtime *lion.Runtime) *terminalTaskHandler {
+	return &terminalTaskHandler{
+		finish: finish, lionRuntime: runtime,
+		applied: make(map[string]time.Time), pending: make(map[string][]string),
+	}
+}
+
+func (h *terminalTaskHandler) handle(tasks []model.TerminalTask) {
 	for _, task := range tasks {
+		if _, ok := h.applied[task.ID]; ok || task.ID == "" {
+			continue
+		}
 		sess, ok := session.GetSessionById(task.Args)
 		if ok {
 			logger.Infof("Handle task %s for Koko session %s", task.Name, task.Args)
@@ -287,20 +320,48 @@ func handleTerminalTask(jmsService *service.JMService, lionRuntime *lion.Runtime
 				logger.Errorf("Handle Koko task %s failed: %s", task.Name, err)
 				continue
 			}
-		} else if handled, err := handleLionTask(lionRuntime, &task); err != nil {
+		} else if handled, err := handleLionTask(h.lionRuntime, &task); err != nil {
 			logger.Errorf("Handle Lion task %s failed: %s", task.Name, err)
 			continue
 		} else if !handled {
 			logger.Infof("Task %s session %s not found", task.ID, task.Args)
 			continue
 		}
-		if err := jmsService.FinishTask(task.ID); err != nil {
-			logger.Errorf("Finish task %s failed: %s", task.ID, err)
-			continue
+		// Core replays unfinished tasks for ten minutes. A kill may already have removed the session.
+		h.applied[task.ID] = time.Now().Add(10 * time.Minute)
+		if len(h.pending[task.Args]) > 0 || !h.acknowledge(task.ID) {
+			h.pending[task.Args] = append(h.pending[task.Args], task.ID)
 		}
 		logger.Infof("Handle task %s for session %s success", task.Name, task.Args)
-
 	}
+}
+
+func (h *terminalTaskHandler) acknowledge(id string) bool {
+	if err := h.finish(id); err != nil {
+		logger.Errorf("Finish task %s failed: %s", id, err)
+		return false
+	}
+	return true
+}
+
+func (h *terminalTaskHandler) retry(now time.Time) {
+	// Core updates the session lock on acknowledgement. Preserve order within each session.
+	for sessionID, ids := range h.pending {
+		for len(ids) > 0 {
+			if !now.Before(h.applied[ids[0]]) {
+				logger.Warnf("Finish task %s timed out", ids[0])
+			} else if !h.acknowledge(ids[0]) {
+				break
+			}
+			ids = ids[1:]
+		}
+		if len(ids) == 0 {
+			delete(h.pending, sessionID)
+		} else {
+			h.pending[sessionID] = ids
+		}
+	}
+	maps.DeleteFunc(h.applied, func(_ string, expiry time.Time) bool { return !now.Before(expiry) })
 }
 
 func handleLionTask(lionRuntime *lion.Runtime, task *model.TerminalTask) (bool, error) {
@@ -318,7 +379,7 @@ func KeepWsHeartbeat(jmsService *service.JMService, lionRuntimes ...*lion.Runtim
 	keepHeartbeat(jmsService, lionRuntime)
 }
 
-func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setAvailable func(bool)) {
+func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setAvailable func(bool), batches chan<- []model.TerminalTask) {
 	ws, err := jmsService.GetWsClient()
 	if err != nil {
 		logger.Errorf("Start ws client failed: %s", err)
@@ -344,6 +405,8 @@ func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setA
 	logger.Info("Start ws client success")
 	setAvailable(true)
 	done := make(chan struct{})
+	stopped := make(chan struct{})
+	defer close(stopped)
 	go func() {
 		defer close(done)
 		for {
@@ -363,7 +426,11 @@ func runHeartbeat(jmsService *service.JMService, lionRuntime *lion.Runtime, setA
 				logger.Errorf("Ws client Unmarshal failed: %s", err)
 				continue
 			}
-			handleTerminalTask(jmsService, lionRuntime, tasks)
+			select {
+			case batches <- tasks:
+			case <-stopped:
+				return
+			}
 		}
 	}()
 	ticker := time.NewTicker(30 * time.Second)
