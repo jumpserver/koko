@@ -3,6 +3,7 @@ package assetexec
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -17,7 +18,41 @@ import (
 	"github.com/jumpserver/koko/sdk-go/model"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/client-go/util/cert"
 )
+
+func TestKubernetesCredentialCAOverridesAllowInvalidCert(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl not installed")
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"gitVersion":"v1.30.0"}`)
+	}))
+	defer server.Close()
+	trusted := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	unrelated, _, err := cert.GenerateSelfSignedCertKey("unrelated.invalid", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := &model.ConnectToken{Asset: model.Asset{Address: server.URL}}
+	token.Account.Secret = "test"
+	token.Platform.Protocols = model.PlatformProtocols{{
+		Protocol: model.Protocol{Name: "k8s"}, Setting: map[string]any{"allow_invalid_cert": true},
+	}}
+	for _, tc := range []struct {
+		ca     []byte
+		wantOK bool
+	}{{trusted, true}, {unrelated, false}} {
+		token.Asset.SecretInfo.CaCert = string(tc.ca)
+		conn := &Connection{opts: Options{ConnectTimeout: 5 * time.Second}}
+		err := conn.openKubernetes(t.Context(), token)
+		_ = conn.Close()
+		if (err == nil) != tc.wantOK {
+			t.Fatalf("matching CA = %t, unexpected connection result: %v", tc.wantOK, err)
+		}
+	}
+}
 
 func TestKubernetesNamespaceRBACAndOutputLimit(t *testing.T) {
 	fixture := os.Getenv("KOKO_AGENT_KUBERNETES_TEST_CONFIG")
