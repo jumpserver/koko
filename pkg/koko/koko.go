@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jumpserver/koko/pkg/auth"
 	"github.com/jumpserver/koko/pkg/chen"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/exchange"
@@ -58,6 +59,9 @@ func (k *Koko) Stop() {
 	k.sshSrv.Stop()
 	if k.webProxy != nil {
 		k.webProxy.Stop()
+	}
+	if err := auth.CloseConnectTickets(); err != nil {
+		logger.Errorf("Close connect tickets store failed: %s", err)
 	}
 	if err := exchange.Close(); err != nil {
 		logger.Errorf("Close exchange manager failed: %s", err)
@@ -145,6 +149,11 @@ func bootstrap() {
 func bootstrapWithJMService(jmsService *service.JMService) {
 	updateEncryptConfigValue(jmsService)
 	exchange.Initial()
+	if conf := config.GetConf(); strings.EqualFold(conf.ShareRoomType, "redis") {
+		if err := auth.InitConnectTickets(conf); err != nil {
+			logger.Fatal(err)
+		}
+	}
 }
 
 func updateEncryptConfigValue(jmsService *service.JMService) {

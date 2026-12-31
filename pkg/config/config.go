@@ -23,6 +23,7 @@ type Config struct {
 	Name                     string `mapstructure:"NAME"`
 	CoreHost                 string `mapstructure:"CORE_HOST"`
 	BootstrapToken           string `mapstructure:"BOOTSTRAP_TOKEN"`
+	SessionCookieSecret      string `mapstructure:"SESSION_COOKIE_SECRET"`
 	BindHost                 string `mapstructure:"BIND_HOST"`
 	SSHPort                  string `mapstructure:"SSHD_PORT"`
 	HTTPPort                 string `mapstructure:"HTTPD_PORT"`

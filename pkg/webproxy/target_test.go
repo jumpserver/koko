@@ -344,7 +344,10 @@ func startTargetTestProxy(t *testing.T, core targetTestCore, allowLoopback bool,
 		proxy.Close()
 	})
 
-	ticket := auth.ConnectTickets.Create(&model.User{ID: "user-1"}, map[string]string{"Cookie": "test"}, "token-1", "")
+	ticket, err := auth.ConnectTickets.Create(&model.User{ID: "user-1"}, map[string]string{"Cookie": "test"}, "token-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	body, _ := json.Marshal(map[string]string{"token_id": "token-1", "token_value": "token-value"})
 	request, _ := http.NewRequest(http.MethodPost, proxy.URL+credentialPathPrefix, bytes.NewReader(body))
 	request.Header.Set("X-Koko-Connect-Ticket", ticket.ID)
