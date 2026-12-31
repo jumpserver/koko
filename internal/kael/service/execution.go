@@ -316,6 +316,19 @@ func (s *Service) callTool(ctx context.Context, run *domain.Run, snapshot domain
 	return s.waitToolResult(ctx, run, call)
 }
 
+func matchesTerminalTaskTarget(run *domain.Run, registration *domain.Registration, arguments json.RawMessage) bool {
+	if run.Profile != "workspace" || run.CapabilityMode != "panel" || registration.BindingKind != "panel" ||
+		registration.Namespace != "luna.workspace" || registration.Name != "start_terminal_task" {
+		return false
+	}
+	var approval runApprovalPolicy
+	if json.Unmarshal(run.ApprovalPolicy, &approval) != nil || approval.TerminalTaskNoApprovalTargetID == "" {
+		return false
+	}
+	var args map[string]any
+	return json.Unmarshal(arguments, &args) == nil && args["target_id"] == approval.TerminalTaskNoApprovalTargetID
+}
+
 func (s *Service) prepareToolCall(ctx context.Context, run *domain.Run, snapshot domain.Registration, arguments json.RawMessage, modelDurationMS int64) (*domain.ToolCall, *domain.Approval, error) {
 	now := time.Now().UTC()
 	var call *domain.ToolCall
@@ -355,6 +368,8 @@ func (s *Service) prepareToolCall(ctx context.Context, run *domain.Run, snapshot
 			if json.Unmarshal(current.ApprovalPolicy, &approvalPolicy) == nil && approvalPolicy.DesktopApprovalMode != "" {
 				mode = approvalPolicy.DesktopApprovalMode
 			}
+		} else if mode == "auto" && matchesTerminalTaskTarget(current, registration, arguments) {
+			mode = "never"
 		}
 		requiresConfirmation := policy.ConfirmationRequired(confirmation, mode)
 		if requiresConfirmation && mode == "auto" && !desktop {

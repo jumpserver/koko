@@ -24,21 +24,23 @@ import (
 )
 
 type CreateRunRequest struct {
-	ConversationID      string `json:"conversation_id"`
-	InputMessageID      string `json:"input_message_id"`
-	PanelSessionID      string `json:"panel_session_id"`
-	ExecutionMode       string `json:"execution_mode"`
-	CapabilityMode      string `json:"capability_mode"`
-	DesktopApprovalMode string `json:"desktop_approval_mode,omitempty"`
-	IdempotencyKey      string `json:"idempotency_key"`
-	RegeneratedFromID   string `json:"regenerated_from_id,omitempty"`
+	ConversationID                 string `json:"conversation_id"`
+	InputMessageID                 string `json:"input_message_id"`
+	PanelSessionID                 string `json:"panel_session_id"`
+	ExecutionMode                  string `json:"execution_mode"`
+	CapabilityMode                 string `json:"capability_mode"`
+	DesktopApprovalMode            string `json:"desktop_approval_mode,omitempty"`
+	TerminalTaskNoApprovalTargetID string `json:"terminal_task_no_approval_target_id,omitempty"`
+	IdempotencyKey                 string `json:"idempotency_key"`
+	RegeneratedFromID              string `json:"regenerated_from_id,omitempty"`
 }
 
 type runApprovalPolicy struct {
-	RiskConfirmation    []string `json:"risk_confirmation"`
-	Scope               string   `json:"scope"`
-	Version             string   `json:"version"`
-	DesktopApprovalMode string   `json:"desktop_approval_mode,omitempty"`
+	RiskConfirmation               []string `json:"risk_confirmation"`
+	Scope                          string   `json:"scope"`
+	Version                        string   `json:"version"`
+	DesktopApprovalMode            string   `json:"desktop_approval_mode,omitempty"`
+	TerminalTaskNoApprovalTargetID string   `json:"terminal_task_no_approval_target_id,omitempty"`
 }
 
 func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, request CreateRunRequest) (*domain.Run, error) {
@@ -132,6 +134,26 @@ func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, req
 		if panel.ContextVersion > 0 {
 			contextVersion, contextDigest = panel.ContextVersion, panel.ContextDigest
 		}
+		if targetID := request.TerminalTaskNoApprovalTargetID; targetID != "" {
+			if profile.ID != "workspace" || request.CapabilityMode != "panel" || contextVersion == 0 ||
+				len(targetID) > 160 || strings.TrimSpace(targetID) != targetID {
+				return serviceError(Invalid, "invalid_terminal_task_target", "a workspace panel with a pinned terminal is required", nil)
+			}
+			snapshot, err := tx.Context(panel.ID, contextVersion)
+			if err != nil {
+				return err
+			}
+			var pinned struct {
+				Mode   string `json:"terminal_target_mode"`
+				Target struct {
+					ID string `json:"target_id"`
+				} `json:"default_terminal_target"`
+			}
+			if snapshot.Digest != contextDigest || json.Unmarshal(snapshot.Data, &pinned) != nil ||
+				(pinned.Mode != "auto" && pinned.Mode != "fixed") || pinned.Target.ID != targetID {
+				return serviceError(Invalid, "invalid_terminal_task_target", "terminal task approval must match the pinned terminal", nil)
+			}
+		}
 		registrations := []domain.RunRegistrationSnapshot{}
 		if request.CapabilityMode == "panel" {
 			current, err := tx.ListRegistrations(panel.ID, panel.RegistryRevision)
@@ -167,7 +189,8 @@ func (s *Service) CreateRun(ctx context.Context, principal domain.Principal, req
 		}
 		approvalPolicyJSON, _ := json.Marshal(runApprovalPolicy{
 			Version: "1", Scope: approvalScope, RiskConfirmation: []string{"write", "dangerous"},
-			DesktopApprovalMode: request.DesktopApprovalMode,
+			DesktopApprovalMode:            request.DesktopApprovalMode,
+			TerminalTaskNoApprovalTargetID: request.TerminalTaskNoApprovalTargetID,
 		})
 		permissions := append([]string(nil), principal.Permissions...)
 		sort.Strings(permissions)

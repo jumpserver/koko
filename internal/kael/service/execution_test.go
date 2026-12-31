@@ -124,38 +124,49 @@ func TestPublicDesktopModelFailure(t *testing.T) {
 	}
 }
 
-func TestDesktopRunApprovalMode(t *testing.T) {
-	if features, _ := (&Service{}).Bootstrap()["features"].(map[string]bool); !features["desktop_approval_modes"] {
-		t.Fatal("desktop approval modes not advertised to Luna")
+func TestWorkspaceRunApprovalMode(t *testing.T) {
+	features, _ := (&Service{}).Bootstrap()["features"].(map[string]bool)
+	if !features["desktop_approval_modes"] || !features["terminal_task_no_approval"] {
+		t.Fatal("workspace approval features not advertised to Luna")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	principal := domain.Principal{SubjectID: "user", OrganizationID: "org"}
 	const (
 		readScreen = iota
 		act
 		closeSessions
+		startTask
 	)
 	schema := json.RawMessage(`{"type":"object"}`)
 	tools := []RegistrationDefinition{
 		{Name: "desktop_read_screen", InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true}, Meta: map[string]any{policy.CommandPolicyMetaKey: policy.ShellReadOnlyPolicy}},
 		{Name: "desktop_act", InputSchema: schema, Annotations: map[string]any{"destructiveHint": true}},
 		{Name: "close_sessions", InputSchema: schema},
+		{Name: "start_terminal_task", InputSchema: schema},
 	}
 	for _, tc := range []struct {
 		profile, panel, mode string
 		tool                 int
-		confirm, invalid     bool
+		target, called       string
+		confirm              bool
+		invalid              string
 	}{
-		{"workspace", "auto", "", act, true, false},
-		{"workspace", "auto", "auto", readScreen, false, false},
-		{"workspace", "auto", "always", readScreen, true, false},
-		{"workspace", "auto", "never", act, false, false},
-		{"workspace", "auto", "never", closeSessions, true, false},
-		{"workspace", "always", "never", act, true, false},
-		{"workspace", "auto", "unknown", act, false, true},
-		{"terminal", "auto", "never", act, false, true},
+		{profile: "workspace", panel: "auto", tool: act, confirm: true},
+		{profile: "workspace", panel: "auto", mode: "auto", tool: readScreen},
+		{profile: "workspace", panel: "auto", mode: "always", tool: readScreen, confirm: true},
+		{profile: "workspace", panel: "auto", mode: "never", tool: act},
+		{profile: "workspace", panel: "auto", mode: "never", tool: closeSessions, confirm: true},
+		{profile: "workspace", panel: "always", mode: "never", tool: act, confirm: true},
+		{profile: "workspace", panel: "auto", mode: "unknown", tool: act, invalid: "invalid_desktop_approval_mode"},
+		{profile: "terminal", panel: "auto", mode: "never", tool: act, invalid: "invalid_desktop_approval_mode"},
+		{profile: "workspace", panel: "auto", tool: startTask, target: "one", called: "one"},
+		{profile: "workspace", panel: "auto", tool: startTask, target: "one", called: "two", confirm: true},
+		{profile: "workspace", panel: "auto", tool: startTask, called: "one", confirm: true},
+		{profile: "workspace", panel: "always", tool: startTask, target: "one", called: "one", confirm: true},
+		{profile: "workspace", panel: "auto", tool: closeSessions, target: "one", called: "one", confirm: true},
+		{profile: "workspace", panel: "auto", tool: startTask, target: "two", invalid: "invalid_terminal_task_target"},
 	} {
-		t.Run(tc.profile+"/"+tc.panel+"/"+tc.mode+"/"+tools[tc.tool].Name, func(t *testing.T) {
+		t.Run(tc.profile+"/"+tc.panel+"/"+tc.mode+"/"+tools[tc.tool].Name+"/"+tc.target+"/"+tc.called, func(t *testing.T) {
 			s := &Service{store: store.NewMemory(), bus: event.NewBus(), engine: &agentruntime.Harness{}, panelLease: time.Minute, registrationLease: time.Minute}
 			conversation, err := s.CreateConversation(ctx, principal, CreateConversationRequest{Profile: tc.profile})
 			if err != nil {
@@ -173,17 +184,32 @@ func TestDesktopRunApprovalMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			run, err := s.CreateRun(ctx, principal, CreateRunRequest{ConversationID: conversation.ID, InputMessageID: message.ID, PanelSessionID: panel.ID, CapabilityMode: "panel", DesktopApprovalMode: tc.mode})
-			if tc.invalid {
-				if e, ok := err.(*Error); !ok || e.Code != "invalid_desktop_approval_mode" {
-					t.Fatalf("expected invalid desktop approval mode, got %v", err)
+			if tc.target != "" {
+				_, err = s.UpdateContext(ctx, principal, panel.ID, UpdateContextRequest{
+					Data: json.RawMessage(`{"terminal_target_mode":"auto","default_terminal_target":{"target_id":"one"}}`),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			run, err := s.CreateRun(ctx, principal, CreateRunRequest{
+				ConversationID: conversation.ID, InputMessageID: message.ID, PanelSessionID: panel.ID, CapabilityMode: "panel",
+				DesktopApprovalMode: tc.mode, TerminalTaskNoApprovalTargetID: tc.target,
+			})
+			if tc.invalid != "" {
+				if e, ok := err.(*Error); !ok || e.Code != tc.invalid {
+					t.Fatalf("expected %s, got %v", tc.invalid, err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, approval, err := s.prepareToolCall(ctx, run, registry.Registrations[tc.tool], json.RawMessage(`{}`), 0)
+			args := json.RawMessage(`{}`)
+			if tc.called != "" {
+				args = json.RawMessage(fmt.Sprintf(`{"target_id":%q,"prompt":"inspect"}`, tc.called))
+			}
+			_, approval, err := s.prepareToolCall(ctx, run, registry.Registrations[tc.tool], args, 0)
 			if err != nil || (approval != nil) != tc.confirm {
 				t.Fatalf("approval required=%v, err=%v", approval != nil, err)
 			}
