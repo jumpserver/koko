@@ -162,6 +162,8 @@ Panel 审批模式为 `auto`、`always`、`never`：auto 依据调用策略，al
 
 当 Bootstrap 返回 `features.desktop_approval_modes=true` 时，Luna 可在创建工作区 Run 时指定 `desktop_approval_mode`。选择仅对当前图形会话生效，提交后本轮固定。未传时沿用 Panel 策略。自动审批允许读屏，执行键鼠操作前请求批准。始终审批对每次读屏和操作都请求批准。无需审批只跳过本轮的 `desktop_read_screen` 和 `desktop_act` 确认，仍遵守 Panel 的 `always` 要求和连接的输入权限。工作区其他工具和 SSH 终端沿用各自的审批策略。
 
+当 Bootstrap 返回 `features.terminal_task_no_approval=true`，且发送时选中的终端已设为「无需审批」，Luna 会在工作区 Run 中传入 `terminal_task_no_approval_target_id`。Kael 校验该值与本轮上下文的 `default_terminal_target.target_id` 一致。仅当 Panel 为 `auto` 且 `start_terminal_task` 指向该终端时，才省去任务启动确认。切换焦点不会转移该选择。其他工作区操作、终端命令 ACL 和审计沿用原有策略。
+
 ### Platform Gateway
 
 Gateway 在 Kael 启动后后台加载 Core OpenAPI，失败时每 5 秒重试，首次成功后停止自动请求。Registry 未首次加载完成时，依赖 Core API 的 Run 立即返回能力未就绪，不会触发同步抓取。管理员仍可显式刷新；Registry 按内容 hash 版本化并最多保留四个版本。Run 固定自己的注册版本；模型通过搜索取得候选 Operation，再提交 operation ID 及 path/query/body 参数。
