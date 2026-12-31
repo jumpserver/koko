@@ -13,9 +13,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// QueryPageSQL keeps the user's complete query as an inner query expression.
-// It never removes an ORDER BY, DISTINCT, set operation or original page window.
-// Admission is deliberately narrower than ordinary execution, which is unchanged.
 type QueryPageRelation struct{ Schema, Name string }
 
 type QueryPageOrder struct {
@@ -23,6 +20,8 @@ type QueryPageOrder struct {
 	Ordinal          int
 	Desc             bool
 }
+
+// QueryPageSQL preserves the original query's ordering and row window when paging.
 type QueryPageSQL struct {
 	Scopes               []*QueryPageScope
 	ProjectionKeys       []string
@@ -203,9 +202,9 @@ func analyzeQueryPage(d dialect.ID, document string, options AnalyzeOptions, ree
 		}
 		switch n := nodes[0].(type) {
 		case *ast.SelectStmt:
-			p.Ordered = n.OrderBy != nil
+			p.Ordered, p.HasWindow = n.OrderBy != nil, n.Limit != nil
 		case *ast.SetOprStmt:
-			p.Ordered = n.OrderBy != nil
+			p.Ordered, p.HasWindow = n.OrderBy != nil, n.Limit != nil
 		}
 	}
 	return p, nil
@@ -274,6 +273,11 @@ func (p *QueryPageSQL) Page(offset, size int, columns []string) string {
 		return fmt.Sprintf("SELECT %s FROM (\n%s\n) AS __chen_query_page(%s) LIMIT %d OFFSET %d", strings.Join(projection, ","), p.Original, strings.Join(aliases, ","), size, offset)
 	}
 	if p.Dialect.UsesMySQLSyntax() {
+		// MariaDB can discard a derived table's ORDER BY without LIMIT.
+		// Keep the page limit on the ordered statement unless it already has one.
+		if p.Dialect == dialect.MariaDB && p.Ordered && !p.HasWindow {
+			return fmt.Sprintf("%s\nLIMIT %d OFFSET %d", p.Original, size, offset)
+		}
 		return fmt.Sprintf("SELECT * FROM (\n%s\n) AS __chen_query_page LIMIT %d OFFSET %d", p.Original, size, offset)
 	}
 	if p.Dialect != dialect.PostgreSQL {
