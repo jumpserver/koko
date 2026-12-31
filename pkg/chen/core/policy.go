@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -155,8 +156,12 @@ func javaACLQuotedPattern(pattern string) string {
 }
 
 func compileMaskers(rules []model.DataMaskingRule) (masking.Policy, error) {
-	input := make([]masking.Rule, 0, len(rules))
-	for _, r := range rules {
+	// dbkit uses the last match, so put lower priority numbers last and preserve ties.
+	ordered := append(model.DataMaskingRules(nil), rules...)
+	sort.Stable(sort.Reverse(ordered))
+
+	input := make([]masking.Rule, 0, len(ordered))
+	for _, r := range ordered {
 		pattern := r.MaskPattern
 		if pattern == "" {
 			pattern = "####"
