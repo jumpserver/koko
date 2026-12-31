@@ -57,6 +57,11 @@ func editTransactionState(ctx context.Context, c *console, d dialect.ID) (editTx
 			return editTxActive, nil
 		}
 	}
+	return driverTransactionState(c)
+}
+
+func driverTransactionState(c *console) (editTxState, error) {
+	state := editTxUnknown
 	err := c.conn.Raw(func(raw any) error {
 		raw = rawDatabaseConn(raw)
 		if wrapped, ok := raw.(*damengConn); ok {
@@ -161,19 +166,31 @@ func (b *editBoundary) restoreOracleTransaction() {
 	}
 }
 
-func beginEditBoundary(ctx context.Context, c *console, d dialect.ID) (*editBoundary, error) {
+func beginEditBoundary(ctx context.Context, c *console, d dialect.ID, transactional bool) (*editBoundary, error) {
 	state, err := editTransactionState(ctx, c, d)
-	if err == nil && c.manualTx != nil && state != editTxFailed {
-		state = editTxActive
-	}
 	if err != nil {
 		return nil, editError("transaction_probe_failed", "Cannot verify transaction state; reconnect before saving")
+	}
+	if c.browse != nil && (!transactional || state != editTxIdle || c.manual || c.manualTx != nil) {
+		return nil, editError("edit_transaction_required", "A table save requires its own transaction")
 	}
 	if state == editTxFailed {
 		return nil, editError("transaction_failed", "Roll back the failed transaction before saving")
 	}
+	if c.manualTx != nil && state != editTxActive {
+		// A live transaction handle is needed for drivers that cannot
+		// report a fresh manual transaction before its first DML. Never
+		// override an idle protocol status with the old handle.
+		if state != editTxUnknown || d == dialect.PostgreSQL || d.UsesMySQLSyntax() || d == dialect.SQLServer {
+			return nil, editError("transaction_state_unknown", "The active manual transaction could not be verified")
+		}
+		state = editTxActive
+	}
 	if state != editTxIdle && state != editTxActive {
 		return nil, editError("transaction_state_unknown", "Transaction state is unknown or manual-commit idle; reconnect before saving")
+	}
+	if state == editTxActive && !transactional {
+		return nil, editError("edit_transaction_required", "Saving to this table cannot participate in the current transaction")
 	}
 	b := &editBoundary{conn: c.conn, dialect: d}
 	if state == editTxIdle {

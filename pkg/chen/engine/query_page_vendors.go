@@ -19,7 +19,9 @@ func vendorQueryPageContext(ctx context.Context, c *console, d dialect.ID) ([]st
 	case dialect.SQLServer:
 		fieldCount = 7
 		query = `SELECT COALESCE(DB_NAME(),''),COALESCE(SCHEMA_NAME(),''),SUSER_SNAME(),USER_NAME(),CONVERT(varchar(20),@@OPTIONS),@@LANGUAGE,CONVERT(varchar(20),@@DATEFIRST)`
-	case dialect.Oracle, dialect.Dameng, dialect.OceanBaseOracle:
+	case dialect.Oracle:
+		return oraclePageContext(ctx, c.conn)
+	case dialect.Dameng, dialect.OceanBaseOracle:
 		query = oraclePageIdentity
 	case dialect.DB2:
 		query = `SELECT RTRIM(CURRENT SERVER),RTRIM(CURRENT SCHEMA),SESSION_USER,CURRENT USER,CURRENT PATH,CHAR(CURRENT TIMEZONE) FROM SYSIBM.SYSDUMMY1`
@@ -37,7 +39,7 @@ func vendorQueryPageContext(ctx context.Context, c *console, d dialect.ID) ([]st
 	switch d {
 	case dialect.SQLServer:
 		settings = "DBCC USEROPTIONS WITH NO_INFOMSGS"
-	case dialect.Oracle, dialect.OceanBaseOracle:
+	case dialect.OceanBaseOracle:
 		settings = "SELECT PARAMETER,COALESCE(VALUE,'') FROM NLS_SESSION_PARAMETERS ORDER BY PARAMETER"
 	case dialect.Dameng:
 		settings = "SELECT PARAMETER,CASE WHEN VALUE IS NULL THEN '0' ELSE '1'||VALUE END FROM SYS.V$NLS_PARAMETERS ORDER BY PARAMETER"
@@ -182,6 +184,11 @@ func vendorQueryPageSource(ctx context.Context, c *console, d dialect.ID, r sqls
 			if err := c.conn.QueryRowContext(ctx, sqlservice.OracleCurrentSchemaSQL).Scan(&owner); err != nil {
 				return err
 			}
+		}
+		// Unqualified DUAL needs the existing local-object and PUBLIC
+		// synonym checks on a miss. Other dialects have different catalogs.
+		if d == dialect.Oracle && !(r.Schema == "" && r.Name == "DUAL") {
+			return oraclePageSource(ctx, c.conn, owner, r.Name, safe)
 		}
 		var one int
 		table := `SELECT 1 FROM ALL_TABLES WHERE OWNER=:1 AND TABLE_NAME=:2`

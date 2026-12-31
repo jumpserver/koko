@@ -25,7 +25,7 @@ type repeatableQueryParser struct {
 	currentScope, lastQueryScope *QueryPageScope
 }
 
-func analyzeVendorQueryPage(d dialect.ID, document string, options AnalyzeOptions, replay ...bool) (*QueryPageSQL, error) {
+func analyzeVendorQueryPage(d dialect.ID, document string, options AnalyzeOptions, reexecute bool, syntax *querySyntax) (*QueryPageSQL, error) {
 	bad := errors.New("Database paging requires one repeatable SELECT with verified relations and built-ins; writes, locks, parameters, hints, sequence references and unverified vendor syntax keep cached results")
 	switch d {
 	case dialect.Oracle, dialect.SQLServer, dialect.Dameng, dialect.DB2, dialect.ClickHouse, dialect.OceanBaseOracle:
@@ -38,10 +38,10 @@ func analyzeVendorQueryPage(d dialect.ID, document string, options AnalyzeOption
 	tokens := []token{}
 	for _, t := range lex(document, d) {
 		if t.kind == 'c' {
-			if strings.HasPrefix(t.text, "--+") && !(len(replay) > 0 && replay[0]) {
+			if strings.HasPrefix(t.text, "--+") && !reexecute {
 				return nil, bad
 			}
-			if strings.HasPrefix(t.text, "/*") && (!t.closed || strings.HasPrefix(t.text, "/*+") && !(len(replay) > 0 && replay[0]) || strings.HasPrefix(t.text, "/*!") || strings.HasPrefix(strings.ToUpper(t.text), "/*M!")) {
+			if strings.HasPrefix(t.text, "/*") && (!t.closed || strings.HasPrefix(t.text, "/*+") && !reexecute || strings.HasPrefix(t.text, "/*!") || strings.HasPrefix(strings.ToUpper(t.text), "/*M!")) {
 				return nil, bad
 			}
 			continue
@@ -58,7 +58,7 @@ func analyzeVendorQueryPage(d dialect.ID, document string, options AnalyzeOption
 		return nil, bad
 	}
 	q := &QueryPageSQL{Dialect: d, CTEs: map[string]bool{}}
-	p := repeatableQueryParser{tokens: tokens, query: q, document: document, reexecute: len(replay) > 0 && replay[0]}
+	p := repeatableQueryParser{tokens: tokens, query: q, document: document, reexecute: reexecute}
 	if !p.selectQuery(true) || p.pos != len(tokens) {
 		return nil, bad
 	}
@@ -68,7 +68,9 @@ func analyzeVendorQueryPage(d dialect.ID, document string, options AnalyzeOption
 	} else {
 		q.Body = strings.TrimSpace(document[p.bodyStart():tokens[len(tokens)-1].end])
 	}
-	if d == dialect.Oracle || d == dialect.SQLServer {
+	// QueryPage checks the statement, dialect and options. Stripping a trailing
+	// comment or delimiter can still change the text verified by the parser.
+	if (d == dialect.Oracle || d == dialect.SQLServer) && (syntax == nil || syntax.sql != q.Original) {
 		a, err := AnalyzeWithOptions(d, q.Original, options)
 		if err != nil || len(a.Statements) != 1 || !a.Statements[0].ReturnsRows {
 			return nil, bad

@@ -48,9 +48,11 @@ type RoutineListRequest struct {
 	Limit, ServerVersion                            int
 }
 
+const postgresCatalogVersionSQL = "SELECT pg_catalog.current_setting('server_version_num')::integer"
+
 func PostgreSQLCatalogVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	var version int
-	err := conn.QueryRowContext(ctx, "SELECT pg_catalog.current_setting('server_version_num')::integer").Scan(&version)
+	err := conn.QueryRowContext(ctx, postgresCatalogVersionSQL).Scan(&version)
 	return version, err
 }
 

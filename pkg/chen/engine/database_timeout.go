@@ -312,11 +312,11 @@ type idleDeadline struct {
 }
 
 func (d *idleDeadline) renew(set func(time.Time) error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.limit == 0 {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.idle = time.Now().Add(d.limit)
 	return d.apply(set)
 }

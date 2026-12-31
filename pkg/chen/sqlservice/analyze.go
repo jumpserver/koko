@@ -32,6 +32,29 @@ func Analyze(d dialect.ID, document string) (Analysis, error) {
 // PostgreSQL SQL/plpgsql function bodies require server semantic validation in
 // addition to this syntactic analysis (extensions may install other languages).
 func AnalyzeWithOptions(d dialect.ID, document string, options AnalyzeOptions) (Analysis, error) {
+	return analyzeDocument(d, document, options, false)
+}
+
+// AnalyzeForExecution keeps the native syntax proof for an unchanged single read.
+// Consumers re-evaluate their own rules. No policy decision is stored here.
+func AnalyzeForExecution(d dialect.ID, document string, options AnalyzeOptions) (Analysis, error) {
+	return analyzeDocument(d, document, options, true)
+}
+
+type querySyntax struct {
+	dialect dialect.ID
+	options AnalyzeOptions
+	sql     string
+	pg      *pg.ParseResult
+	mysql   ast.StmtNode
+}
+
+func (s Statement) HasQuerySyntax(d dialect.ID, options AnalyzeOptions) bool {
+	return s.query != nil && s.query.dialect == d && s.query.options == options &&
+		s.query.sql == s.SQL && s.Kind == "select" && s.ReturnsRows && !s.MayWrite
+}
+
+func analyzeDocument(d dialect.ID, document string, options AnalyzeOptions, keepQuery bool) (Analysis, error) {
 	result := Analysis{Statements: []Statement{}, Syntax: sqlanalysis.Unknown, Compatibility: sqlanalysis.Unknown}
 	if !d.Supported() {
 		return result, ErrUnsupportedDialect
@@ -39,13 +62,20 @@ func AnalyzeWithOptions(d dialect.ID, document string, options AnalyzeOptions) (
 	if DocumentExceedsLimit(document) {
 		return result, ErrDocumentTooLarge
 	}
-	if d == dialect.Oracle {
-		facts, err := (oracleanalysis.Analyzer{}).Analyze(sqlanalysis.Input{SQL: document, Profile: sqlanalysis.Profile{Dialect: dialect.Oracle}})
-		return analysisFromFacts(document, facts, err)
-	}
-	if d == dialect.SQLServer {
-		facts, err := (mssqlanalysis.Analyzer{}).Analyze(sqlanalysis.Input{SQL: document, Profile: sqlanalysis.Profile{Dialect: dialect.SQLServer}})
-		return analysisFromFacts(document, facts, err)
+	if d == dialect.Oracle || d == dialect.SQLServer {
+		var parser sqlanalysis.Analyzer = oracleanalysis.Analyzer{}
+		if d == dialect.SQLServer {
+			parser = mssqlanalysis.Analyzer{}
+		}
+		facts, err := parser.Analyze(sqlanalysis.Input{SQL: document, Profile: sqlanalysis.Profile{Dialect: d}})
+		a, err := analysisFromFacts(document, facts, err)
+		if keepQuery && err == nil && a.Syntax == sqlanalysis.Checked && len(a.Statements) == 1 {
+			s := &a.Statements[0]
+			if s.SQL == document && s.Kind == "select" && s.ReturnsRows && !s.MayWrite {
+				s.query = &querySyntax{dialect: d, options: options, sql: document}
+			}
+		}
+		return a, err
 	}
 	if !utf8.ValidString(document) {
 		return result, fmt.Errorf("SQL document is not valid UTF-8")
@@ -104,6 +134,10 @@ func AnalyzeWithOptions(d dialect.ID, document string, options AnalyzeOptions) (
 			}
 			returnsRows, mayWrite := pgStatementCapabilities(node.Stmt)
 			result.Statements = append(result.Statements, Statement{SQL: document[start:end], Start: start, End: end, Kind: strings.ToLower(kind), ReturnsRows: returnsRows, MayWrite: mayWrite})
+			if keepQuery && len(tree.Stmts) == 1 && node.Stmt.GetSelectStmt() != nil && start == 0 &&
+				(end == len(document) || document[end:] == ";") && returnsRows && !mayWrite {
+				result.Statements[0].query = &querySyntax{dialect: d, options: options, sql: document[:end], pg: tree}
+			}
 		}
 		result.Syntax = sqlanalysis.Checked
 		return result, nil
@@ -150,6 +184,12 @@ func AnalyzeWithOptions(d dialect.ID, document string, options AnalyzeOptions) (
 		kind := strings.ToLower(strings.TrimSuffix(reflect.TypeOf(node).Elem().Name(), "Stmt"))
 		returnsRows, mayWrite := mysqlStatementCapabilities(node)
 		result.Statements = append(result.Statements, Statement{SQL: document[start:end], Start: start, End: end, Kind: kind, ReturnsRows: returnsRows, MayWrite: mayWrite})
+		// The paging parser uses the explicit mode. Keep its separate path
+		// for defaulted modes and rewritten executable comments.
+		if keepQuery && len(nodes) == 1 && kind == "select" && returnsRows && !mayWrite &&
+			options.MySQLSQLMode != "" && input == document && text == document {
+			result.Statements[0].query = &querySyntax{dialect: d, options: options, sql: document, mysql: node}
+		}
 	}
 	result.Syntax = sqlanalysis.Checked
 	return result, nil

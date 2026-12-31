@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -35,11 +36,23 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 	}
 	p := &editPlan{id: newID("edit_"), consoleID: cid, resultID: r.ID, source: req.Source, count: len(req.Changes), expires: time.Now().Add(15 * time.Minute)}
 	p.schemaFingerprint = editSchemaFingerprint(x)
-	refs := map[string]int{}
-	for i, ref := range r.rowRefs {
-		refs[ref] = i
+	// Only index the rows in this save, even for a large cached result.
+	refs := make(map[string]int, len(req.Changes))
+	for _, change := range req.Changes {
+		if change.RowRef != "" {
+			refs[change.RowRef] = -1
+		}
 	}
-	seenRows := map[string]bool{}
+	if len(refs) > 0 {
+		for i, ref := range r.rowRefs {
+			if previous, ok := refs[ref]; ok {
+				if previous != -1 {
+					return nil, errors.New("A row reference is ambiguous")
+				}
+				refs[ref] = i
+			}
+		}
+	}
 	target := editQualifiedTable(x.table, d)
 	p.target = target
 	// Preserve Java's operation order. Deletions can free a primary/unique
@@ -67,12 +80,13 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 		if change.Op != "insert" {
 			var ok bool
 			row, ok = refs[change.RowRef]
-			if !ok || seenRows[change.RowRef] {
+			if !ok || row < 0 || row >= len(r.original) || row >= len(r.masked) || row >= len(r.copyLossy) ||
+				len(r.original[row]) != len(x.columns) || len(r.masked[row]) != len(x.columns) || len(r.copyLossy[row]) != len(x.columns) {
 				return nil, errors.New("A row reference is invalid or appears more than once")
 			}
-			seenRows[change.RowRef] = true
-			if r.original[row][x.pk] == nil {
-				return nil, errors.New("A primary key value is unavailable")
+			delete(refs, change.RowRef)
+			if r.original[row][x.pk] == nil || r.copyLossy[row][x.pk] {
+				return nil, errors.New("A lossless primary key value is unavailable")
 			}
 		} else if change.RowRef != "" {
 			return nil, errors.New("New rows must not have an existing row reference")
@@ -106,6 +120,9 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 			if change.Op == "update" && !cv.Editable || change.Op == "insert" && !cv.Insertable {
 				return nil, fmt.Errorf("Column %s is read-only for this operation", cv.Name)
 			}
+			if row >= 0 && r.copyLossy[row][index] {
+				return nil, fmt.Errorf("Column %s cannot be edited from a lossy cached value", cv.Name)
+			}
 			value, err := convertEditValue(field, change.Values[strconv.Itoa(index)])
 			if err != nil {
 				return nil, fmt.Errorf("Column %s: %s", cv.Name, err)
@@ -119,13 +136,17 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 			cmd.argColumns = append(cmd.argColumns, field.Name)
 			placeholder := editTypedExpression(d, field, editPlaceholder(d, len(cmd.args)))
 			literal := editTypedLiteral(d, field, value, false)
+			visible := literal
+			if v.editValueHidden(g, field, cv.Name, value, row >= 0 && r.masked[row][index]) {
+				visible = editTypedLiteral(d, field, value, true)
+			}
 			assign = append(assign, name+" = "+placeholder)
 			policyAssign = append(policyAssign, name+" = "+literal)
-			previewAssign = append(previewAssign, name+" = "+literal)
+			previewAssign = append(previewAssign, name+" = "+visible)
 			colNames = append(colNames, name)
 			placeholders = append(placeholders, placeholder)
 			policyValues = append(policyValues, literal)
-			previewValues = append(previewValues, literal)
+			previewValues = append(previewValues, visible)
 			if show && !usePlaceholders {
 				display := placeholder
 				if !field.PrimaryKey && index != x.pk {
@@ -133,8 +154,7 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 						usePlaceholders = true
 						continue
 					}
-					hidden := row >= 0 && row < len(r.masked) && index < len(r.masked[row]) && r.masked[row][index]
-					display = v.editReplayLiteral(g, field, cv.Name, value, hidden)
+					display = visible
 				}
 				if change.Op == "update" {
 					display = name + " = " + display
@@ -194,7 +214,7 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 				policyValue = editASCIIJSON(value.(string))
 			}
 			policyWhere := editTypedEquality(d, field, name, editMaskSQL(d, policyValue, false))
-			masked := row < len(r.masked) && x.pk < len(r.masked[row]) && r.masked[row][x.pk]
+			masked := v.editValueHidden(g, field, r.Columns[x.pk].Name, r.original[row][x.pk], r.masked[row][x.pk])
 			previewWhere := editTypedEquality(d, field, name, editMaskSQL(d, policyValue, masked))
 			if change.Op == "update" {
 				cmd.sql = "UPDATE " + target + " SET " + strings.Join(assign, ", ")
@@ -243,14 +263,15 @@ func (v *Server) buildEditPlan(g *core.Grant, cid string, r *Result, x *editReso
 }
 
 // Check credentials before quoting: SQL escaping can change a secret's spelling.
-func (v *Server) editReplayLiteral(g *core.Grant, field sqlservice.EditColumn, label string, value any, hidden bool) string {
+func (v *Server) editValueHidden(g *core.Grant, field sqlservice.EditColumn, label string, value any, hidden bool) bool {
 	if text, ok := value.(string); ok {
 		hidden = hidden || g.RedactCredentials(text) != text
 	}
 	if !hidden {
-		_, hidden = v.provider.Mask(g, field.Name, label, value)
+		protected, masked := v.provider.Mask(g, field.Name, label, value)
+		hidden = masked || !reflect.DeepEqual(protected, value)
 	}
-	return editTypedLiteral(g.Dialect(), field, value, hidden)
+	return hidden
 }
 
 func convertEditValue(field sqlservice.EditColumn, value *string) (any, error) {

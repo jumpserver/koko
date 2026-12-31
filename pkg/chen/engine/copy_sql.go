@@ -85,17 +85,17 @@ func (v *Server) copyResultSQL(w http.ResponseWriter, req *http.Request) {
 	// cells never grants access to a masked original, including a masked key.
 	checked := map[int]bool{}
 	check := func(index, row int) error {
-		if index < 0 || index >= len(x.columns) || row < 0 || row >= len(result.Rows) || len(result.original[row]) != len(x.columns) || row >= len(result.masked) || len(result.masked[row]) != len(x.columns) {
+		if index < 0 || index >= len(x.columns) || row < 0 || row >= len(result.Rows) || len(result.original[row]) != len(x.columns) ||
+			row >= len(result.masked) || len(result.masked[row]) != len(x.columns) || row >= len(result.copyLossy) || len(result.copyLossy[row]) != len(x.columns) {
 			return errors.New("The selected cached cells are unavailable; refresh first")
 		}
 		if d == dialect.OceanBaseOracle && copyTypeName(x.columns[index].DataType) == "raw" && result.original[row][index] != nil && !binaryResultType(result.Columns[index].DataType) {
 			return fmt.Errorf("Column %s lacks a reliable binary wire type for OB Oracle RAW copying", result.Columns[index].Name)
 		}
-		if row < len(result.copyLossy) && index < len(result.copyLossy[row]) && result.copyLossy[row][index] {
+		if result.copyLossy[row][index] {
 			return fmt.Errorf("Column %s contains a cached value with encoding or temporal information loss", result.Columns[index].Name)
 		}
-		_, masked := v.provider.Mask(s.grant, x.columns[index].Name, result.Columns[index].Name, result.original[row][index])
-		if masked || result.masked[row][index] {
+		if v.editValueHidden(s.grant, x.columns[index], result.Columns[index].Name, result.original[row][index], result.masked[row][index]) {
 			return fmt.Errorf("Column %s is masked and cannot be copied as writable SQL", result.Columns[index].Name)
 		}
 		return nil
@@ -138,7 +138,7 @@ func (v *Server) copyResultSQL(w http.ResponseWriter, req *http.Request) {
 		fail(w, 409, "copy_sql_unavailable", "SQL copying timed out; select fewer cells")
 		return
 	}
-	if s.grant.Check() != nil {
+	if req.Context().Err() != nil || !s.editResultLive(c, result) || !s.grant.Permissions.Copy {
 		fail(w, 409, "session_unavailable", "Session is unavailable")
 		return
 	}

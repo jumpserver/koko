@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// DefaultPrefetchRows preserves go-ora's automatic mode, including explicit 25.
+const DefaultPrefetchRows = 25
+
 type LobFetch int
 
 const (
@@ -86,7 +89,7 @@ func ParseConfig(dsn string) (*ConnectionConfig, error) {
 	}
 	q := u.Query()
 	config := &ConnectionConfig{
-		PrefetchRows: 25,
+		PrefetchRows: DefaultPrefetchRows,
 		SessionInfo: SessionInfo{
 			ConnectTimeout: time.Duration(60 * time.Second),
 			Timeout:        0,
@@ -284,7 +287,7 @@ func ParseConfig(dsn string) (*ConnectionConfig, error) {
 		case "PREFETCH_ROWS":
 			config.PrefetchRows, err = strconv.Atoi(val[0])
 			if err != nil {
-				config.PrefetchRows = 25
+				config.PrefetchRows = DefaultPrefetchRows
 			}
 		case "UNIX SOCKET":
 			config.SessionInfo.UnixAddress = val[0]

@@ -28,7 +28,7 @@ func (v *Server) consoleTransactionState(w http.ResponseWriter, r *http.Request)
 	state := editTxActive
 	if c.manualTx == nil {
 		var err error
-		state, err = editTransactionState(ctx, c, s.grant.Dialect())
+		state, err = consoleIdleState(ctx, c, s.grant.Dialect())
 		if err != nil {
 			state = editTxUnknown
 		}
@@ -145,12 +145,16 @@ func (c *console) view() ConsoleView {
 		state = "lost"
 	}
 	scope := c.currentContext()
-	return ConsoleView{ID: c.id, Database: scope.Database, Schema: scope.Schema, State: state, Transaction: c.transaction.Load()}
+	view := ConsoleView{ID: c.id, Database: scope.Database, Schema: scope.Schema, State: state, Transaction: c.transaction.Load()}
+	if c.browse != nil {
+		view.Purpose = "browse"
+	}
+	return view
 }
 
 func (v *Server) publishTransaction(s *session, c *console, e *execution, outcome string) {
 	previous := c.transaction.Load()
-	view := TransactionView{Supported: supportsManualTransaction(s.grant.Dialect()), Manual: c.manual, State: "idle", Revision: 1, IdleTimeoutSeconds: v.transactionIdleSeconds()}
+	view := TransactionView{Supported: c.browse == nil && supportsManualTransaction(s.grant.Dialect()), Manual: c.manual, State: "idle", Revision: 1, IdleTimeoutSeconds: v.transactionIdleSeconds()}
 	if previous != nil {
 		view.Revision = previous.Revision + 1
 		view.Notice = previous.Notice

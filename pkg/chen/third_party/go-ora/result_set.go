@@ -272,57 +272,44 @@ func (resultSet *ResultSet) Next_() bool {
 	return true
 }
 
-// Next implement method need for sql.Rows interface
+// Next copies values into the caller's destination. Reuse only the private
+// interface slots from a consumed batch, never the payloads or another result.
+func (resultSet *ResultSet) nextRow() Row {
+	n := len(resultSet.rows)
+	if n < cap(resultSet.rows) {
+		if row := resultSet.rows[:n+1][n]; len(row) == resultSet.columnCount {
+			return row
+		}
+	}
+	return make(Row, resultSet.columnCount)
+}
+
+// Next consumes each batch once. A fresh result can require an initial
+// LOB/LONG fetch, except when the JSON define already delivered its rows.
 func (resultSet *ResultSet) Next(dest []driver.Value) error {
-	hasMoreRows := resultSet.parent.hasMoreRows()
-	noOfRowsToFetch := len(resultSet.rows) // dataSet.parent.noOfRowsToFetch()
-	// if noOfRowsToFetch == 0 {
-	// 	return io.EOF
-	// }
-	hasBLOB := resultSet.parent.hasBLOB()
-	hasLONG := resultSet.parent.hasLONG()
-	if !hasMoreRows && noOfRowsToFetch == 0 {
-		return io.EOF
-	}
-	if hasMoreRows && (hasBLOB || hasLONG) && resultSet.index == 0 && !chenJSONInitialFetchReady(resultSet) {
-		// dataSet.rows = make([]Row, 0, dataSet.parent.noOfRowsToFetch())
-		if err := resultSet.parent.fetch(resultSet); err != nil {
-			return err
-		}
-		noOfRowsToFetch = len(resultSet.rows)
-		hasMoreRows = resultSet.parent.hasMoreRows()
-		if !hasMoreRows && noOfRowsToFetch == 0 {
-			return io.EOF
-		}
-	}
-	if resultSet.index > 0 && resultSet.index%len(resultSet.rows) == 0 {
-		if hasMoreRows {
-			resultSet.rows = make([]Row, 0, resultSet.parent.noOfRowsToFetch())
-			err := resultSet.parent.fetch(resultSet)
-			if err != nil {
+	parent := resultSet.parent
+	if resultSet.index == 0 {
+		if parent.hasMoreRows() && (parent.hasBLOB() || parent.hasLONG()) && !chenJSONInitialFetchReady(resultSet) {
+			if err := parent.fetch(resultSet); err != nil {
 				return err
 			}
-			noOfRowsToFetch = len(resultSet.rows)
-			hasMoreRows = resultSet.parent.hasMoreRows()
-			resultSet.index = 0
-			if !hasMoreRows && noOfRowsToFetch == 0 {
-				return io.EOF
+		}
+	} else if resultSet.index == len(resultSet.rows) && parent.hasMoreRows() {
+		for _, row := range resultSet.rows {
+			for i := range row {
+				row[i] = nil
 			}
-		} else {
-			return io.EOF
 		}
+		resultSet.rows = resultSet.rows[:0]
+		if err := parent.fetch(resultSet); err != nil {
+			return err
+		}
+		resultSet.index = 0
 	}
-
-	if noOfRowsToFetch > 0 && resultSet.index%noOfRowsToFetch < len(resultSet.rows) {
-		length := len(resultSet.rows[resultSet.index%noOfRowsToFetch])
-		if len(dest) < length {
-			length = len(dest)
-		}
-		for x := 0; x < length; x++ {
-			dest[x] = resultSet.rows[resultSet.index%noOfRowsToFetch][x]
-		}
-		resultSet.index++
-		return nil
+	if resultSet.index >= len(resultSet.rows) {
+		return io.EOF
 	}
-	return io.EOF
+	copy(dest, resultSet.rows[resultSet.index])
+	resultSet.index++
+	return nil
 }

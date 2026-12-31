@@ -80,11 +80,24 @@ WHERE n.nspname=$1 AND t.relname=$2`, req.Schema, req.Table).Scan(&relationKind)
 		}
 	}
 	result.Sections["ddl"] = ddl
-	if d == dialect.ClickHouse && includeDDL {
+	// Native Oracle DDL does not consume the five structure sections below.
+	// Keep object and column visibility checks before invoking GET_DDL.
+	if includeDDL && (d == dialect.ClickHouse || d == dialect.Oracle || d == dialect.Dameng) {
 		result.Sections["ddl"] = inspectionDDL(ctx, conn, d, req, result)
 		return result, ctx.Err()
 	}
-	for _, kind := range []string{"primary_key", "foreign_keys", "indexes", "defaults", "constraints"} {
+	details := []string{"primary_key", "foreign_keys", "indexes", "defaults", "constraints"}
+	if includeDDL {
+		// Native definitions need only the visibility checks above. PostgreSQL
+		// table previews also use defaults, but never keys or indexes.
+		switch {
+		case d.UsesMySQLSyntax(), d == dialect.PostgreSQL && ddl.Source == "native_view_query":
+			details = nil
+		case d == dialect.PostgreSQL:
+			details = []string{"defaults"}
+		}
+	}
+	for _, kind := range details {
 		q, names, ok := inspectionQuery(d, req, kind, true)
 		clickHouseIndexes := d == dialect.ClickHouse && kind == "indexes"
 		if clickHouseIndexes {

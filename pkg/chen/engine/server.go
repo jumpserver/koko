@@ -568,6 +568,7 @@ func (v *Server) monitor(s *session) {
 				cancel()
 			}
 			s.mu.Unlock()
+			s.browsers.expire(true)
 		}
 		s.emit("session.updated", s.view())
 	})
@@ -578,7 +579,9 @@ func (v *Server) monitor(s *session) {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
-			if err := s.grant.Check(); err != nil && !isSessionPaused(err) {
+			err := s.grant.Check()
+			s.browsers.expire(err != nil)
+			if err != nil && !isSessionPaused(err) {
 				v.closeSession(s, err.Error())
 				return
 			}
@@ -646,6 +649,7 @@ func (v *Server) closeSession(s *session, reason string) {
 			c.mu.Lock()
 			c.mu.Unlock() //nolint:staticcheck // SA2001: wait for console operations to release the connection before closing its gateway.
 		}
+		s.browsers.close()
 		// The managed grant owns the gateway used by the session's driver.
 		disconnectErr := s.disconnect()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -708,6 +712,17 @@ func (v *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 func validIdentifier(s string) bool {
 	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= 128 && !strings.ContainsRune(s, 0)
 }
+
+// Both console kinds select the same database and use identical driver
+// configuration. PostgreSQL selects a non-default database at login.
+func (s *session) consoleDatabase(database string) (*sql.DB, error) {
+	if s.grant.Dialect() != dialect.PostgreSQL || database == "" || database == s.grant.Config.Database {
+		return s.db, nil
+	}
+	cfg := s.grant.Config
+	cfg.Database = database
+	return openDatabase(cfg, 1)
+}
 func (v *Server) createConsole(w http.ResponseWriter, r *http.Request) {
 	s := v.requireSQLSession(w, r)
 	if s == nil {
@@ -733,72 +748,77 @@ func (v *Server) createConsole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(s.ctx, databaseCheckoutTimeout)
-	defer cancel()
-	db := s.db
-	var owned *sql.DB
-	if s.grant.Dialect() == dialect.PostgreSQL && req.Database != "" && req.Database != s.grant.Config.Database {
-		cfg := s.grant.Config
-		cfg.Database = req.Database
-		var err error
-		owned, err = openDatabase(cfg, 1)
+	cctx, ccancel := context.WithCancel(s.ctx)
+	c := &console{id: newID("con_"), queue: make(chan *execution, 8), ctx: cctx, cancel: ccancel, requests: map[string]*execution{}, catalogAuditAt: map[string]time.Time{}}
+	ok := false
+	defer func() {
+		if !ok {
+			ccancel()
+			if c.conn != nil {
+				closeConsoleConnection(c.conn)
+			}
+			if c.ownedDB != nil {
+				_ = c.ownedDB.Close()
+			}
+		}
+	}()
+	if scope, eligible := browseScope(s.grant, req); eligible && r.URL.Query().Get("purpose") == "browse" {
+		c.context = scope
+		c.browse = &browseUse{}
+	} else {
+		ctx, cancel := context.WithTimeout(s.ctx, databaseCheckoutTimeout)
+		defer cancel()
+		db, err := s.consoleDatabase(req.Database)
 		if err != nil {
 			fail(w, 400, "invalid_context", "Unable to open database context")
 			return
 		}
-		db = owned
-	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		if owned != nil {
-			_ = owned.Close()
+		if db != s.db {
+			c.ownedDB = db
 		}
-		diagnostic := safeConnectionError(s.grant.Config.Dialect, err, "Unable to open console connection")
-		fail(w, 502, diagnostic.Code, diagnostic.Message)
-		return
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			closeConsoleConnection(conn)
-			if owned != nil {
-				_ = owned.Close()
+		c.conn, err = db.Conn(ctx)
+		if err != nil {
+			diagnostic := safeConnectionError(s.grant.Config.Dialect, err, "Unable to open console connection")
+			fail(w, 502, diagnostic.Code, diagnostic.Message)
+			return
+		}
+		_ = c.conn.Raw(func(raw any) error {
+			if managed, ok := raw.(interface{ managedConn() *databaseConn }); ok {
+				c.sockets = managed.managedConn().sockets
 			}
+			return nil
+		})
+		c.context, c.backendID, err = initializeConsole(ctx, c, s.grant.Config, req)
+		if err != nil {
+			e := safeDatabaseError(err)
+			if isServerError(err) {
+				e, _ = v.maskDatabaseDiagnostic(s, e)
+			}
+			fail(w, 400, e.Code, e.Message)
+			return
 		}
-	}()
-	cctx, ccancel := context.WithCancel(s.ctx)
-	c := &console{id: newID("con_"), conn: conn, queue: make(chan *execution, 8), ctx: cctx, cancel: ccancel, requests: map[string]*execution{}, ownedDB: owned, catalogAuditAt: map[string]time.Time{}}
-	_ = conn.Raw(func(raw any) error {
-		if managed, ok := raw.(interface{ managedConn() *databaseConn }); ok {
-			c.sockets = managed.managedConn().sockets
-		}
-		return nil
-	})
-	c.context, c.backendID, err = initializeConsole(ctx, c, s.grant.Config, req)
-	if err != nil {
-		ccancel()
-		e := safeDatabaseError(err)
-		if isServerError(err) {
-			e, _ = v.maskDatabaseDiagnostic(s, e)
-		}
-		fail(w, 400, e.Code, e.Message)
-		return
 	}
 	s.mu.Lock()
 	if s.closed || s.ctx.Err() != nil || s.grant.Check() != nil || (v.opts.MaxConsoles > 0 && len(s.consoles) >= v.opts.MaxConsoles) {
 		s.mu.Unlock()
-		ccancel()
 		fail(w, 409, "session_unavailable", "Session changed while opening console")
 		return
 	}
 	s.workers.Add(1)
-	c.transaction.Store(&TransactionView{Supported: supportsManualTransaction(s.grant.Dialect()), State: "idle", Revision: 1, IdleTimeoutSeconds: v.transactionIdleSeconds()})
+	c.transaction.Store(&TransactionView{Supported: c.browse == nil && supportsManualTransaction(s.grant.Dialect()), State: "idle", Revision: 1, IdleTimeoutSeconds: v.transactionIdleSeconds()})
 	s.consoles[c.id] = c
 	s.mu.Unlock()
 	ok = true
 	s.grant.Touch()
 	go v.worker(s, c)
-	writeJSON(w, 201, c.view())
+	view := c.view()
+	// Advertise only on creation. A revision-bearing DELETE rechecks the
+	// console under lock. This is a capability, not an idle receipt.
+	switch s.grant.Dialect() {
+	case dialect.MySQL, dialect.PostgreSQL, dialect.Oracle:
+		view.IdleReleaseChecked = true
+	}
+	writeJSON(w, 201, view)
 }
 func (v *Server) findConsole(w http.ResponseWriter, r *http.Request, s *session) *console {
 	s.mu.Lock()
@@ -817,6 +837,10 @@ func (v *Server) findConsole(w http.ResponseWriter, r *http.Request, s *session)
 		fail(w, 409, "connection_lost", "Open a new console; the previous connection state cannot be restored")
 		return nil
 	}
+	if c.browse != nil && !browseEndpoint(r) {
+		fail(w, 409, "browse_only", "Use a SQL console for this operation")
+		return nil
+	}
 	return c
 }
 func (v *Server) closeConsole(s *session, c *console) {
@@ -829,6 +853,10 @@ func (v *Server) closeConsole(s *session, c *console) {
 		defer s.workers.Done()
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		// The metadata holder or accepted worker drains its own lease.
+		if c.browse != nil {
+			return
+		}
 		if c.conn != nil {
 			v.closeManualTransaction(s, c)
 			closeConsoleConnection(c.conn)
@@ -854,6 +882,11 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	c := s.consoles[r.PathValue("cid")]
+	if c != nil && c.browse != nil && !c.detachedLostBrowse() {
+		s.mu.Unlock()
+		fail(w, 409, "transaction_changed", "A current transaction revision is required")
+		return
+	}
 	if c != nil {
 		delete(s.consoles, c.id)
 		// Register cleanup before session shutdown can wait on the workers.
@@ -864,7 +897,7 @@ func (v *Server) deleteConsole(w http.ResponseWriter, r *http.Request) {
 }
 
 // The object editor has already resolved the transaction before releasing its
-// last view. Validate the same pinned connection and refuse newly admitted work.
+// last view. Validate the same console and refuse newly admitted work.
 func (v *Server) releaseIdleConsole(w http.ResponseWriter, r *http.Request, s *session, revision uint64) {
 	c := v.findConsole(w, r, s)
 	if c == nil {
@@ -896,7 +929,7 @@ func (v *Server) releaseIdleConsole(w http.ResponseWriter, r *http.Request, s *s
 		fail(w, 409, "transaction_pending", "Finish the transaction before closing the console")
 		return
 	}
-	state, err := editTransactionState(ctx, c, s.grant.Dialect())
+	state, err := consoleIdleState(ctx, c, s.grant.Dialect())
 	if err != nil || state == editTxUnknown {
 		fail(w, 409, "transaction_outcome_unknown", "The transaction state could not be confirmed")
 		return

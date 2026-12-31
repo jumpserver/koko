@@ -19,11 +19,15 @@ type oraclePageNames struct {
 	visiting map[*sqlservice.QueryPageScope]bool
 }
 
-func validateOracleColumnBindings(ctx context.Context, c *console, d dialect.ID, scopes []*sqlservice.QueryPageScope) error {
+func validateOracleColumnBindings(ctx context.Context, c *console, d dialect.ID, scopes []*sqlservice.QueryPageScope, projection *resultProjection) error {
 	if len(scopes) > 512 {
 		return errOraclePageName
 	}
 	r := oraclePageNames{ctx: ctx, console: c, dialect: d, columns: map[string][]string{}, outputs: map[*sqlservice.QueryPageScope][]string{}, visiting: map[*sqlservice.QueryPageScope]bool{}}
+	if d == dialect.Oracle && projection != nil && projection.context != "" {
+		// Seed only the same statement's qualified, verified base relation.
+		r.columns[projection.source.Schema+"\x00"+projection.source.Table] = projection.columns
+	}
 	references := 0
 	for _, scope := range scopes {
 		for _, ref := range scope.References {
@@ -35,6 +39,9 @@ func validateOracleColumnBindings(ctx context.Context, c *console, d dialect.ID,
 				return err
 			}
 		}
+	}
+	if projection != nil {
+		projection.columns = r.columns[projection.source.Schema+"\x00"+projection.source.Table]
 	}
 	return nil
 }
