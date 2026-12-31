@@ -175,7 +175,7 @@ func (p Part) verifyUpload(dir string) error {
 
 // Storage clients open a path themselves. Keep one private, read-only copy
 // while sending this file so a change to the recording cannot alter the upload.
-func (p Part) snapshot(dir, path string) (os.FileInfo, error) {
+func (p Part) snapshot(dir, tmp string) (os.FileInfo, error) {
 	source, err := os.OpenInRoot(dir, p.Name)
 	if err != nil {
 		return nil, err
@@ -188,7 +188,12 @@ func (p Part) snapshot(dir, path string) (os.FileInfo, error) {
 	if !info.Mode().IsRegular() || info.Size() != p.Size {
 		return nil, errUploadChanged
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(p.Name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
 	if err != nil {
 		return nil, err
 	}
@@ -202,11 +207,11 @@ func (p Part) send(dir, target string, attempts int, upload func(string, string)
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	path := filepath.Join(tmp, p.Name)
-	original, err := p.snapshot(dir, path)
+	original, err := p.snapshot(dir, tmp)
 	if err != nil {
 		return fmt.Errorf("stage %s: %w", p.Name, err)
 	}
+	path := filepath.Join(tmp, p.Name)
 	for range attempts {
 		if changed := p.verifyUpload(tmp); changed != nil {
 			return changed

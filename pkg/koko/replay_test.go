@@ -173,8 +173,12 @@ func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 
 func checkChangingReplayUpload(t *testing.T, dir, part string, client *service.JMService, sign model.ReplaySigner) {
 	t.Helper()
-	path := filepath.Join(dir, part)
-	original, err := os.ReadFile(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	original, err := root.ReadFile(part)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,26 +195,36 @@ func checkChangingReplayUpload(t *testing.T, dir, part string, client *service.J
 			}
 			attempt++
 			if attempt == tc.attempt {
-				if err := os.WriteFile(path, changed, 0600); err != nil {
-					t.Fatal(err)
-				}
-				if tc.stage == "success" {
-					if sent, err := os.ReadFile(file); err != nil || !slices.Equal(sent, original) {
-						t.Fatal("storage read mutable recording bytes", err)
-					}
-					return nil
-				}
+				return changeReplaySource(t, root, part, file, changed, original, tc.stage == "success")
 			}
 			return errors.New("object storage unavailable")
 		})
 		uploadRemainingRecording(client, backend, remainingRecording{dir: dir}, sign)
-		if got, err := os.ReadFile(path); err != nil || !slices.Equal(got, changed) || attempt != tc.attempt {
+		if got, err := root.ReadFile(part); err != nil || !slices.Equal(got, changed) || attempt != tc.attempt {
 			t.Fatal(tc.stage, "continued or discarded the changed recording", err)
 		}
-		if err := os.WriteFile(path, original, 0600); err != nil {
+		if err := root.WriteFile(part, original, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+func changeReplaySource(t *testing.T, root *os.Root, part, snapshot string, changed, original []byte, success bool) error {
+	t.Helper()
+	if err := root.WriteFile(part, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !success {
+		return errors.New("object storage unavailable")
+	}
+	name, err := filepath.Rel(root.Name(), snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := root.ReadFile(name); err != nil || !slices.Equal(sent, original) {
+		t.Fatal("storage read mutable recording bytes", err)
+	}
+	return nil
 }
 
 func checkLegacyCastRecovery(t *testing.T, dir string, client *service.JMService, sign model.ReplaySigner) {

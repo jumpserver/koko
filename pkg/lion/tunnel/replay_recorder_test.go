@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -663,49 +664,55 @@ func TestPartUploaderRecoversAfterFirstSigningFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostKey := string(sshutil.EncodePrivateKeyToPEM(key))
 	for _, mode := range []string{"missing", "short", "damaged"} {
-		t.Run(mode, func(t *testing.T) {
-			srv := startMockReplayUploadServer(t)
-			cfg := newTestTunnelSession("sess", "server").TerminalConfig
-			dir := newReplayCapture(t)
-			run := func() {
-				p := PartUploader{RootPath: dir, SessionId: "sess", TermCfg: cfg, ApiClient: srv.apiClient}
-				p.Start()
-			}
-			run()
-			if len(srv.snapshotFiles()) != 0 || srv.confirmed.Load() {
-				t.Fatal("published without a signing key")
-			}
-			tail := filepath.Join(dir, "sess.1.part")
-			staged := filepath.Join(dir, "upload", "sess.1.part.gz")
-			complete, err := os.ReadFile(staged)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "short" {
-				err = os.WriteFile(tail, []byte("4.sync,4.3000;"), 0600)
-			} else {
-				err = os.Remove(tail)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "damaged" {
-				if err := os.Truncate(staged, int64(len(complete)-1)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cfg.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
-			run()
-			files := srv.snapshotFiles()
-			if mode == "damaged" {
-				if _, err := os.Stat(staged); err != nil || srv.confirmed.Load() || len(files) != 0 {
-					t.Fatal("lost or published an incomplete recording", err)
-				}
-			} else if !srv.confirmed.Load() || len(files) != 4 || !bytes.Equal(files["sess.1.part.gz"], complete) {
-				t.Fatal("did not recover the complete tail")
-			}
-		})
+		t.Run(mode, func(t *testing.T) { checkFirstSigningRetry(t, mode, hostKey) })
+	}
+}
+
+func checkFirstSigningRetry(t *testing.T, mode, hostKey string) {
+	t.Helper()
+	srv := startMockReplayUploadServer(t)
+	cfg := newTestTunnelSession("sess", "server").TerminalConfig
+	dir := newReplayCapture(t)
+	run := func() {
+		p := PartUploader{RootPath: dir, SessionId: "sess", TermCfg: cfg, ApiClient: srv.apiClient}
+		p.Start()
+	}
+	run()
+	if len(srv.snapshotFiles()) != 0 || srv.confirmed.Load() {
+		t.Fatal("published without a signing key")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const staged = "upload/sess.1.part.gz"
+	complete, err := root.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case "short":
+		err = root.WriteFile("sess.1.part", []byte("4.sync,4.3000;"), 0600)
+	case "missing":
+		err = root.Remove("sess.1.part")
+	case "damaged":
+		err = errors.Join(root.Remove("sess.1.part"), root.WriteFile(staged, complete[:len(complete)-1], 0600))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.HostKey = hostKey
+	run()
+	files := srv.snapshotFiles()
+	if mode == "damaged" {
+		if _, err := root.Stat(staged); err != nil || srv.confirmed.Load() || len(files) != 0 {
+			t.Fatal("lost or published an incomplete recording", err)
+		}
+	} else if !srv.confirmed.Load() || len(files) != 4 || !bytes.Equal(files["sess.1.part.gz"], complete) {
+		t.Fatal("did not recover the complete tail")
 	}
 }
 
