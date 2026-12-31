@@ -152,6 +152,10 @@ func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 	if len(backendFiles) != 0 || len(uploads) != 4 || confirmed {
 		t.Fatal("published a changed recording")
 	}
+	checkChangingReplayUpload(t, dir, part, client, sign)
+	if len(uploads) != 4 || confirmed {
+		t.Fatal("sent a changed recording to Core or marked it complete")
+	}
 	uploadRemainingRecording(client, backend, recordings[0], sign)
 	if !slices.Equal(backendFiles, []string{part, signature, manifest, manifest, manifest, manifest}) {
 		t.Fatal(backendFiles)
@@ -164,6 +168,48 @@ func TestRecoverCastUploadRetriesBundleAsV5(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("acknowledged bundle was not cleaned up", err)
+	}
+}
+
+func checkChangingReplayUpload(t *testing.T, dir, part string, client *service.JMService, sign model.ReplaySigner) {
+	t.Helper()
+	path := filepath.Join(dir, part)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := slices.Clone(original)
+	changed[4]++ // gzip timestamp, same length and decompressed stream
+	for _, tc := range []struct {
+		stage   string
+		attempt int
+	}{{"retry", 1}, {"last attempt", 4}, {"fallback", 4}, {"success", 1}} {
+		attempt := 0
+		backend := failingManifestStorage(func(file, _ string) error {
+			if tc.stage == "fallback" && filepath.Base(file) == part {
+				return nil // Change the first part when the signature upload fails.
+			}
+			attempt++
+			if attempt == tc.attempt {
+				if err := os.WriteFile(path, changed, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.stage == "success" {
+					if sent, err := os.ReadFile(file); err != nil || !slices.Equal(sent, original) {
+						t.Fatal("storage read mutable recording bytes", err)
+					}
+					return nil
+				}
+			}
+			return errors.New("object storage unavailable")
+		})
+		uploadRemainingRecording(client, backend, remainingRecording{dir: dir}, sign)
+		if got, err := os.ReadFile(path); err != nil || !slices.Equal(got, changed) || attempt != tc.attempt {
+			t.Fatal(tc.stage, "continued or discarded the changed recording", err)
+		}
+		if err := os.WriteFile(path, original, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

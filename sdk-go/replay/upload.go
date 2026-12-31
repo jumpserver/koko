@@ -3,6 +3,7 @@ package replay
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -160,50 +161,121 @@ func (u Uploader) Upload(dir string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	parts := make([]string, 0, len(m.Files)+2)
-	for _, part := range m.Files {
-		parts = append(parts, part.Name)
+	return u.uploadFiles(dir, day, id, m.Files, 4)
+}
+
+var errUploadChanged = errors.New("replay changed during upload")
+
+func (p Part) verifyUpload(dir string) error {
+	if err := checkPart(dir, p.Name, p.Size, &p.SHA256, model.ReplaySignatureVersion); err != nil {
+		return fmt.Errorf("%w: %w", errUploadChanged, err)
 	}
-	return u.uploadFiles(dir, day, id, parts, 4)
+	return nil
+}
+
+// Storage clients open a path themselves. Keep one private, read-only copy
+// while sending this file so a change to the recording cannot alter the upload.
+func (p Part) snapshot(dir, path string) (os.FileInfo, error) {
+	source, err := os.OpenInRoot(dir, p.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != p.Size {
+		return nil, errUploadChanged
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.CopyN(file, source, p.Size)
+	return info, errors.Join(err, file.Close())
+}
+
+func (p Part) send(dir, target string, attempts int, upload func(string, string) error) error {
+	tmp, err := os.MkdirTemp(dir, ".replay-upload-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	path := filepath.Join(tmp, p.Name)
+	original, err := p.snapshot(dir, path)
+	if err != nil {
+		return fmt.Errorf("stage %s: %w", p.Name, err)
+	}
+	for range attempts {
+		if changed := p.verifyUpload(tmp); changed != nil {
+			return changed
+		}
+		err = upload(path, target)
+		// A retry must not silently discard a changed source on confirmation.
+		current, statErr := os.Lstat(filepath.Join(dir, p.Name))
+		if err != nil || statErr != nil || !os.SameFile(original, current) ||
+			current.Size() != p.Size || !current.ModTime().Equal(original.ModTime()) {
+			if changed := p.verifyUpload(dir); changed != nil {
+				return changed
+			}
+		}
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("upload %s: %w", p.Name, err)
+}
+
+// Pin the exact signature and manifest bytes for retries on either backend.
+func (u Uploader) uploadMetadata(dir, id string) ([]Part, error) {
+	var names []string
+	if u.Sign != nil {
+		names = append(names, id+model.SuffixReplaySig)
+	}
+	names = append(names, id+model.SuffixReplayJson)
+	files := make([]Part, 0, len(names))
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		size, err := partFileSize(path)
+		if err != nil {
+			return nil, err
+		}
+		digest, err := common.FileSHA256(path)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, Part{Name: name, Size: size, SHA256: digest})
+	}
+	return files, nil
 }
 
 // The manifest commits the recording, so send it last on each backend.
-// Retrying the whole bundle uses the same signature and exact manifest bytes.
-func (u Uploader) uploadFiles(dir, day, id string, parts []string, attempts int) (int64, error) {
-	if u.Sign != nil {
-		parts = append(parts, id+model.SuffixReplaySig)
+func (u Uploader) uploadFiles(dir, day, id string, parts []Part, attempts int) (int64, error) {
+	metadata, err := u.uploadMetadata(dir, id)
+	if err != nil {
+		return 0, err
 	}
-	files := append(parts, id+model.SuffixReplayJson)
+	files := append(parts, metadata...)
 	var total int64
-	for _, name := range files {
-		size, err := partFileSize(filepath.Join(dir, name))
-		if err != nil {
-			return 0, err
-		}
-		total += size
+	for _, file := range files {
+		total += file.Size
 	}
 	upload := func(send func(path, target string) error) error {
-		for _, name := range files {
-			path := filepath.Join(dir, name)
-			target := filepath.ToSlash(filepath.Join(day, id, name))
-			var err error
-			for range attempts {
-				if err = send(path, target); err == nil {
-					break
-				}
-			}
-			if err != nil {
-				return fmt.Errorf("upload %s: %w", name, err)
+		for _, file := range files {
+			target := filepath.ToSlash(filepath.Join(day, id, file.Name))
+			if err := file.send(dir, target, attempts, send); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
 	if u.Storage != nil {
-		err := upload(u.Storage.Upload)
+		err = upload(u.Storage.Upload)
 		if err == nil {
 			return total, nil
 		}
-		if u.Storage.TypeName() == "server" || u.Core == nil {
+		if errors.Is(err, errUploadChanged) || u.Storage.TypeName() == "server" || u.Core == nil {
 			return 0, err
 		}
 		logger.Warnf("Session %s: replay storage %s failed, falling back to Core: %v", id, u.Storage.TypeName(), err)

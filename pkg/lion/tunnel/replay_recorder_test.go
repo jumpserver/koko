@@ -658,6 +658,57 @@ func TestReplayRecorderCleanFailedPartFileReplayPreservesValidShortTailPart(t *t
 	}
 }
 
+func TestPartUploaderRecoversAfterFirstSigningFailure(t *testing.T) {
+	key, err := sshutil.GeneratePrivateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"missing", "short", "damaged"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := startMockReplayUploadServer(t)
+			cfg := newTestTunnelSession("sess", "server").TerminalConfig
+			dir := newReplayCapture(t)
+			run := func() {
+				p := PartUploader{RootPath: dir, SessionId: "sess", TermCfg: cfg, ApiClient: srv.apiClient}
+				p.Start()
+			}
+			run()
+			if len(srv.snapshotFiles()) != 0 || srv.confirmed.Load() {
+				t.Fatal("published without a signing key")
+			}
+			tail := filepath.Join(dir, "sess.1.part")
+			staged := filepath.Join(dir, "upload", "sess.1.part.gz")
+			complete, err := os.ReadFile(staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "short" {
+				err = os.WriteFile(tail, []byte("4.sync,4.3000;"), 0600)
+			} else {
+				err = os.Remove(tail)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "damaged" {
+				if err := os.Truncate(staged, int64(len(complete)-1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
+			run()
+			files := srv.snapshotFiles()
+			if mode == "damaged" {
+				if _, err := os.Stat(staged); err != nil || srv.confirmed.Load() || len(files) != 0 {
+					t.Fatal("lost or published an incomplete recording", err)
+				}
+			} else if !srv.confirmed.Load() || len(files) != 4 || !bytes.Equal(files["sess.1.part.gz"], complete) {
+				t.Fatal("did not recover the complete tail")
+			}
+		})
+	}
+}
+
 func TestPartUploaderKeepsSignatureUntilConfirmed(t *testing.T) {
 	server := startMockReplayUploadServer(t)
 	key, err := sshutil.GeneratePrivateKey(2048)
@@ -666,16 +717,7 @@ func TestPartUploaderKeepsSignatureUntilConfirmed(t *testing.T) {
 	}
 	cfg := newTestTunnelSession("sess", "server").TerminalConfig
 	cfg.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
-	dir := t.TempDir()
-	for name, data := range map[string]string{
-		"sess.json":   `{"date_start":"2026-01-01T01:00:00Z","date_end":"2026-01-01T01:00:02Z"}`,
-		"sess.0.part": "4.sync,4.1000;4.sync,4.2000;",
-		"sess.1.part": "4.sync,4.3000;4.sync,4.4000;",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dir := newReplayCapture(t)
 	run := func() map[string][]byte {
 		server.mu.Lock()
 		clear(server.uploadedFiles)
@@ -717,6 +759,21 @@ func TestPartUploaderKeepsSignatureUntilConfirmed(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("confirmed recording was retained", err)
 	}
+}
+
+func newReplayCapture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range map[string]string{
+		"sess.json":   `{"date_start":"2026-01-01T01:00:00Z","date_end":"2026-01-01T01:00:02Z"}`,
+		"sess.0.part": "4.sync,4.1000;4.sync,4.2000;",
+		"sess.1.part": "4.sync,4.3000;4.sync,4.4000;",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 func assertSameReplay(t *testing.T, expected, actual map[string][]byte) {

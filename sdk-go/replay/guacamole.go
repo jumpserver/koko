@@ -59,7 +59,8 @@ func (m *GuacamoleManifest) sortAndValidate() error {
 	return nil
 }
 
-// Prepare compresses the validated .part streams without removing the originals.
+// Prepare commits the unsigned part list and digests before either the
+// Worker or signing can fail. Retries no longer depend on the raw capture.
 func (m *GuacamoleManifest) Prepare(source, dir string) error {
 	if err := m.sortAndValidate(); err != nil {
 		return err
@@ -79,7 +80,7 @@ func (m *GuacamoleManifest) Prepare(source, dir string) error {
 		}
 		m.PartMetas[i].Size, m.PartMetas[i].SHA256 = size, digest
 	}
-	return nil
+	return m.PublishForWorker(dir)
 }
 
 // LoadGuacamole recovers a completed staging directory, including the
@@ -126,6 +127,10 @@ func (m GuacamoleManifest) PublishForWorker(dir string) error {
 // Publish snapshots the files in final storage order without changing the
 // original stream lengths needed for a subsequent worker attempt.
 func (m GuacamoleManifest) Publish(dir string, sign model.ReplaySigner) error {
+	return m.publish(dir, sign)
+}
+
+func (m *GuacamoleManifest) publish(dir string, sign model.ReplaySigner) error {
 	if err := m.sortAndValidate(); err != nil {
 		return err
 	}
@@ -200,12 +205,12 @@ func (u Uploader) UploadGuacamole(dir string, m GuacamoleManifest) (int64, error
 		if err != nil {
 			return 0, err
 		}
-	} else if err := m.Publish(dir, u.Sign); err != nil {
+	} else if err := m.publish(dir, u.Sign); err != nil {
 		return 0, err
 	}
-	names := make([]string, 0, len(m.PartMetas)+2)
+	parts := make([]Part, 0, len(m.PartMetas)+2)
 	for _, part := range m.PartMetas {
-		names = append(names, part.Name)
+		parts = append(parts, Part{Name: part.Name, Size: part.Size, SHA256: part.SHA256})
 	}
-	return u.uploadFiles(dir, m.DateStart.UTC().Format(time.DateOnly), m.ID, names, 1)
+	return u.uploadFiles(dir, m.DateStart.UTC().Format(time.DateOnly), m.ID, parts, 1)
 }

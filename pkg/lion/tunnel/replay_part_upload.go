@@ -263,9 +263,6 @@ func (p *PartUploader) uploadToStorage(uploadPath string) {
 		if client == nil {
 			return "", errors.New("video worker client is unavailable")
 		}
-		if err := p.replayMeta.PublishForWorker(path); err != nil {
-			return "", err
-		}
 		return client.CreateReplaySessionTask(sessionID, path, taskCfg)
 	}, p.uploadToOriginalStorage)
 }

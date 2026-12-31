@@ -74,9 +74,6 @@ func prepareWorkerReplay(t *testing.T) (GuacamoleManifest, *os.Root) {
 	if err := m.Prepare(source, dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.PublishForWorker(dir); err != nil {
-		t.Fatal(err)
-	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
