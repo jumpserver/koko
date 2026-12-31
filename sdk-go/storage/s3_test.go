@@ -9,10 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 func TestS3ReplayStorageUpload(t *testing.T) {
@@ -64,6 +70,47 @@ func TestS3ReplayStorageUpload(t *testing.T) {
 				t.Fatalf("expected one upload, got %d", requests.Load())
 			}
 		})
+	}
+}
+
+func TestS3ReplayTimeoutFallsBackAndContinues(t *testing.T) {
+	path := filepath.Join(setupS3TestEnv(t), "session.cast")
+	if err := os.WriteFile(path, []byte("{\"version\":2,\"timestamp\":123}\n[1,\"o\",\"ok\"]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	previous := s3ReplayHTTPClient
+	s3ReplayHTTPClient = &http.Client{Timeout: 100 * time.Millisecond}
+	t.Cleanup(func() { s3ReplayHTTPClient = previous })
+	var stalled, sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.Contains(r.URL.Path, "/first/") {
+			stalled.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Error("S3 request did not time out")
+			}
+			return
+		}
+		sent.Add(1)
+		w.Header().Set("ETag", `"uploaded"`)
+	}))
+	defer server.Close()
+	core := &replayFallbackCore{}
+	u := replay.Uploader{
+		Storage: S3ReplayStorage{Bucket: "replays", Region: "us-east-1", Endpoint: server.URL},
+		Core:    core,
+		Sign:    func(string, []byte, []byte) ([]byte, error) { return []byte("signature"), nil },
+	}
+	for _, id := range []string{"first", "next"} {
+		if _, err := u.UploadCastFile(path, model.Session{ID: id, DateStart: common.ParseUnixTime(123)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stalled.Load() == 0 || sent.Load() != 3 || !slices.Equal(core.files, []string{"first.0.part.cast.gz", "first.replay.sig", "first.replay.json"}) {
+		t.Fatal("expected one complete recording on each backend", core.files, sent.Load())
 	}
 }
 

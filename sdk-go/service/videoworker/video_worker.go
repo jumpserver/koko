@@ -1,16 +1,15 @@
 package videoworker
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/httplib"
 	"github.com/jumpserver/koko/sdk-go/model"
 )
@@ -40,10 +39,7 @@ func NewClient(baseUrl string, key model.AccessKey, Insecure bool) *WorkClient {
 
 type WorkClient struct {
 	BaseURL string
-	sign    httplib.AuthSign
 	client  *httplib.Client
-
-	cacheToken map[string]interface{}
 }
 
 func (w *WorkClient) CreateReplaySessionTask(sessionId, replayDirPath string, taskConfig *TaskConfig) (string, error) {
@@ -60,14 +56,8 @@ func (w *WorkClient) CreateReplaySessionTask(sessionId, replayDirPath string, ta
 	if err := json.NewDecoder(f).Decode(&replayMeta); err != nil {
 		return "", fmt.Errorf("error decoding replay meta file: %w", err)
 	}
-	// 这里计算文件的checksum
-	for i, file := range replayMeta.Files {
-		replayPath := filepath.Join(replayDirPath, file.Name)
-		checksum, err := FileSHA256(replayPath)
-		if err != nil {
-			return "", fmt.Errorf("error calculating replay checksum: %w", err)
-		}
-		replayMeta.Files[i].Checksum = checksum
+	if err := replayMeta.checkParts(replayDirPath); err != nil {
+		return "", err
 	}
 
 	if taskConfig == nil {
@@ -99,6 +89,30 @@ func (w *WorkClient) CreateReplaySessionTask(sessionId, replayDirPath string, ta
 	return taskId, nil
 }
 
+// Verify every prepared part before creating a task. Worker expects the
+// compressed file digest as checksum and the original stream size as size.
+func (m *ReplayMeta) checkParts(dir string) error {
+	for i := range m.Files {
+		part := &m.Files[i]
+		file := filepath.Join(dir, part.Name)
+		var digest string
+		var err error
+		if part.SHA256 == "" && part.Checksum == "" && strings.HasSuffix(part.Name, model.SuffixGz) {
+			digest, err = common.GzipFileSHA256(file, part.Size)
+		} else {
+			digest, err = FileSHA256(file)
+		}
+		if err != nil {
+			return fmt.Errorf("error calculating replay checksum: %w", err)
+		}
+		if (part.SHA256 != "" && part.SHA256 != digest) || (part.Checksum != "" && part.Checksum != digest) {
+			return fmt.Errorf("replay part SHA-256 changed: %s", part.Name)
+		}
+		part.Checksum, part.SHA256 = digest, ""
+	}
+	return nil
+}
+
 type CreateReplayTaskRequest struct {
 	Config TaskConfig `json:"config"`
 	Meta   ReplayMeta `json:"meta"`
@@ -126,18 +140,7 @@ func (w *WorkClient) UploadReplayPart(sessionId string, index int, partFilePath 
 }
 
 func FileSHA256(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	return common.FileSHA256(path)
 }
 
 const (

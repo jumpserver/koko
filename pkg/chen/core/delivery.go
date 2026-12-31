@@ -14,9 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jumpserver/koko/pkg/proxy"
-	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
-	sessionreplay "github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -231,8 +228,9 @@ func (p *CoreProvider) uploadRecording(replay *replayRequest, config func() (mod
 		if err != nil {
 			return err
 		}
-		storage := proxy.NewReplayStorage(p.client, &conf)
-		if storage.TypeName() == "null" {
+		uploader := storage.NewReplayUploader(p.client, conf)
+		backend := uploader.Storage
+		if backend.TypeName() == "null" {
 			// With recording disabled Core must not advertise a downloadable file.
 			err = p.client.RecordSessionLifecycleLog(replay.SessionID, model.ReplayUploadFailure,
 				model.SessionLifecycleLog{Reason: string(model.ReasonErrNullStorage)})
@@ -243,10 +241,15 @@ func (p *CoreProvider) uploadRecording(replay *replayRequest, config func() (mod
 		if err != nil {
 			return err
 		}
-		size, err := uploadPreparedReplay(path, storage.Upload)
-		if err != nil && storage.TypeName() != "server" {
-			server := recorderstorage.ServerStorage{StorageType: "server", JmsService: p.client}
-			size, err = uploadPreparedReplay(path, server.Upload)
+		var size int64
+		if replay.isArchive() {
+			size, err = uploadLegacyReplay(path, backend.Upload)
+			if err != nil && backend.TypeName() != "server" {
+				server := storage.ServerStorage{StorageType: "server", JmsService: p.client}
+				size, err = uploadLegacyReplay(path, server.Upload)
+			}
+		} else {
+			size, err = uploader.Upload(path)
 		}
 		if err != nil {
 			return err
@@ -443,10 +446,7 @@ func directCoreJSON(resp *http.Response) bool {
 }
 
 // Core resolves legacy object-storage keys using the UTC session start date.
-func uploadPreparedReplay(path string, send func(file, target string) error) (int64, error) {
-	if !strings.HasSuffix(path, model.SuffixCastGz) {
-		return sessionreplay.Upload(path, send)
-	}
+func uploadLegacyReplay(path string, send func(file, target string) error) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err

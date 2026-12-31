@@ -18,8 +18,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/pkg/logger"
-	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 const (
@@ -412,7 +412,14 @@ func (s *Server) finishSessionRecording(sessionID, id string) {
 func (s *Server) uploadRecording(result recordingResult) error {
 	dir := filepath.Dir(result.Path)
 	s.recordReplayLifecycle(result.SessionID, model.ReplayUploadStart, "")
-	size, err := replay.Upload(dir, func(path, _ string) error { return s.coreService.UploadReplay(result.SessionID, path, model.Version5) })
+	// A short Web session can start and finish before the SSH config refreshes after a key rotation.
+	cfg, err := s.coreService.GetTerminalConfig()
+	if err != nil {
+		s.recordReplayUploadFailure(result.SessionID, err)
+		return fmt.Errorf("get terminal config for Web replay: %w", err)
+	}
+	uploader := replay.Uploader{Core: s.coreService, Sign: cfg.ReplaySignerWithRefresh(s.coreService.GetTerminalConfig)}
+	size, err := uploader.Upload(dir)
 	if err != nil {
 		s.recordReplayUploadFailure(result.SessionID, err)
 		return fmt.Errorf("upload Web replay to Core: %w", err)

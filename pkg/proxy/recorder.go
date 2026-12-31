@@ -18,11 +18,10 @@ import (
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
-	"github.com/jumpserver/koko/pkg/proxy/recorderstorage"
-	"github.com/jumpserver/koko/pkg/replay"
 	"github.com/jumpserver/koko/pkg/session"
 	"github.com/jumpserver/koko/pkg/x11"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/koko/sdk-go/storage"
 )
@@ -304,6 +303,7 @@ func NewReplayRecord(sid string, jmsService *service.JMService,
 		recorder.err = fmt.Errorf("invalid replay session ID %q", sid)
 		return recorder, recorder.err
 	}
+	recorder.sign = info.Sign
 	start := info.TimeStamp
 	if info.Session != nil && !info.Session.DateStart.IsZero() {
 		start = info.Session.DateStart.Time
@@ -340,6 +340,7 @@ type ReplyRecorder struct {
 	SessionID  string
 	jmsService *service.JMService
 	storage    ReplayStorage
+	sign       model.ReplaySigner
 	dir        string
 	Writer     *asciinema.Writer
 	err        error
@@ -396,7 +397,7 @@ func (r *ReplyRecorder) End() {
 
 func (r *ReplyRecorder) uploadReplay() {
 	dir := r.dir
-	err := asciinema.PrepareReplay(dir)
+	err := replay.PrepareCastReplay(dir)
 	if errors.Is(err, replay.ErrEmptyReplay) {
 		_ = os.RemoveAll(dir)
 		return
@@ -404,7 +405,8 @@ func (r *ReplyRecorder) uploadReplay() {
 	r.recordLifecycleLog(model.ReplayUploadStart, "")
 	var size int64
 	if err == nil {
-		size, err = UploadCastReplay(r.jmsService, r.storage, dir)
+		uploader := replay.Uploader{Storage: r.storage, Core: r.jmsService, Sign: r.sign}
+		size, err = uploader.Upload(dir)
 	}
 	if err == nil {
 		_, err = r.jmsService.FinishReplyWithSize(r.SessionID, size)
@@ -419,19 +421,6 @@ func (r *ReplyRecorder) uploadReplay() {
 	_ = os.RemoveAll(dir)
 }
 
-// UploadCastReplay retries the entire V5 recording on Core if object storage fails.
-func UploadCastReplay(client *service.JMService, backend ReplayStorage, dir string) (int64, error) {
-	if backend.TypeName() == "null" {
-		return 0, errors.New("replay storage is disabled")
-	}
-	size, err := replay.Upload(dir, backend.Upload)
-	if err != nil && backend.TypeName() != "server" {
-		server := recorderstorage.ServerStorage{StorageType: "server", JmsService: client}
-		return replay.Upload(dir, server.Upload)
-	}
-	return size, err
-}
-
 func (r *ReplyRecorder) recordLifecycleLog(event model.LifecycleEvent, reason string) {
 	eventLog := model.SessionLifecycleLog{Reason: reason}
 	if err := r.jmsService.RecordSessionLifecycleLog(r.SessionID, event, eventLog); err != nil {
@@ -440,6 +429,7 @@ func (r *ReplyRecorder) recordLifecycleLog(event model.LifecycleEvent, reason st
 }
 
 type ReplyInfo struct {
+	Sign      model.ReplaySigner
 	Session   *model.Session
 	Width     int
 	Height    int

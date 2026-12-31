@@ -2,8 +2,11 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,12 +20,14 @@ import (
 	"testing"
 	"time"
 
+	sshutil "github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/lion/guacd"
 	"github.com/jumpserver/koko/pkg/lion/session"
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service/videoworker"
 )
 
 type mockGuacdHandler func(connIndex int, conn net.Conn, rw *bufio.ReadWriter, dec *guacd.InstructionDecoder)
@@ -162,11 +167,13 @@ func setTestSessionFolderPath(t *testing.T, dir string) {
 }
 
 type mockReplayUploadServer struct {
-	apiClient     *service.JMService
-	mu            sync.Mutex
-	uploadedFiles map[string][]byte
-	uploadSuccess chan struct{}
-	once          sync.Once
+	failConfirmation atomic.Bool
+	confirmed        atomic.Bool
+	apiClient        *service.JMService
+	mu               sync.Mutex
+	uploadedFiles    map[string][]byte
+	uploadSuccess    chan struct{}
+	once             sync.Once
 }
 
 func startMockReplayUploadServer(t *testing.T) *mockReplayUploadServer {
@@ -177,6 +184,11 @@ func startMockReplayUploadServer(t *testing.T) *mockReplayUploadServer {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPatch && mock.failConfirmation.Load():
+			http.Error(w, "not confirmed", http.StatusServiceUnavailable)
+			return
+		case r.Method == http.MethodPatch:
+			mock.confirmed.Store(true)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/replay/"):
 			file, header, err := r.FormFile("file")
 			if err != nil {
@@ -271,6 +283,13 @@ func startTestReplayRecorder(
 		newPartChan:   make(chan struct{}, 1),
 		MaxSize:       maxSize,
 		apiClient:     apiClient,
+	}
+	if apiClient != nil {
+		key, err := sshutil.GeneratePrivateKey(2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder.tunnelSession.TerminalConfig.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -455,6 +474,7 @@ func TestReplayRecorderStopWaitsForRotatedPartOnCancel(t *testing.T) {
 	for _, wantName := range []string{
 		sessionID + ".0.part.gz",
 		sessionID + ".1.part.gz",
+		sessionID + ".replay.sig",
 		sessionID + ".replay.json",
 	} {
 		if _, ok := uploaded[wantName]; !ok {
@@ -468,6 +488,11 @@ func TestReplayRecorderStopWaitsForRotatedPartOnCancel(t *testing.T) {
 	}
 	if len(replayMeta.PartMetas) != 2 {
 		t.Fatalf("expected 2 uploaded part metas, got %+v", replayMeta.PartMetas)
+	}
+	for _, part := range replayMeta.PartMetas {
+		if part.SHA256 != fmt.Sprintf("%x", sha256.Sum256(uploaded[part.Name])) {
+			t.Fatalf("wrong compressed file SHA-256 for %s", part.Name)
+		}
 	}
 	tailMeta := replayMeta.PartMetas[1]
 	if tailMeta.Duration != 1500 || tailMeta.Size == 0 || tailMeta.Size > 5*1024 {
@@ -631,6 +656,268 @@ func TestReplayRecorderCleanFailedPartFileReplayPreservesValidShortTailPart(t *t
 	}
 	if len(metas) != 2 || metas[1].Duration != 1500 {
 		t.Fatalf("unexpected preCheckPartFiles() metas = %+v", metas)
+	}
+}
+
+func TestPartUploaderRecoversAfterFirstSigningFailure(t *testing.T) {
+	key, err := sshutil.GeneratePrivateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKey := string(sshutil.EncodePrivateKeyToPEM(key))
+	for _, mode := range []string{"missing", "short", "damaged"} {
+		t.Run(mode, func(t *testing.T) { checkFirstSigningRetry(t, mode, hostKey) })
+	}
+}
+
+func checkFirstSigningRetry(t *testing.T, mode, hostKey string) {
+	t.Helper()
+	srv := startMockReplayUploadServer(t)
+	cfg := newTestTunnelSession("sess", "server").TerminalConfig
+	dir := newReplayCapture(t)
+	run := func() {
+		p := PartUploader{RootPath: dir, SessionId: "sess", TermCfg: cfg, ApiClient: srv.apiClient}
+		p.Start()
+	}
+	run()
+	if len(srv.snapshotFiles()) != 0 || srv.confirmed.Load() {
+		t.Fatal("published without a signing key")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const staged = "upload/sess.1.part.gz"
+	complete, err := root.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case "short":
+		err = root.WriteFile("sess.1.part", []byte("4.sync,4.3000;"), 0600)
+	case "missing":
+		err = root.Remove("sess.1.part")
+	case "damaged":
+		err = errors.Join(root.Remove("sess.1.part"), root.WriteFile(staged, complete[:len(complete)-1], 0600))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.HostKey = hostKey
+	run()
+	files := srv.snapshotFiles()
+	if mode == "damaged" {
+		if _, err := root.Stat(staged); err != nil || srv.confirmed.Load() || len(files) != 0 {
+			t.Fatal("lost or published an incomplete recording", err)
+		}
+	} else if !srv.confirmed.Load() || len(files) != 4 || !bytes.Equal(files["sess.1.part.gz"], complete) {
+		t.Fatal("did not recover the complete tail")
+	}
+}
+
+func TestPartUploaderKeepsSignatureUntilConfirmed(t *testing.T) {
+	server := startMockReplayUploadServer(t)
+	key, err := sshutil.GeneratePrivateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := newTestTunnelSession("sess", "server").TerminalConfig
+	cfg.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
+	dir := newReplayCapture(t)
+	run := func() map[string][]byte {
+		server.mu.Lock()
+		clear(server.uploadedFiles)
+		server.mu.Unlock()
+		p := PartUploader{RootPath: dir, SessionId: "sess", TermCfg: cfg, ApiClient: server.apiClient}
+		p.Start()
+		return server.snapshotFiles()
+	}
+	server.failConfirmation.Store(true)
+	first := run()
+	if len(first) != 4 || len(first["sess.replay.sig"]) == 0 {
+		t.Fatal("incomplete signed bundle")
+	}
+	tail := filepath.Join(dir, "sess.1.part")
+	if err := os.WriteFile(tail, []byte("4.sync,4.3000;"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertSameReplay(t, first, run())
+	if err := os.Remove(tail); err != nil {
+		t.Fatal(err)
+	}
+	part := filepath.Join(dir, "upload", "sess.1.part.gz")
+	// Recover from an interrupted manifest rename with a missing compressed tail.
+	manifest := filepath.Join(dir, "upload", "sess.replay.json")
+	if err := os.Rename(manifest, manifest+".pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(part); err != nil {
+		t.Fatal(err)
+	}
+	server.failConfirmation.Store(false)
+	if len(run()) != 0 {
+		t.Fatal("uploaded an incomplete recording")
+	}
+	if err := os.WriteFile(part, first["sess.1.part.gz"], 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertSameReplay(t, first, run())
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("confirmed recording was retained", err)
+	}
+}
+
+func newReplayCapture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range map[string]string{
+		"sess.json":   `{"date_start":"2026-01-01T01:00:00Z","date_end":"2026-01-01T01:00:02Z"}`,
+		"sess.0.part": "4.sync,4.1000;4.sync,4.2000;",
+		"sess.1.part": "4.sync,4.3000;4.sync,4.4000;",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func assertSameReplay(t *testing.T, expected, actual map[string][]byte) {
+	t.Helper()
+	for name, data := range expected {
+		if !bytes.Equal(actual[name], data) {
+			t.Fatalf("confirmation retry changed %s", name)
+		}
+	}
+}
+
+func TestWorkerChecksEveryPartBeforeHandoff(t *testing.T) {
+	for _, mode := range []string{"changed", "prepared", "legacy", "crc", "truncated", "length"} {
+		t.Run(mode, func(t *testing.T) { checkWorkerHandoff(t, mode) })
+	}
+}
+
+func checkWorkerHandoff(t *testing.T, mode string) {
+	t.Helper()
+	p, dir, expected := stageWorkerReplay(t, mode)
+	var requests atomic.Int32
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) == 1 {
+			checkWorkerMetadata(t, r, expected)
+			fmt.Fprint(w, `{"id":"task"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer worker.Close()
+	client := videoworker.NewClient(worker.URL, model.AccessKey{ID: "test", Secret: "test"}, false)
+	var fallback bool
+	p.uploadToStorageWith(dir, config.Config{EnableVideoWorker: true}, client.CreateReplaySessionTask, func(string) { fallback = true })
+	_, err := os.Stat(filepath.Join(p.RootPath, "sid.1.part"))
+	if mode != "prepared" && mode != "legacy" {
+		if requests.Load() != 0 || !fallback || err != nil {
+			t.Fatal("changed part reached Worker or was removed", requests.Load(), err)
+		}
+		checkDamagedReplayFallback(t, p, dir)
+	} else if requests.Load() != 3 || fallback || !os.IsNotExist(err) {
+		t.Fatal("expected worker handoff and cleanup", requests.Load(), err)
+	}
+}
+
+func checkDamagedReplayFallback(t *testing.T, p *PartUploader, dir string) {
+	t.Helper()
+	server := startMockReplayUploadServer(t)
+	key, err := sshutil.GeneratePrivateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.ApiClient = server.apiClient
+	p.TermCfg = newTestTunnelSession(p.SessionId, "server").TerminalConfig
+	p.TermCfg.HostKey = string(sshutil.EncodePrivateKeyToPEM(key))
+	p.uploadToOriginalStorage(dir)
+	if len(server.snapshotFiles()) != 0 || server.confirmed.Load() {
+		t.Fatal("published a damaged recording after Worker rejection")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sid.replay.sig")); !os.IsNotExist(err) {
+		t.Fatal("signed a damaged recording", err)
+	}
+	root, err := os.OpenRoot(p.RootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if data, err := root.ReadFile("sid.1.part"); err != nil || string(data) != workerStream {
+		t.Fatal("did not retain the original tail", err)
+	}
+}
+
+const workerStream = "4.sync,1.1;"
+
+func stageWorkerReplay(t *testing.T, mode string) (*PartUploader, string, []string) {
+	t.Helper()
+	p := PartUploader{SessionId: "sid", RootPath: t.TempDir(), TermCfg: &model.TerminalConfig{LicenseIsValid: true}}
+	p.replayMeta.Session = *newTestTunnelSession(p.SessionId, "server").ModelSession
+	dir := filepath.Join(p.RootPath, "upload")
+	for _, name := range []string{"sid.0.part", "sid.1.part"} {
+		if err := os.WriteFile(filepath.Join(p.RootPath, name), []byte(workerStream), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p.replayMeta.PartMetas = append(p.replayMeta.PartMetas, PartFileMeta{Name: name + ".gz"})
+	}
+	if err := p.replayMeta.Prepare(p.RootPath, dir); err != nil {
+		t.Fatal(err)
+	}
+	expected := []string{p.replayMeta.PartMetas[0].SHA256, p.replayMeta.PartMetas[1].SHA256}
+	if mode != "prepared" && mode != "changed" {
+		for i := range p.replayMeta.PartMetas {
+			p.replayMeta.PartMetas[i].SHA256 = ""
+		}
+	}
+	if mode == "length" {
+		p.replayMeta.PartMetas[1].Size--
+	}
+	if err := p.replayMeta.PublishForWorker(dir); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "changed" || mode == "truncated" || mode == "crc" {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		const part = "sid.1.part.gz"
+		data, err := root.ReadFile(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "crc":
+			data[len(data)-8]++
+		case "truncated":
+			data = data[:len(data)-1]
+		default:
+			data[4]++
+		}
+		if err := root.WriteFile(part, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &p, dir, expected
+}
+
+func checkWorkerMetadata(t *testing.T, r *http.Request, expected []string) {
+	t.Helper()
+	var req videoworker.CreateReplayTaskRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Meta.Files) != len(expected) {
+		t.Error("invalid worker request", err)
+		return
+	}
+	for i, file := range req.Meta.Files {
+		if file.SHA256 != "" || file.Checksum != expected[i] || file.Size != int64(len(workerStream)) {
+			t.Error("unexpected worker metadata", file)
+		}
 	}
 }
 

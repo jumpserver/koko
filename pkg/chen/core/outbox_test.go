@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 )
 
@@ -208,6 +209,14 @@ func TestCommandRetryAfterNotificationFailure(t *testing.T) {
 	}
 }
 
+type replayTargets []string
+
+func (t *replayTargets) TypeName() string { return "test" }
+func (t *replayTargets) Upload(_, target string) error {
+	*t = append(*t, target)
+	return nil
+}
+
 func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	spool, err := newOutbox(t.TempDir())
 	if err != nil {
@@ -245,12 +254,17 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Recover the closed journal before its upload request was persisted.
+	checkRecoveredReplay(t, p, req, lastWrite)
+}
+
+func checkRecoveredReplay(t *testing.T, p *CoreProvider, req *replayRequest, lastWrite time.Time) {
+	t.Helper()
 	for range 2 {
 		if err := p.recoverReplays(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	files, err := filepath.Glob(filepath.Join(spool.dir, "*.json"))
+	files, err := filepath.Glob(filepath.Join(p.spool.dir, "*.json"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("recovered %d entries: %v", len(files), err)
 	}
@@ -265,8 +279,8 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var targets []string
-	_, err = uploadPreparedReplay(dir, func(_, target string) error { targets = append(targets, target); return nil })
+	var targets replayTargets
+	_, err = (replay.Uploader{Storage: &targets}).Upload(dir)
 	if err != nil || len(targets) != 2 || targets[0] != "2024-12-31/session/session.0.part.cast.gz" || targets[1] != "2024-12-31/session/session.replay.json" {
 		t.Fatalf("targets %v: %v", targets, err)
 	}
@@ -402,7 +416,7 @@ func TestLegacyReplayKeepsV3OnRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uploadPreparedReplay(archive, func(file, target string) error {
+	if _, err := uploadLegacyReplay(archive, func(file, target string) error {
 		if file != archive || target != "1970-01-01/old.cast.gz" {
 			t.Errorf("unexpected legacy upload path %s -> %s", file, target)
 		}

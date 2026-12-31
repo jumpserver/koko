@@ -7,6 +7,7 @@ import (
 	storage "github.com/jumpserver/koko/pkg/proxy/recorderstorage"
 	"github.com/jumpserver/koko/sdk-go/model"
 	"github.com/jumpserver/koko/sdk-go/service"
+	sdkstorage "github.com/jumpserver/koko/sdk-go/storage"
 )
 
 type StorageType interface {
@@ -123,11 +124,7 @@ func GetStorage(conf *model.TerminalConfig) Storage {
 }
 
 func NewReplayStorage(jmsService *service.JMService, conf *model.TerminalConfig) ReplayStorage {
-	replayStorage := GetStorage(conf)
-	if replayStorage == nil {
-		replayStorage = storage.ServerStorage{StorageType: "server", JmsService: jmsService}
-	}
-	return replayStorage
+	return sdkstorage.NewReplayStorage(jmsService, conf.ReplayStorage)
 }
 
 func NewFTPFileStorage(jmsService *service.JMService, conf *model.TerminalConfig) FTPFileStorage {

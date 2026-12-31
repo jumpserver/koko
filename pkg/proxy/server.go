@@ -584,6 +584,7 @@ func (s *Server) GetFilterParser() (*Parser, error) {
 func (s *Server) GetReplayRecorder() *ReplyRecorder {
 	pty := s.UserConn.Pty()
 	info := &ReplyInfo{
+		Sign:      s.terminalConf.ReplaySignerWithRefresh(s.jmsService.GetTerminalConfig),
 		Session:   s.sessionInfo,
 		Width:     pty.Window.Width,
 		Height:    pty.Window.Height,

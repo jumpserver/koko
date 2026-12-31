@@ -19,6 +19,7 @@ import (
 
 	"github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/koko/sdk-go/service/videoworker"
 	"github.com/jumpserver/koko/sdk-go/storage"
@@ -37,20 +38,8 @@ upload
 ├── e32248ce-2dc8-43c8-b37e-a61d5ee32176.0.part.gz
 */
 
-const ReplayType = "guacamole"
-
-type SessionReplayMeta struct {
-	model.Session
-	DateEnd    common.UTCTime `json:"date_end,omitempty"`
-	ReplayType string         `json:"type,omitempty"`
-
-	PartMetas []PartFileMeta `json:"files,omitempty"`
-}
-
-type PartFileMeta struct {
-	Name string `json:"name"`
-	PartMeta
-}
+type SessionReplayMeta = replay.GuacamoleManifest
+type PartFileMeta = replay.GuacamolePart
 
 type PartUploader struct {
 	SessionId string
@@ -94,7 +83,6 @@ func (p *PartUploader) preCheckSessionMeta() error {
 			logger.Errorf("PartUploader %s write meta file error: %v", p.SessionId, err1)
 		}
 	}
-	p.replayMeta.ReplayType = ReplayType
 	return nil
 }
 
@@ -116,6 +104,12 @@ func GetMaxModTime(parts []os.DirEntry) time.Time {
 }
 
 func (p *PartUploader) Start() {
+	// Once a manifest exists, retry that bundle even if the raw capture
+	// has since been truncated or lost. Never rebuild a shorter recording.
+	uploadPath := filepath.Join(p.RootPath, "upload")
+	if p.resumeUpload(uploadPath) {
+		return
+	}
 	/*
 		1、创建 upload 目录
 		2、将通过预检的 part 文件压缩到 upload 目录
@@ -138,38 +132,37 @@ func (p *PartUploader) Start() {
 	if err = p.preCheckSessionMeta(); err != nil {
 		return
 	}
-	p.replayMeta.PartMetas = partMetas
-
-	// 1、创建 upload 目录
-	uploadPath := filepath.Join(p.RootPath, "upload")
 	if err = os.RemoveAll(uploadPath); err != nil {
 		logger.Errorf("PartUploader %s clean upload dir error: %v", p.SessionId, err)
 		return
 	}
-	if err := os.MkdirAll(uploadPath, os.ModePerm); err != nil {
-		logger.Errorf("PartUploader %s create upload dir error: %v", p.SessionId, err)
+	p.replayMeta.PartMetas = partMetas
+	p.replayMeta.ID = p.SessionId
+	if err = p.replayMeta.Prepare(p.RootPath, uploadPath); err != nil {
+		logger.Errorf("PartUploader %s prepare replay: %v", p.SessionId, err)
 		return
 	}
-	// 2、仅压缩清单中的分片，保留原始文件列表供补传时计算会话结束时间。
-	for i, meta := range partMetas {
-		partFile := p.partFiles[i]
-		partFilePath := filepath.Join(p.RootPath, partFile.Name())
-		uploadFilePath := filepath.Join(uploadPath, meta.Name)
-
-		if err := common.CompressToGzipFile(partFilePath, uploadFilePath); err != nil {
-			logger.Errorf("PartUploader %s compress part file %s error: %v", p.SessionId, partFile.Name(), err)
-			return
-		}
-	}
-	// 3、生成新的 meta 文件
-	// upload 写入 replayMeta json
-	replayMetaBuf, _ := json.Marshal(p.replayMeta)
-	if err := os.WriteFile(filepath.Join(uploadPath, p.SessionId+".replay.json"), replayMetaBuf, os.ModePerm); err != nil {
-		logger.Errorf("PartUploader %s write replay meta file error: %v", p.SessionId, err)
-		return
-	}
-	// 4、上传 upload 目录下的所有文件到 存储
+	// The worker consumes an unsigned input. Only the final storage path signs its manifest.
 	p.uploadToStorage(uploadPath)
+}
+
+func (p *PartUploader) resumeUpload(dir string) bool {
+	m, err := replay.LoadGuacamole(dir, p.SessionId)
+	_, sigErr := os.Lstat(filepath.Join(dir, p.SessionId+model.SuffixReplaySig))
+	if errors.Is(err, os.ErrNotExist) && errors.Is(sigErr, os.ErrNotExist) {
+		return false
+	}
+	if err != nil || (sigErr != nil && !errors.Is(sigErr, os.ErrNotExist)) {
+		logger.Errorf("PartUploader %s cannot recover staged recording: %v", p.SessionId, errors.Join(err, sigErr))
+		return true
+	}
+	p.replayMeta = m
+	if m.SignatureVersion != 0 || sigErr == nil {
+		p.uploadToOriginalStorage(dir)
+	} else {
+		p.uploadToStorage(dir)
+	}
+	return true
 }
 
 func (p *PartUploader) CollectionPartFiles() error {
@@ -263,8 +256,6 @@ func (p *PartUploader) GetStorage() storage.ReplayStorage {
 	return storage.NewReplayStorage(p.ApiClient, p.TermCfg.ReplayStorage)
 }
 
-const recordDirTimeFormat = "2006-01-02"
-
 func (p *PartUploader) uploadToStorage(uploadPath string) {
 	cfg := config.GetConf()
 	p.uploadToStorageWith(uploadPath, cfg, func(sessionID, path string, taskCfg *videoworker.TaskConfig) (string, error) {
@@ -316,48 +307,27 @@ func (p *PartUploader) uploadToOriginalStorage(uploadPath string) {
 		logger.Errorf("PartUploader %s cannot upload replay without terminal config; retaining local files", p.SessionId)
 		return
 	}
-	// 上传到存储
-	uploadFiles, err := os.ReadDir(uploadPath)
+	p.RecordLifecycleLog(model.ReplayUploadStart, model.EmptyLifecycleLog)
+	// Only sign the original recording if it is the final output. A successful
+	// hand-off to Video Worker replaces both the parts and their manifest.
+	uploader := replay.Uploader{
+		Storage: p.GetStorage(),
+		Sign:    p.TermCfg.ReplaySignerWithRefresh(p.ApiClient.GetTerminalConfig),
+	}
+	totalSize, err := uploader.UploadGuacamole(uploadPath, p.replayMeta)
 	if err != nil {
-		logger.Errorf("PartUploader %s read upload dir %s error: %v", p.SessionId, uploadPath, err)
+		logger.Errorf("PartUploader %s upload replay: %v", p.SessionId, err)
+		p.RecordLifecycleLog(model.ReplayUploadFailure, model.SessionLifecycleLog{Reason: err.Error()})
 		return
 	}
-	//defaultStorage := storage.ServerStorage{StorageType: "server", JmsService: p.apiClient}
-	p.RecordLifecycleLog(model.ReplayUploadStart, model.EmptyLifecycleLog)
-	replayStorage := p.GetStorage()
-	storageType := replayStorage.TypeName()
-	dateRoot := p.replayMeta.DateStart.Format(recordDirTimeFormat)
-	targetRoot := strings.Join([]string{dateRoot, p.SessionId}, "/")
-	logger.Infof("PartUploader %s upload replay files: %v, type: %s", p.SessionId, uploadFiles, storageType)
-	totalSize := int64(0)
-	for _, uploadFile := range uploadFiles {
-		if uploadFile.IsDir() {
-			continue
-		}
-		fileInfo, err := uploadFile.Info()
-		if err != nil {
-			logger.Errorf("PartUploader %s get file info %s error: %v", p.SessionId, uploadFile.Name(), err)
-			continue
-		}
-		totalSize += fileInfo.Size()
-		uploadFilePath := filepath.Join(uploadPath, uploadFile.Name())
-		targetFile := strings.Join([]string{targetRoot, uploadFile.Name()}, "/")
-		if err1 := replayStorage.Upload(uploadFilePath, targetFile); err1 != nil {
-			logger.Errorf("PartUploader %s upload file %s error: %v", p.SessionId, uploadFilePath, err1)
-			reason := model.SessionLifecycleLog{Reason: err1.Error()}
-			p.RecordLifecycleLog(model.ReplayUploadFailure, reason)
-			return
-		}
-		logger.Debugf("PartUploader %s upload file %s success", p.SessionId, uploadFilePath)
-	}
-	if _, err = p.ApiClient.FinishReplyWithSize(p.SessionId, totalSize); err != nil {
+	if _, err := p.ApiClient.FinishReplyWithSize(p.SessionId, totalSize); err != nil {
 		logger.Errorf("PartUploader %s finish replay error: %v", p.SessionId, err)
 		return
 	}
 
 	p.RecordLifecycleLog(model.ReplayUploadSuccess, model.EmptyLifecycleLog)
 	logger.Infof("PartUploader %s upload replay success", p.SessionId)
-	if err = os.RemoveAll(p.RootPath); err != nil {
+	if err := os.RemoveAll(p.RootPath); err != nil {
 		logger.Errorf("PartUploader %s remove root path %s error: %v", p.SessionId, p.RootPath, err)
 		return
 	}

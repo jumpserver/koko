@@ -40,6 +40,7 @@ type webProxyService interface {
 	CreateSession(session model.Session) (model.Session, error)
 	SessionDisconnect(sessionID string) (model.Session, error)
 	UploadReplay(sessionID, replayPath string, version model.ReplayVersion) error
+	GetTerminalConfig() (model.TerminalConfig, error)
 	FinishReplyWithSize(sessionID string, size int64) (model.Session, error)
 	SessionReplayFailed(sessionID string, reason model.ReplayError) (model.Session, error)
 	RecordSessionLifecycleLog(sessionID string, event model.LifecycleEvent, log model.SessionLifecycleLog) error

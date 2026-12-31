@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/jumpserver/koko/pkg/asciinema"
-	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 // Replay contains the SQL and the masked result content supplied by the
@@ -281,7 +281,7 @@ func (r *replayStore) prepare(req *replayRequest) (string, error) {
 	if req.isArchive() {
 		return r.legacyArchive(req.SessionID)
 	}
-	return dir, asciinema.PrepareReplay(dir)
+	return dir, replay.PrepareCastReplay(dir)
 }
 
 // Recover locally durable casts after an unclean process exit. Existing outbox

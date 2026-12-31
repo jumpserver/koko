@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +19,10 @@ import (
 )
 
 const s3UploadPartSize int64 = 64 * 1024 * 1024
+
+// Bound each request independently so a large multipart upload can continue
+// while a stalled endpoint eventually releases the recording recovery queue.
+var s3ReplayHTTPClient = &http.Client{Timeout: 20 * time.Minute}
 
 type S3ReplayStorage struct {
 	Bucket    string
@@ -43,6 +48,7 @@ func (s S3ReplayStorage) Upload(gZipFilePath, target string) (err error) {
 	}
 	ctx := context.Background()
 	opts := []func(*config.LoadOptions) error{
+		config.WithHTTPClient(s3ReplayHTTPClient),
 		config.WithRegion(s.Region),
 	}
 	if s.AccessKey != "" && s.SecretKey != "" {

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -285,7 +286,7 @@ func TestTerminalCastKeepsOriginalRows(t *testing.T) {
 	sessionStart := sdkcommon.NewUTCTime(start.AddDate(0, 0, -1))
 	info := &ReplyInfo{TimeStamp: start, Width: 80, Height: 24, Session: &model.Session{DateStart: sessionStart}}
 	const id = "01234567-89ab-4cde-8fab-0123456789ab"
-	r, err := NewReplayRecord(id, nil, recorderstorage.ServerStorage{StorageType: "server"}, info)
+	r, err := NewReplayRecord(id, nil, storage.ServerStorage{StorageType: "server"}, info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +357,32 @@ func TestFTPServerUploadNeedsNoPatch(t *testing.T) {
 	if _, err := os.Stat(file); !os.IsNotExist(err) || requests.Load() != 2 {
 		t.Fatalf("expected one retry and removal after confirmation: %v, requests=%d", err, requests.Load())
 	}
+}
+
+func TestFTPQueueRecoveryWaitsUntilCancelled(t *testing.T) {
+	dir, id := t.TempDir(), common.UUID()
+	if err := os.WriteFile(filepath.Join(dir, id+".2026-01-01.sent"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		q := ftpUploadQueue{jobs: make(chan func())}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			if err := q.recover(ctx, nil, dir, time.Time{}, true); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if _, active := q.active.Load(id); !active {
+			t.Fatal("recovery did not wait for queue capacity")
+		}
+		cancel()
+		synctest.Wait()
+		if _, active := q.active.Load(id); active {
+			t.Fatal("cancelled upload still marked active")
+		}
+	})
 }
 
 func TestFTPQueueRecoversOnlyPendingNotification(t *testing.T) {

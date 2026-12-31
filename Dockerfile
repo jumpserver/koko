@@ -1,4 +1,4 @@
-FROM jumpserver/koko-base:20261230_024555 AS stage-build
+FROM jumpserver/koko-base:20261231_091208 AS stage-build
 WORKDIR /opt/koko
 ARG TARGETARCH
 

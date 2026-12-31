@@ -3,7 +3,10 @@ package asciinema
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,7 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jumpserver/koko/pkg/replay"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/replay"
 )
 
 func writeX11Movie(t *testing.T, path string, mtime int64) []byte {
@@ -34,21 +38,40 @@ func writeX11Movie(t *testing.T, path string, mtime int64) []byte {
 	return movie
 }
 
-func TestRecoverX11OnlyReplay(t *testing.T) {
-	dir := t.TempDir()
-	base := filepath.Join(dir, filepath.Base(dir))
-	if err := os.WriteFile(base+".cast", nil, 0600); err != nil {
+func newReplayDir(t *testing.T, day string) *os.Root {
+	t.Helper()
+	tmp, err := os.OpenRoot(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareReplay(dir); !errors.Is(err, replay.ErrEmptyReplay) {
+	defer tmp.Close()
+	name := filepath.Join(day, "sid")
+	if err := tmp.MkdirAll(name, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := tmp.OpenRoot(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+func TestRecoverX11OnlyReplay(t *testing.T) {
+	root := newReplayDir(t, "1970-01-01")
+	dir := root.Name()
+	if err := root.WriteFile("sid.cast", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.PrepareCastReplay(dir); !errors.Is(err, replay.ErrEmptyReplay) {
 		t.Fatalf("empty session: %v", err)
 	}
-	writeX11Movie(t, base+".1.part.mp4.tmp.mp4", 103)
+	writeX11Movie(t, filepath.Join(dir, "sid.1.part.mp4.tmp.mp4"), 103)
 	for _, stage := range []string{"temporary", "promoted"} {
 		if got := replay.LastActivity(dir, time.Time{}); got.Unix() != 103 {
 			t.Fatalf("%s activity: %v", stage, got)
 		}
-		if err := PrepareReplay(dir); err != nil {
+		if err := replay.PrepareCastReplay(dir); err != nil {
 			t.Fatal(err)
 		}
 		m, err := replay.Load(dir)
@@ -56,18 +79,150 @@ func TestRecoverX11OnlyReplay(t *testing.T) {
 			t.Fatalf("%s replay %+v: %v", stage, m, err)
 		}
 		if stage == "temporary" {
-			if err := os.Remove(base + ".replay.json"); err != nil {
+			if err := root.Remove("sid.replay.json"); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 }
 
-func TestCastWithX11Replay(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "2026-12-13", "sid")
-	if err := os.MkdirAll(dir, 0700); err != nil {
+func checkChangedPart(t *testing.T, root *os.Root, name string, uploader replay.Uploader) {
+	t.Helper()
+	data, err := root.ReadFile(name)
+	if err != nil {
 		t.Fatal(err)
 	}
+	original := slices.Clone(data)
+	data[4]++ // gzip timestamp or MP4 header, keeping the stored length
+	if err := root.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var sent uploadedNames
+	uploader.Storage = &sent
+	if _, err := uploader.Upload(root.Name()); err == nil || len(sent) > 0 {
+		t.Fatal("published changed recording", name)
+	}
+	if err := root.WriteFile(name, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryUnsignedCast(t *testing.T) {
+	root := newReplayDir(t, "1970-01-01")
+	dir := root.Name()
+	if err := root.WriteFile("sid.cast", []byte("{\"version\":2,\"timestamp\":123}\n[1,\"o\",\"ok\"]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.PrepareCastReplay(dir); err != nil {
+		t.Fatal(err)
+	}
+	var sent uploadedNames
+	u := replay.Uploader{Storage: &sent, Sign: model.TerminalConfig{}.ReplaySigner()}
+	if _, err := u.Upload(dir); err == nil || len(sent) > 0 {
+		t.Fatal("expected signing failure")
+	}
+	u.Sign = func(string, []byte, []byte) ([]byte, error) { return []byte("signature"), nil }
+	checkChangedPart(t, root, "sid.0.part.cast.gz", u)
+	original := removeReplayDigest(t, root)
+	if _, err := u.Upload(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := replay.Load(dir); err != nil || m.Files[0].SHA256 != original || m.SignatureVersion != 1 {
+		t.Fatal("did not backfill the recording digest", err)
+	}
+}
+
+func removeReplayDigest(t *testing.T, root *os.Root) string {
+	t.Helper()
+	m, err := replay.Load(root.Name())
+	if err != nil || m.SignatureVersion != 0 {
+		t.Fatal("lost unsigned recording", err)
+	}
+	original := m.Files[0].SHA256
+	m.Files[0].SHA256 = "" // old unsigned recordings have no digest
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(m.Filename(), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return original
+}
+
+func TestRetryLegacyVideoReplay(t *testing.T) {
+	root := newReplayDir(t, "1970-01-01")
+	dir := root.Name()
+	const name = "sid.0.part.mp4"
+	movie := writeX11Movie(t, filepath.Join(dir, name), 103)
+	if err := replay.PrepareVideoReplay(dir); err != nil {
+		t.Fatal(err)
+	}
+	digest := removeReplayDigest(t, root)
+	var sent uploadedNames
+	u := replay.Uploader{Storage: &sent, Sign: func(string, []byte, []byte) ([]byte, error) {
+		return []byte("signature"), nil
+	}}
+	for _, offset := range []int{39, 4, 35} { // mdat overrun, missing moov, wrong duration
+		damaged := slices.Clone(movie)
+		damaged[offset]++
+		if err := root.WriteFile(name, damaged, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := u.Upload(dir); err == nil || len(sent) != 0 {
+			t.Fatal("published damaged legacy MP4", offset)
+		}
+		if _, err := root.Stat("sid.replay.sig"); !os.IsNotExist(err) {
+			t.Fatal("signed damaged legacy MP4", offset)
+		}
+	}
+	if err := root.WriteFile(name, movie, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Upload(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := replay.Load(dir); err != nil || m.Files[0].SHA256 != digest || m.SignatureVersion != 1 {
+		t.Fatal("did not recover legacy MP4", err)
+	}
+}
+
+func TestRetrySignedVideoReplay(t *testing.T) {
+	root := newReplayDir(t, "1970-01-01")
+	dir := root.Name()
+	const name = "sid.0.part.mp4"
+	writeX11Movie(t, filepath.Join(dir, name), 103)
+	if err := replay.PrepareVideoReplay(dir); err != nil {
+		t.Fatal(err)
+	}
+	var sent uploadedNames
+	uploader := replay.Uploader{Storage: &sent, Sign: func(string, []byte, []byte) ([]byte, error) {
+		return []byte("signature"), nil
+	}}
+	checkChangedPart(t, root, name, uploader)
+	if _, err := uploader.Upload(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.PrepareVideoReplay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := replay.Load(dir); err != nil || m.SignatureVersion != 1 {
+		t.Fatal("recovery dropped the signed MP4 manifest", err)
+	}
+	checkChangedPart(t, root, name, uploader)
+}
+
+type uploadedNames []string
+
+func (n *uploadedNames) TypeName() string { return "test" }
+func (n *uploadedNames) Upload(path, _ string) error {
+	*n = append(*n, filepath.Base(path))
+	return nil
+}
+
+func TestCastWithX11Replay(t *testing.T) {
+	root := newReplayDir(t, "2026-12-13")
+	dir := root.Name()
 	var raw bytes.Buffer
 	start := time.UnixMilli(100750)
 	w := NewWriter(&raw, WithTimestamp(start))
@@ -77,12 +232,11 @@ func TestCastWithX11Replay(t *testing.T) {
 	if err := w.WriteStdout(1, []byte("shell>")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sid.cast"), raw.Bytes(), 0600); err != nil {
+	if err := root.WriteFile("sid.cast", raw.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	video := filepath.Join(dir, "sid.1.part.mp4")
-	movie := writeX11Movie(t, video, 101)
-	if err := PrepareReplay(dir); err != nil {
+	movie := writeX11Movie(t, filepath.Join(dir, "sid.1.part.mp4"), 101)
+	if err := replay.PrepareCastReplay(dir); err != nil {
 		t.Fatal(err)
 	}
 	m, err := replay.Load(dir)
@@ -90,21 +244,51 @@ func TestCastWithX11Replay(t *testing.T) {
 		!m.DateStart.Equal(start) || m.Files[1].Start != 250 || m.DateEnd.UnixMilli() != 103000 {
 		t.Fatalf("mixed replay %+v: %v", m, err)
 	}
-	var sent []string
-	send := func(path, _ string) error { sent = append(sent, filepath.Base(path)); return nil }
-	if _, err := replay.Upload(dir, send); err != nil || !slices.Equal(sent, []string{"sid.0.part.cast.gz", "sid.1.part.mp4", m.Filename()}) {
+	for _, part := range m.Files {
+		data, err := root.ReadFile(part.Name)
+		if err != nil || part.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) {
+			t.Fatalf("wrong SHA-256 for %s: %v", part.Name, err)
+		}
+	}
+	var sent uploadedNames
+	uploader := replay.Uploader{Storage: &sent}
+	if _, err := uploader.Upload(dir + string(filepath.Separator)); err != nil || !slices.Equal(sent, []string{"sid.0.part.cast.gz", "sid.1.part.mp4", m.Filename()}) {
 		t.Fatalf("upload order %v: %v", sent, err)
 	}
 	movie[39]++ // mdat claims one extra byte, file size and duration are unchanged.
-	if err := os.WriteFile(video, movie, 0600); err != nil {
+	if err := root.WriteFile("sid.1.part.mp4", movie, 0600); err != nil {
 		t.Fatal(err)
 	}
-	sent = nil
-	if _, err := replay.Upload(dir, send); err != nil || !slices.Equal(sent, []string{"sid.0.part.cast.gz", m.Filename()}) {
+	checkTerminalFallback(t, root, m)
+}
+
+func checkTerminalFallback(t *testing.T, root *os.Root, m replay.Manifest) {
+	t.Helper()
+	dir := root.Name()
+	castDigest := m.Files[0].SHA256
+	var sent uploadedNames
+	uploader := replay.Uploader{Storage: &sent, Sign: model.TerminalConfig{}.ReplaySigner()}
+	if _, err := uploader.Upload(dir); err == nil || len(sent) != 0 {
+		t.Fatal("failed signing must prevent uploads")
+	}
+	if original, err := replay.Load(dir); err != nil || original.SignatureVersion != 0 || len(original.Files) != 2 {
+		t.Fatal("failed signing changed the pending manifest", err)
+	}
+	var signed []byte
+	uploader.Sign = func(_ string, data, _ []byte) ([]byte, error) {
+		signed = data
+		return []byte("signature"), nil
+	}
+	if _, err := uploader.Upload(dir); err != nil || !slices.Equal(sent, []string{"sid.0.part.cast.gz", "sid.replay.sig", m.Filename()}) {
 		t.Fatalf("cast recovery %v: %v", sent, err)
 	}
+	final, err := root.ReadFile(m.Filename())
+	if err != nil || !bytes.Equal(signed, final) {
+		t.Fatal("signature must cover the final manifest after X11 recovery", err)
+	}
 	m, err = replay.Load(dir)
-	if err != nil || m.Type != "asciicast" || m.Files[0].Track != "terminal" || m.DateEnd.UnixMilli() != 101750 {
+	if err != nil || m.SignatureVersion != 1 || m.Type != "asciicast" || m.Files[0].Track != "terminal" ||
+		m.Files[0].SHA256 != castDigest || m.DateEnd.UnixMilli() != 101750 {
 		t.Fatalf("terminal fallback %+v: %v", m, err)
 	}
 }
@@ -118,14 +302,14 @@ func TestSingleCastUpload(t *testing.T) {
 	if err := os.WriteFile(path, append(raw, "[3,"...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareReplay(dir); err != nil {
+	if err := replay.PrepareCastReplay(dir); err != nil {
 		t.Fatal(err)
 	}
 	m, err := replay.Load(dir)
 	if err != nil || len(m.Files) != 1 || m.Files[0].Start != 0 || m.Files[0].End != 2000 {
 		t.Fatalf("manifest %+v: %v", m, err)
 	}
-	f, err := os.Open(filepath.Join(dir, m.Files[0].Name))
+	f, err := os.OpenInRoot(dir, m.Files[0].Name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,13 +323,13 @@ func TestSingleCastUpload(t *testing.T) {
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("archived cast %q: %v", got, err)
 	}
-	if err := PrepareReplay(dir); err != nil {
+	if err := replay.PrepareCastReplay(dir); err != nil {
 		t.Fatalf("retry with a committed manifest: %v", err)
 	}
 	if err := os.Remove(filepath.Join(dir, m.Filename())); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareReplay(dir); !errors.Is(err, os.ErrNotExist) {
+	if err := replay.PrepareCastReplay(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected missing source cast, got %v", err)
 	}
 }
