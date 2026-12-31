@@ -42,21 +42,20 @@ var ftpUploads = sync.OnceValue(func() *ftpUploadQueue {
 	return q
 })
 
-func (q *ftpUploadQueue) enqueue(ctx context.Context, r *FTPFileRecorder, id, path, target string) {
+func (q *ftpUploadQueue) newJob(r *FTPFileRecorder, id, path, target string) func() {
 	if _, exists := q.active.LoadOrStore(id, struct{}{}); exists {
-		return
+		return nil
 	}
-	job := func() {
+	return func() {
 		defer q.active.Delete(id)
 		r.uploadFile(id, path, target)
 	}
-	if ctx != nil {
-		// The single recovery scan may wait for capacity. SFTP requests never do.
-		select {
-		case q.jobs <- job:
-		case <-ctx.Done():
-			q.active.Delete(id)
-		}
+}
+
+// SFTP requests never wait for queue capacity.
+func (q *ftpUploadQueue) tryEnqueue(r *FTPFileRecorder, id, path, target string) {
+	job := q.newJob(r, id, path, target)
+	if job == nil {
 		return
 	}
 	select {
@@ -71,7 +70,7 @@ func (q *ftpUploadQueue) enqueue(ctx context.Context, r *FTPFileRecorder, id, pa
 }
 
 func (r *FTPFileRecorder) QueueUpload(id, path, target string) {
-	ftpUploads().enqueue(nil, r, id, path, target)
+	ftpUploads().tryEnqueue(r, id, path, target)
 }
 
 // MigrateLegacyFTPFile moves a closed pre-start file into the same durable
@@ -150,7 +149,16 @@ func (q *ftpUploadQueue) recover(ctx context.Context, api *service.JMService, di
 					continue
 				}
 			}
-			q.enqueue(ctx, recorder, id, filepath.Join(dir, entry.Name()), model.FtpTargetPrefix+"/"+day+"/"+id)
+			job := q.newJob(recorder, id, filepath.Join(dir, entry.Name()), model.FtpTargetPrefix+"/"+day+"/"+id)
+			if job == nil {
+				continue
+			}
+			select {
+			case q.jobs <- job:
+			case <-ctx.Done():
+				q.active.Delete(id)
+				return nil
+			}
 		}
 	}
 	return nil
