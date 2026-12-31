@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net"
 	"os"
@@ -76,9 +77,9 @@ func TestWebDisplay(t *testing.T) {
 			video := filepath.Join(t.TempDir(), "session.1.part.mp4")
 			ctx, lock := context.WithCancel(t.Context())
 			defer lock()
-			opts := Options{OnInput: func(bool) error { return ctx.Err() }}
+			opts := Options{FFmpegPath: "ffmpeg", OnInput: func(bool) error { return ctx.Err() }}
 			if mode == "recording" {
-				opts.VideoPath, opts.FFmpegPath = video, "ffmpeg"
+				opts.VideoPath = video
 			}
 			reader, writer := net.Pipe()
 			defer reader.Close()
@@ -91,7 +92,34 @@ func TestWebDisplay(t *testing.T) {
 				_, _ = writer.Write(data)
 			}}
 			asset, forwarded, _, stop := x11Pair(t, Request{}, web, opts)
+			watch, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			frames := make(chan []byte, 1)
+			observe := func() {
+				web.Watch(watch, func(frame []byte) {
+					select {
+					case frames <- frame:
+					case <-watch.Done():
+					}
+				})
+				close(frames)
+			}
+			if mode == "null" {
+				go observe() // Subscribe before the first graphical application.
+			}
 			drawRed(t, asset, forwarded)
+			if mode == "recording" {
+				go observe() // Join an already active display.
+			}
+			for frame := range frames {
+				img, err := jpeg.Decode(bytes.NewReader(frame))
+				check(t, err)
+				r, g, _, _ := img.At(20, 20).RGBA()
+				if r > 200<<8 && g < 30<<8 {
+					break
+				}
+			}
+			check(t, watch.Err())
 			_ = reader.SetReadDeadline(time.Now().Add(3 * time.Second))
 			read := func(n int) []byte {
 				t.Helper()
@@ -122,6 +150,9 @@ func TestWebDisplay(t *testing.T) {
 				if _, err := os.Stat(video); !os.IsNotExist(err) {
 					t.Fatal("unexpected recording with null storage")
 				}
+			}
+			if frame, ok := <-frames; !ok || frame != nil {
+				t.Fatal("observer did not clear the closed display")
 			}
 		})
 	}

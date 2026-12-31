@@ -16,6 +16,8 @@ type Web struct {
 	Clipboard Clipboard
 
 	client atomic.Pointer[webClient]
+	ready  chan struct{}
+	source watchSource // Published once, when ready closes.
 }
 
 type webClient struct {
@@ -61,20 +63,28 @@ func validViewerMessage(data []byte) bool {
 }
 
 func WithWeb(ctx context.Context, w *Web) context.Context {
+	w.ready = make(chan struct{})
 	return context.WithValue(ctx, contextKey{}, &forwarding{
 		Request: Request{AuthProtocol: authProtocol}, web: w,
 	})
 }
 
+func WebFromContext(ctx context.Context) *Web {
+	if ctx == nil {
+		return nil
+	}
+	f, _ := ctx.Value(contextKey{}).(*forwarding)
+	if f == nil {
+		return nil
+	}
+	return f.web
+}
+
 // InterruptPaste cancels the selection even between Notify and Provide.
 // Still consume any remaining fragments to preserve RFB framing.
 func InterruptPaste(ctx context.Context) {
-	if ctx == nil {
-		return
-	}
-	f, _ := ctx.Value(contextKey{}).(*forwarding)
-	if f != nil && f.web != nil {
-		if c := f.web.client.Load(); c != nil {
+	if w := WebFromContext(ctx); w != nil {
+		if c := w.client.Load(); c != nil {
 			c.mu.Lock()
 			c.discardCutText = c.cutText != nil
 			c.cancelPaste()

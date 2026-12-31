@@ -303,6 +303,9 @@ func (s *SwitchSession) Bridge(userConn UserConnection, srvConn srvconn.ServerCo
 	defer tick.Stop()
 
 	room := exchange.CreateRoom(s.ID, userInputMessageChan)
+	if display := x11.WebFromContext(s.p.x11Ctx); display != nil {
+		room.SetX11Source(display.Watch)
+	}
 	if managedDB {
 		room.NotifyWriterDeparture()
 	}

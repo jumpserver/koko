@@ -34,6 +34,7 @@ type UserWebsocket struct {
 	conn           *ws.Socket
 	ctx            *gin.Context
 	messageChannel chan *Message
+	x11Frames      chan *Message // One replaceable frame per single-terminal observer socket.
 
 	user    *model.User
 	setting *model.PublicSetting
@@ -127,9 +128,6 @@ func (userCon *UserWebsocket) Run() {
 	go func() {
 		errorsChan <- loopResult{"write", userCon.writeMessageLoop(ctx)}
 	}()
-	go func() {
-		errorsChan <- loopResult{"read", userCon.readMessageLoop()}
-	}()
 	if err := userCon.handler.CheckValidation(); err != nil {
 		logger.Errorf("Ws[%s] check validation err: %s", userCon.Uuid, err)
 		userCon.SendErrMessage(err.Error())
@@ -161,6 +159,10 @@ func (userCon *UserWebsocket) Run() {
 	}
 
 	userCon.sendConnectMessage()
+	// Only dispatch terminal creation and room subscriptions after authorization.
+	go func() {
+		errorsChan <- loopResult{"read", userCon.readMessageLoop()}
+	}()
 	closeReason = "request_canceled"
 	select {
 	case result := <-errorsChan:
@@ -196,8 +198,14 @@ func websocketErrorReason(operation string, err error) string {
 func (userCon *UserWebsocket) writeMessageLoop(ctx context.Context) error {
 	t := time.NewTicker(25 * time.Second)
 	defer t.Stop()
+	var frames <-chan *Message
 	for {
 		var msg *Message
+		// Never send a snapshot before "created" or ahead of queued terminal output.
+		nextFrame := frames
+		if len(userCon.messageChannel) > 0 {
+			nextFrame = nil
+		}
 		select {
 		case <-ctx.Done():
 			logger.Infof("Ws[%s] end send message", userCon.Uuid)
@@ -205,6 +213,13 @@ func (userCon *UserWebsocket) writeMessageLoop(ctx context.Context) error {
 		case <-t.C:
 			msg = &Message{Id: userCon.Uuid, Type: PING}
 		case msg = <-userCon.messageChannel:
+			switch msg.Type {
+			case "created":
+				frames = userCon.x11Frames
+			case CLOSE:
+				frames = nil
+			}
+		case msg = <-nextFrame:
 		}
 		var err error
 		switch {

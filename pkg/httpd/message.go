@@ -39,14 +39,15 @@ const (
 	CLOSE   = "CLOSE"
 	ERROR   = "ERROR"
 
-	TerminalInit    = "TERMINAL_INIT"
-	TerminalData    = "TERMINAL_DATA"
-	TerminalResize  = "TERMINAL_RESIZE"
-	TerminalBinary  = "TERMINAL_BINARY"
-	TerminalAction  = "TERMINAL_ACTION"
-	TerminalSession = "TERMINAL_SESSION"
-	TerminalReady   = "TERMINAL_READY"
-	TerminalX11     = "TERMINAL_X11"
+	TerminalInit     = "TERMINAL_INIT"
+	TerminalData     = "TERMINAL_DATA"
+	TerminalResize   = "TERMINAL_RESIZE"
+	TerminalBinary   = "TERMINAL_BINARY"
+	TerminalAction   = "TERMINAL_ACTION"
+	TerminalSession  = "TERMINAL_SESSION"
+	TerminalReady    = "TERMINAL_READY"
+	TerminalX11      = "TERMINAL_X11"
+	TerminalX11Frame = "TERMINAL_X11_FRAME"
 
 	TerminalSessionPause  = "TERMINAL_SESSION_PAUSE"
 	TerminalSessionResume = "TERMINAL_SESSION_RESUME"
@@ -99,9 +100,10 @@ type WindowSize struct {
 }
 
 type TerminalConnectData struct {
-	X11  bool `json:"x11,omitempty"`
-	Cols int  `json:"cols"`
-	Rows int  `json:"rows"`
+	X11      bool `json:"x11,omitempty"`
+	X11Watch bool `json:"x11Watch,omitempty"`
+	Cols     int  `json:"cols"`
+	Rows     int  `json:"rows"`
 }
 
 type ShareRequestMeta struct {

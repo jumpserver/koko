@@ -67,6 +67,7 @@ type Client struct {
 	inputSources []*inputSource
 	metrics      clientMetrics
 	display      *x11.Web
+	stopX11Watch func()
 	observerMu   sync.RWMutex
 	observer     *sessiontools.TerminalObserver
 
@@ -169,6 +170,11 @@ func (c *Client) ReadWithSource(p []byte) (int, int, error) {
 func (c *Client) ReadTerminalInput(p []byte) (int, int, bool, error) {
 	c.Lock()
 	defer c.Unlock()
+	// A viewer can leave while its room subscription is being established.
+	// Close replaces the pipe, so don't wait on the replacement.
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, model.CommandSourceManual, false, io.EOF
+	}
 	n, err := c.UserRead.Read(p)
 	source := model.CommandSourceManual
 	var fragment bool
@@ -480,6 +486,35 @@ func (c *Client) Context() context.Context {
 	return c.ctx
 }
 
+func (c *Client) subscribeRoom(room *exchange.Room) func() {
+	conn := exchange.WrapperUserCon(c)
+	if c.Conn.x11Frames != nil {
+		unwatch := room.WatchX11(c.queueX11Frame)
+		c.stopX11Watch = sync.OnceFunc(func() {
+			unwatch()
+			c.queueX11Frame(nil)
+		})
+		context.AfterFunc(c.ctx, c.stopX11Watch)
+	}
+	room.Subscribe(conn)
+	return func() {
+		if c.stopX11Watch != nil {
+			c.stopX11Watch()
+		}
+		room.UnSubscribe(conn)
+	}
+}
+
+// The room serializes publications. A slow viewer only needs the newest JPEG.
+func (c *Client) queueX11Frame(frame []byte) {
+	frames := c.Conn.x11Frames
+	select {
+	case <-frames:
+	default:
+	}
+	frames <- &Message{Type: TerminalX11Frame, TerminalId: c.TerminalId, Raw: frame}
+}
+
 func (c *Client) HandleRoomEvent(event string, roomMsg *exchange.RoomMessage) {
 	var (
 		msgType string
@@ -509,6 +544,9 @@ func (c *Client) HandleRoomEvent(event string, roomMsg *exchange.RoomMessage) {
 		if meta.TerminalId != c.Conn.Uuid {
 			logger.Debugf("Remove share user Ignore not self: %+v", meta.User)
 			return
+		}
+		if c.stopX11Watch != nil {
+			c.stopX11Watch()
 		}
 		logger.Infof("Remove share user self: %+v", meta.User)
 		msgData = string(roomMsg.Body)
