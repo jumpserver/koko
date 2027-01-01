@@ -18,7 +18,7 @@ require (
 	github.com/huaweicloud/huaweicloud-sdk-go-obs v3.25.4+incompatible
 	github.com/influxdata/influxdb-client-go/v2 v2.14.0
 	github.com/shirou/gopsutil/v4 v4.26.8
-	golang.org/x/text v0.37.0
+	golang.org/x/text v0.39.0
 )
 
 require (
